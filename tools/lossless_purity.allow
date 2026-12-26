@@ -1,0 +1,123 @@
+# Frozen upstream Basalt 8799025 baseline allowlist for tools/check_lossless_purity.py.
+# Ratchet rule: counts may only decrease; zero new fast-math flags, zero new __expf sites,
+# zero ELYSIUM_* env vars, and zero new BASALT_* env-var reads are permitted.
+
+# ---- Upstream CMake fast-math sites (3 total across 2 files) ----
+fast_math 1 cmake/core_libs.cmake
+fast_math 2 cmake/cpu_prefill_libs.cmake
+
+# ---- Upstream BASALT_* env-var reads in production code (7 total) ----
+env_read 1 serve/server.py
+env_read 1 src/core/shared_ram.cpp
+env_read 1 src/models/qwen4exp/kernels/qsa_prompt_union.cu
+env_read 1 src/models/qwen4exp/prefill/qsa.cpp
+env_read 1 src/models/qwen4exp/prefill/run.cpp
+env_read 1 src/prefill/i8_gemm.cu
+env_read 1 src/program/serve/batch_round.cpp
+
+# ---- Standard system / CUDA / terminal env vars ----
+env_std CUDA_VISIBLE_DEVICES
+env_std CUDA_MODULE_LOADING
+env_std CUBLAS_WORKSPACE_CONFIG
+env_std PATH
+env_std HOME
+env_std TEMP
+env_std TMP
+env_std TMPDIR
+env_std LD_LIBRARY_PATH
+env_std HF_HOME
+env_std VSLANG
+env_std COMPUTE_SANITIZER
+env_std COLORTERM
+env_std NO_COLOR
+env_std TERM
+env_std WINDIR
+env_std LC_CTYPE
+
+# ---- Full-env child-process pass-throughs ----
+env_passthrough serve/engine/lifeline.py
+env_passthrough serve/engine/vision.py
+
+# ---- Platform dynamic env lookup (ProgramFiles / ProgramFiles(x86) in dynlib.cpp) ----
+env_platform_dyn 1 src/platform/dynlib.cpp
+
+# ---- Upstream CUDA __expf sites (comment-stripped counts, frozen at 8799025) ----
+expf 1 include/basalt/kernels/gdn_commit.cuh
+expf 10 include/basalt/kernels/head_proxy.cuh
+expf 2 src/kernels/cuda/dense_ops_rows.cuh
+expf 4 src/kernels/cuda/gdn_prompt.cu
+expf 15 src/kernels/cuda/gdn_window.cu
+expf 1 src/kernels/cuda/gu2.cuh
+expf 1 src/kernels/cuda/iq_kernels_down.cuh
+expf 1 src/kernels/cuda/iq_kernels_quant.cuh
+expf 2 src/kernels/cuda/moe_ffn.cu
+expf 1 src/kernels/cuda/native_mmvq_planes.cuh
+expf 2 src/kernels/cuda/native_mmvq_q6k.cuh
+expf 1 src/kernels/cuda/native_mmvq_single.cuh
+expf 1 src/kernels/cuda/sampler_greedy.cuh
+expf 1 src/models/deepseek41/dspark_kernels.cu
+expf 1 src/models/deepseek41/dspark_moe.cu
+expf 2 src/models/deepseek41/kernels/attn_mqa.cu
+expf 2 src/models/deepseek41/kernels/prefill_attn.cu
+expf 2 src/models/deepseek41/prefill_ffn.cu
+expf 2 src/models/deepseek41/vision/encoder.cu
+expf 2 src/models/hy4flash/kernels/mla.cu
+expf 8 src/models/inkling2/kernels/dflash2.cu
+expf 1 src/models/inkling2/kernels/dspark_batch.cuh
+expf 1 src/models/inkling2/kernels/dspark_head.cuh
+expf 4 src/models/mistral5/kernels/gdp_scan_tc.cu
+expf 3 src/models/mistral5/kernels/vision.cu
+expf 3 src/models/qwen4exp/kernels/attn_chain_kernel.cuh
+expf 1 src/models/qwen4exp/kernels/dec_moe_rows.cuh
+expf 5 src/models/qwen4exp/kernels/fused_gdn.cu
+expf 4 src/models/qwen4exp/kernels/fused_gr_body.inc
+expf 2 src/models/qwen4exp/kernels/hc_fused_i8.cuh
+expf 1 src/models/qwen4exp/kernels/hc_fused_wide.cuh
+expf 1 src/models/qwen4exp/kernels/hc_fused_wide_hc8.cuh
+expf 1 src/models/qwen4exp/kernels/mid_chain.cu
+expf 4 src/models/qwen4exp/kernels/q5k_head.cu
+expf 4 src/models/qwen4exp/kernels/q6k_head.cu
+expf 5 src/models/qwen4exp/kernels/qsa_dec_attn_body_chunk.inc
+expf 4 src/models/qwen4exp/kernels/qsa_dec_attn_body_draft.inc
+expf 3 src/models/qwen4exp/kernels/qsa_decode_attn_body.inc
+expf 1 src/models/qwen4exp/kernels/s2_expert_grouped_body.inc
+expf 2 src/models/qwen4exp/kernels/shared_expert.cu
+expf 10 src/models/qwen4exp/kernels/verify_kernels_gdn.cuh
+expf 1 src/models/qwen4exp/kernels/verify_kernels_rows.cuh
+expf 1 src/models/qwen4exp/prefill/gemm.cu
+expf 1 src/models/qwen4exp/prefill/kernels_body.inc
+expf 2 src/models/qwen4exp/prefill/kernels_body_hc.inc
+expf 2 src/models/qwen4exp/prefill/kernels_body_moe.inc
+expf 1 src/models/qwen4exp/prefill/moe_fused.cu
+expf 1 src/models/qwen4exp/prefill/moe_fused_iq_native.cuh
+expf 1 src/models/qwen4exp/prefill/moe_fused_iq_v2.cuh
+expf 1 src/prefill/mmq/quantize.cu
+expf 2 src/prefill/moe_mmq.cu
+expf 1 src/prefill/moe_mxfp8.cu
+
+# ---- Upstream documented Basalt flags (exempt from new-Elysium `lossy-` prefix rule) ----
+upstream_flag engine.kv
+upstream_flag engine.kv-resident
+upstream_flag engine.kv-disk
+upstream_flag engine.no-prompt-skip
+upstream_flag engine.conversation-idle-seconds
+upstream_flag engine.dmtp-weights
+upstream_flag engine.relaxed-drafting
+upstream_flag engine.route-tail-skip
+upstream_flag engine.route-prior
+upstream_flag engine.prefill
+upstream_flag engine.no-pool
+upstream_flag engine.gap-warnings
+upstream_flag engine.draft-log
+upstream_flag engine.reproducible
+upstream_flag engine.force-zero-doorbell
+upstream_flag engine.mmap-experts
+upstream_flag server.vision-cache-mib
+upstream_flag server.lazy
+upstream_flag server.min-p
+upstream_flag server.xtc-threshold
+upstream_flag server.xtc-probability
+upstream_flag server.totals-file
+upstream_flag bench.quality-max-context
+upstream_flag bench.community
+upstream_flag bench.-o

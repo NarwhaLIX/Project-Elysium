@@ -17,36 +17,61 @@
 #                   without the guard band the byte past its end is another allocation's byte and the read is legal.
 #                   A miss here means the guard band is not in effect however healthy the sanitizer looks.
 #
-# Usage: tools/run_sanitizer.sh <parity-test-binary> [args...]
-#   e.g. tools/run_sanitizer.sh build/s2_expert_grouped_parity --selftest
+# Usage: tools/run_sanitizer.sh [--all-tools|--memcheck-only] <parity-test-binary> [args...]
+#   e.g. tools/run_sanitizer.sh --all-tools build/native_expert_parity.exe --synthetic nvfp4/nvfp4
+#   Default mode is --all-tools (4/4: memcheck+guard-band, racecheck, initcheck, synccheck).
 #
 # Needs a GPU. The sanitizer is not available in CI, which is why this is a script under tools/ and not a test: the
 # parity binaries themselves are the same ones ctest runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+all_tools=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --all-tools) all_tools=1; shift ;;
+        --memcheck-only) all_tools=0; shift ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
 if [[ $# -lt 1 ]]; then
-    echo "usage: tools/run_sanitizer.sh <parity-test-binary> [args...]" >&2
+    echo "usage: tools/run_sanitizer.sh [--all-tools|--memcheck-only] <parity-test-binary> [args...]" >&2
     exit 2
 fi
 
 target=$1
 shift
+if [[ ! -x "$target" && -x "${target}.exe" ]]; then
+    target="${target}.exe"
+fi
 if [[ ! -x "$target" ]]; then
     echo "run_sanitizer: $target is not an executable; build it first." >&2
     exit 2
 fi
 
-# The sanitizer is not part of every toolkit, and the copy in the PATH may predate the guard-band option. Take the
-# newest one that has it.
+# On Windows Git Bash, prefer compute-sanitizer.exe directly over bin/compute-sanitizer.bat.
+to_posix() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s\n' "${1//\\//}"; }
+
+candidates=()
+[[ -n "${COMPUTE_SANITIZER:-}" ]] && candidates+=("$(to_posix "$COMPUTE_SANITIZER")")
+if [[ -n "${CUDA_PATH:-}" ]]; then
+    cuda_posix=$(to_posix "$CUDA_PATH")
+    candidates+=("${cuda_posix}/compute-sanitizer/compute-sanitizer.exe" "${cuda_posix}/bin/compute-sanitizer" "${cuda_posix}/bin/compute-sanitizer.bat")
+fi
+if [[ -d "/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA" ]]; then
+    while IFS= read -r p; do [[ -n "$p" ]] && candidates+=("$p"); done < <(
+        ls -1d "/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA"/v*/compute-sanitizer/compute-sanitizer.exe 2>/dev/null | sort -Vr || true
+        ls -1d "/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA"/v*/bin/compute-sanitizer.bat 2>/dev/null | sort -Vr || true)
+fi
+candidates+=(/usr/local/cuda-13.5/bin/compute-sanitizer /usr/local/cuda-13.0/bin/compute-sanitizer /usr/local/cuda-12.8/bin/compute-sanitizer /usr/local/cuda/bin/compute-sanitizer /usr/bin/compute-sanitizer)
+path_cs=$(command -v compute-sanitizer 2>/dev/null || true)
+[[ -n "$path_cs" ]] && candidates+=("$path_cs")
+
 sanitizer=""
-for candidate in \
-    "${COMPUTE_SANITIZER:-}" \
-    /usr/local/cuda-13.0/bin/compute-sanitizer \
-    /usr/local/cuda-12.8/bin/compute-sanitizer \
-    /usr/local/cuda/bin/compute-sanitizer \
-    /usr/bin/compute-sanitizer; do
-    [[ -n "$candidate" && -x "$candidate" ]] || continue
+for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" && -f "$candidate" && -x "$candidate" ]] || continue
     if "$candidate" --help 2>&1 | grep -q -- '--padding'; then
         sanitizer=$candidate
         break
@@ -59,11 +84,12 @@ if [[ -z "$sanitizer" ]]; then
 fi
 
 padding=${SANITIZER_PADDING:-65536}
-control=$(dirname "$0")/../build/bin/red_control
-if [[ ! -x "$control" ]]; then
-    control=$(dirname "$0")/../build/red_control
-fi
-if [[ ! -x "$control" ]]; then
+target_dir=$(dirname "$target")
+control=""
+for cand in "${target_dir}/red_control.exe" "${target_dir}/red_control" build/bin/red_control.exe build/red_control.exe build/bin/red_control build/red_control; do
+    if [[ -f "$cand" && -x "$cand" ]]; then control=$cand; break; fi
+done
+if [[ -z "$control" ]]; then
     echo "run_sanitizer: red_control was not built; the control cannot prove the guard band is live." >&2
     exit 2
 fi
@@ -136,4 +162,39 @@ if ! grep -q 'ERROR SUMMARY: 0 errors' "$log"; then
     grep -E 'ERROR SUMMARY|Invalid |out of bounds' "$log" >&2 || true
     exit 1
 fi
-echo "run_sanitizer: $target passed with the guard band live"
+echo "run_sanitizer: [1/4 memcheck] $target passed with the guard band live"
+
+if [[ $all_tools -eq 0 ]]; then exit 0; fi
+
+run_extra_tool() {
+    local step=$1 tool=$2
+    shift 2
+    echo "run_sanitizer: [$step $tool] $*"
+    set +e
+    "$sanitizer" --tool "$tool" "$@" 2>&1 | tee "$log"
+    local st=${PIPESTATUS[0]}
+    set -e
+    if [[ $st -ne 0 ]]; then
+        echo "run_sanitizer: [$tool] failed (exit $st)." >&2
+        exit "$st"
+    fi
+    local clean=0
+    if [[ "$tool" == "racecheck" ]]; then
+        if grep -q 'RACECHECK SUMMARY: 0 hazards' "$log" || { ! grep -q 'RACECHECK SUMMARY:' "$log" && grep -q 'ERROR SUMMARY: 0 errors' "$log"; }; then
+            clean=1
+        fi
+    elif grep -q 'ERROR SUMMARY: 0 errors' "$log"; then
+        clean=1
+    fi
+    if [[ $clean -ne 1 ]]; then
+        echo "run_sanitizer: [$tool] did not report a clean 0-error/0-hazard summary." >&2
+        grep -E 'SUMMARY:|Error|Hazard|Uninitialized|Barrier' "$log" >&2 || true
+        exit 1
+    fi
+    echo "run_sanitizer: [$step $tool] clean"
+}
+
+run_extra_tool "2/4" racecheck --racecheck-report hazard --error-exitcode 1 "$target" "$@"
+run_extra_tool "3/4" initcheck --error-exitcode 1 "$target" "$@"
+run_extra_tool "4/4" synccheck --error-exitcode 1 "$target" "$@"
+echo "run_sanitizer: $target passed 4/4 tools (memcheck+guard-band, racecheck, initcheck, synccheck)"

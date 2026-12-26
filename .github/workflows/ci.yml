@@ -80,11 +80,13 @@ jobs:
         with:
           args: -color
       - name: Platform boundary
-        run: tools/check_platform_boundary.sh
+        run: bash tools/check_platform_boundary.sh
       - name: Engine log lines
-        run: tools/check_stderr_logging.sh
+        run: bash tools/check_stderr_logging.sh
       - name: Build structure
-        run: tools/check_cu_includes.sh
+        run: bash tools/check_cu_includes.sh
+      - name: Model layering
+        run: bash tools/check_model_layering.sh
       - name: File length
         run: python3 tools/check_file_lines.py
       # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
@@ -96,6 +98,10 @@ jobs:
       # data/flags.toml declares every flag; a file written from it that was edited by hand or is older than it fails here
       - name: Flag table
         run: python tools/flags/gen.py --check
+      - name: Lossless purity
+        run: python tools/check_lossless_purity.py
+      - name: Graveyard blocklist
+        run: python tools/check_graveyard_blocklist.py
 
   # the Python and web tests (about five minutes), beside the builds
   tests:
@@ -218,11 +224,57 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
+  # Pure-host C/CXX sanitizers (ASan+UBSan and TSan): flags stay strictly on C/CXX (never nvcc) over pure-host CPU
+  # targets with no CUDA runtime link; TSan runs under setarch -R to avoid ASLR virtual-address conflicts.
+  linux-sanitizers:
+    needs: [plan, lint]
+    if: needs.plan.outputs.builds == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: ubuntu-24.04-san
+          save: 'false'
+      - name: Host ASan+UBSan and TSan (pure-host CPU targets)
+        run: |
+          TARGETS=(
+            platform_compiler_test platform_cpu_test platform_file_write_test platform_direct_file_rw_test
+            mapped_file_test path_utf8_test log_test tier_policy_test tier_homes_test tier_split_test
+            lead_keep_test peer_balance_test exact_slots_test file_reads_test trace_ring_test
+            last_look_test window_clock_test trace_recorder_test kv_pool_test kv_reservoir_test
+            kv_floor_test ple_reader_ram_test ple_reader_concurrency_test split_pipe_teardown_order_test
+            park_prompt_drain_order_test grammar_tests script_guard_test multi_gpu_test stage_tuner_test
+            gpu_check_test chunk_plan_test preempt_policy_test decode_gaps_test logprobs_test
+          )
+          REGEX="^($(IFS='|'; echo "${TARGETS[*]}"))$"
+          ASAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS=qwen35moe -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DCMAKE_C_FLAGS="$ASAN_FLAGS" -DCMAKE_CXX_FLAGS="$ASAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$ASAN_FLAGS"
+          cmake --build build-asan -j "$(nproc)" --target "${TARGETS[@]}"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
+          TSAN_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS=qwen35moe -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DCMAKE_C_FLAGS="$TSAN_FLAGS" -DCMAKE_CXX_FLAGS="$TSAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$TSAN_FLAGS"
+          cmake --build build-tsan -j "$(nproc)" --target "${TARGETS[@]}"
+          TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            setarch "$(uname -m)" -R ctest --test-dir build-tsan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
+
   # the one required check of the main ruleset: the plan, the quick checks and the Python tests passed, no build was held
   # back for a draft, and every build the plan asked for passed (a skipped build counts only when the plan asked for none)
   ci-ok:
     if: always()
-    needs: [plan, lint, tests, build]
+    needs: [plan, lint, tests, build, linux-sanitizers]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -232,6 +284,7 @@ jobs:
           LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.tests.result }}
           BUILD: ${{ needs.build.result }}
+          SAN: ${{ needs.linux-sanitizers.result }}
           PLANNED: ${{ needs.plan.outputs.builds }}
           HELD: ${{ needs.plan.outputs.held }}
         run: |
@@ -243,8 +296,8 @@ jobs:
             echo "draft: its builds run once it is marked ready" >&2
             fail=1
           fi
-          case "$PLANNED:$BUILD" in
-            true:success | false:skipped) ;;
-            *) echo "builds planned: '$PLANNED', build ended: $BUILD" >&2; fail=1 ;;
+          case "$PLANNED:$BUILD:$SAN" in
+            true:success:success | false:skipped:skipped) ;;
+            *) echo "builds planned: '$PLANNED', build ended: $BUILD, linux-sanitizers ended: $SAN" >&2; fail=1 ;;
           esac
           exit $fail

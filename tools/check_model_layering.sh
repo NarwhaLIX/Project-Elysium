@@ -61,6 +61,10 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 6. targets, names and token ids: see the script
-python3 tools/check_model_layering.py || status=1
+py="${PYTHON:-python3}"
+if ! "${py}" -c 'import sys' >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
+  py=python
+fi
+"${py}" tools/check_model_layering.py || status=1
 
 exit ${status}
