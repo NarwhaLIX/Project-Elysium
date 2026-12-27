@@ -57,7 +57,7 @@ int exact_pick_from_logits(const std::vector<float>& lgs, const SamplerParams& s
     for (int v = 0; v < (int) lgs.size(); ++v) if (std::isfinite(lgs[v])) ord.push_back({lgs[v], v});
     std::sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     if (ord.empty()) return 0;
-    if (sp.greedy || sp.temperature <= 0.0f) return ord[0].second;
+    if (sp.greedy || !(sp.temperature > 0.0f) || !std::isfinite(1.0f / sp.temperature)) return ord[0].second;
     int keep = (sp.top_k > 0 && sp.top_k < (int) ord.size()) ? sp.top_k : (int) ord.size();
     std::vector<int> ids(keep); std::vector<float> sv(keep); std::vector<double> scr(keep);
     for (int i = 0; i < keep; ++i) { ids[i] = ord[i].second; sv[i] = ord[i].first; }
@@ -271,6 +271,257 @@ bool test_p0_06_p1_10_and_nan_inf() {
     return true;
 }
 
+bool test_fix3_tail_bounds_and_edge_cases() {
+    // 1. Real 24-bit philox_uniform_hd sweeps hitting u >= zl/zh AND near-boundary u in (W_hot/zh, zl/zh)
+    //    across T=0.7f, T=0.07f, and subnormal T=1e-40f (use_gumbel_fgs = false & true), asserting 0 mismatches
+    //    and bounded st.rescored_rows << V_tail.
+    {
+        const int V = 20480, V_hot = 4096, V_tail = V - V_hot, H = 256;
+        std::mt19937 rng(3030);
+        std::normal_distribution<float> nd(0.0f, 0.08f);
+        std::vector<uint16_t> h_w((size_t) V * H);
+        for (auto& w : h_w) w = __bfloat16_as_ushort(__float2bfloat16_rn(nd(rng)));
+        std::vector<float> h_x_hi(H), h_x_lo(H);
+        for (int i = 0; i < H; ++i) {
+            h_x_hi[i] = nd(rng) * 4.5f;
+            h_x_lo[i] = h_x_hi[i] * 0.1f;
+        }
+        // Realistic LLM tail-mass spectrum: strong peaks in V_hot, 64 active competing rows in V_tail carrying
+        // ~15-25% of total mass & >99% of Q8 slack, and ~16k cold background tail rows well below m*.
+        for (int v = 0; v < 5; ++v)
+            for (int i = 0; i < H; ++i) h_w[(size_t) v * H + i] = __bfloat16_as_ushort(__float2bfloat16_rn(h_x_hi[i] * (0.40f - 0.015f * v)));
+        for (int v = 0; v < 64; ++v)
+            for (int i = 0; i < H; ++i) h_w[(size_t) (V_hot + 16 + v) * H + i] = __bfloat16_as_ushort(__float2bfloat16_rn(h_x_hi[i] * (0.31f - 0.0012f * v) + nd(rng) * 0.35f));
+
+        uint16_t* d_w = nullptr; float *d_x = nullptr, *d_logits = nullptr; int32_t* d_picks = nullptr;
+        cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_x, (size_t) H * 4);
+        cudaMalloc(&d_logits, (size_t) V * 4); cudaMalloc(&d_picks, 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+
+        CertifiedQ8LmHead head; std::string err;
+        if (!head.build(d_w, V, H, V_hot, 1.0f, true, err)) return fail(err.c_str());
+
+        const uint64_t seed = 0x31415926535ULL;
+        for (int ti = 0; ti < 2; ++ti) {
+            const float temp = (ti == 0) ? 0.7f : 0.07f;
+            const std::vector<float>& hx = (ti == 0) ? h_x_hi : h_x_lo;
+            cudaMemcpy(d_x, hx.data(), (size_t) H * 4, cudaMemcpyHostToDevice);
+            const std::vector<float> ref_l = exact_bf16_logits(hx, h_w, V, H, 1.0f);
+
+            // Probe exact initial z_ratio = zh/zl from certify_and_sample, and compute W_hot / Z_exact.
+            SamplerParams sp_probe;
+            sp_probe.temperature = temp; sp_probe.top_k = 0; sp_probe.top_p = 1.0f;
+            sp_probe.seed = seed; sp_probe.counter = 0; sp_probe.use_gumbel_fgs = false;
+            CertifiedQ8Stats st_probe{};
+            if (!head.certify_and_sample(d_x, 1, sp_probe, d_picks, d_logits, nullptr, 0, nullptr, &st_probe))
+                return fail("fix3 probe certify failed");
+            const double z_ratio = st_probe.z_ratio;
+            const double zl_over_zh = 1.0 / z_ratio;
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (float v : ref_l) if (std::isfinite(v)) max_l = std::max(max_l, v);
+            const float inv_tf = 1.0f / temp;
+            const double smx = (double) (max_l * inv_tf);
+            double w_hot = 0.0, z_ex = 0.0;
+            for (int v = 0; v < V; ++v) {
+                const double w = std::exp((double) (ref_l[(size_t) v] * inv_tf) - smx);
+                z_ex += w;
+                if (v < V_hot) w_hot += w;
+            }
+            const double whot_over_zh = w_hot / (z_ex * z_ratio);
+            if (!(z_ratio > 1.005 && whot_over_zh < zl_over_zh)) {
+                std::fprintf(stderr, "FAIL: fix3 regime T=%g z_ratio=%.6f whot/zh=%.6f zl/zh=%.6f\n",
+                             temp, z_ratio, whot_over_zh, zl_over_zh);
+                return false;
+            }
+
+            // Find real 24-bit philox_uniform_hd counters in u >= zl/zh AND in (W_hot/zh, zl/zh).
+            std::vector<uint64_t> hi_cnts, near_cnts;
+            for (uint64_t c = 1; c < 500000 && (hi_cnts.size() < 8 || near_cnts.size() < 8); ++c) {
+                const double u = (double) philox_uniform_hd(seed, c);
+                if (u >= zl_over_zh && hi_cnts.size() < 8) hi_cnts.push_back(c);
+                else if (u > whot_over_zh && u < zl_over_zh && near_cnts.size() < 8) near_cnts.push_back(c);
+            }
+            if (hi_cnts.size() < 8 || near_cnts.size() < 8) return fail("failed to find real 24-bit Philox boundary draws");
+
+            int max_hi_rescore = 0, min_hi_rescore = V_tail, max_near_rescore = 0;
+            auto run_list = [&](const std::vector<uint64_t>& list, bool is_hi) -> bool {
+                for (bool use_g : {false, true}) {
+                    for (size_t idx = 0; idx < list.size(); ++idx) {
+                        SamplerParams sp;
+                        sp.temperature = temp; sp.top_k = 0; sp.top_p = 1.0f;
+                        sp.seed = seed; sp.counter = list[idx]; sp.use_gumbel_fgs = use_g;
+                        CertifiedQ8Stats st{};
+                        CertifiedQ8Stats* st_ptr = (idx == 0 && !is_hi && !use_g) ? nullptr : &st;
+                        if (!head.certify_and_sample(d_x, 1, sp, d_picks, d_logits, nullptr, 0, nullptr, st_ptr))
+                            return fail("fix3 sweep certify failed");
+                        int32_t pick = -1; cudaMemcpy(&pick, d_picks, 4, cudaMemcpyDeviceToHost);
+                        const int ref_pick = exact_pick_from_logits(ref_l, sp, 0);
+                        if (pick != ref_pick) {
+                            std::fprintf(stderr, "FAIL: fix3 T=%g g=%d cnt=%llu pick=%d ref=%d\n",
+                                         temp, (int) use_g, (unsigned long long) list[idx], pick, ref_pick);
+                            return false;
+                        }
+                        if (st_ptr && !use_g) {
+                            if (is_hi) {
+                                max_hi_rescore = std::max(max_hi_rescore, st.rescored_rows);
+                                min_hi_rescore = std::min(min_hi_rescore, st.rescored_rows);
+                            } else {
+                                max_near_rescore = std::max(max_near_rescore, st.rescored_rows);
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
+            if (!run_list(hi_cnts, true) || !run_list(near_cnts, false)) return false;
+            if (min_hi_rescore <= 0 || max_hi_rescore >= V_tail / 2 || max_near_rescore >= V_tail / 2) {
+                std::fprintf(stderr, "FAIL: fix3 T=%g rescore bounds hi=[%d..%d] near_max=%d V_tail=%d\n",
+                             temp, min_hi_rescore, max_hi_rescore, max_near_rescore, V_tail);
+                return false;
+            }
+            std::printf("PASS: Fix 3 T=%.2f z_ratio=%.4f (u>=zl/zh rescore=%d..%d, near=%d, V_tail=%d) 32/32 exact\n",
+                        temp, z_ratio, min_hi_rescore, max_hi_rescore, max_near_rescore, V_tail);
+        }
+
+        // Subnormal T=1e-40f & NaN T (use_gumbel_fgs = false & true) -> clean greedy match, zero NaN crash
+        cudaMemcpy(d_x, h_x_hi.data(), (size_t) H * 4, cudaMemcpyHostToDevice);
+        const std::vector<float> ref_hi = exact_bf16_logits(h_x_hi, h_w, V, H, 1.0f);
+        for (float sub_t : {1e-40f, std::numeric_limits<float>::quiet_NaN()}) {
+            for (bool use_g : {false, true}) {
+                for (int tk : {0, 40}) {
+                    SamplerParams sp;
+                    sp.temperature = sub_t; sp.top_k = tk; sp.top_p = tk ? 0.9f : 1.0f;
+                    sp.seed = seed; sp.counter = 42; sp.use_gumbel_fgs = use_g;
+                    if (!head.certify_and_sample(d_x, 1, sp, d_picks, d_logits, nullptr, 0, nullptr))
+                        return fail("fix3 subnormal/NaN T certify failed");
+                    int32_t pick = -1; cudaMemcpy(&pick, d_picks, 4, cudaMemcpyDeviceToHost);
+                    if (pick != exact_pick_from_logits(ref_hi, sp, 0)) return fail("fix3 subnormal/NaN T mismatch");
+                }
+            }
+        }
+        std::printf("PASS: Fix 3 subnormal T=1e-40f & NaN T (Philox & Gumbel, top_k=0/40) exact greedy match\n");
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_logits); cudaFree(d_picks);
+    }
+
+    // 2. Uniform / flat tail logits with genuine Q8 slack + hot peak > ub[tail] so certify_max rescores 0 tail
+    //    rows and certify_prefix exercises multi-round geometric tighten_slack (2048 -> 4096 -> 8192 -> ...).
+    {
+        const int V = 16384, V_hot = 256, H = 128;
+        std::vector<uint16_t> h_w((size_t) V * H);
+        const uint16_t w_peak = __bfloat16_as_ushort(__float2bfloat16_rn(0.02f));       // dot = 2.56 > ub[tail]
+        const uint16_t w_pos = __bfloat16_as_ushort(__float2bfloat16_rn(1.0f));
+        const uint16_t w_neg = __bfloat16_as_ushort(__float2bfloat16_rn(-0.97265625f)); // flat dot = 1.75, Q8 eps ~ 0.33
+        for (int i = 0; i < H; ++i) h_w[(size_t) i] = w_peak;
+        for (int v = 1; v < V; ++v)
+            for (int i = 0; i < H; ++i) h_w[(size_t) v * H + i] = (i % 2 == 0) ? w_pos : w_neg;
+        std::vector<float> h_x(H, 1.0f);
+        uint16_t* d_w = nullptr; float *d_x = nullptr, *d_logits = nullptr; int32_t* d_picks = nullptr;
+        cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_x, (size_t) H * 4);
+        cudaMalloc(&d_logits, (size_t) V * 4); cudaMalloc(&d_picks, 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x, h_x.data(), (size_t) H * 4, cudaMemcpyHostToDevice);
+
+        CertifiedQ8LmHead head; std::string err;
+        if (!head.build(d_w, V, H, V_hot, 1.0f, true, err)) return fail(err.c_str());
+        const std::vector<float> ref_l = exact_bf16_logits(h_x, h_w, V, H, 1.0f);
+        // Pick a real 24-bit philox_uniform_hd counter with u >= 0.95 so target * zh >= zl triggers geometric tighten_slack.
+        const uint64_t flat_seed = 0xFACEB00CULL;
+        uint64_t hi_cnt = 0;
+        for (uint64_t c = 1; c < 100000; ++c) {
+            if (philox_uniform_hd(flat_seed, c) >= 0.95f) { hi_cnt = c; break; }
+        }
+        if (hi_cnt == 0) return fail("uniform flat: failed to find real Philox draw u >= 0.95");
+        for (float tp : {1.0f, 0.95f}) {
+            SamplerParams sp; sp.temperature = 0.7f; sp.top_k = 0; sp.top_p = tp;
+            sp.seed = flat_seed; sp.counter = hi_cnt; sp.use_gumbel_fgs = false;
+            CertifiedQ8Stats st{};
+            if (!head.certify_and_sample(d_x, 1, sp, d_picks, d_logits, nullptr, 0, nullptr, &st))
+                return fail("uniform flat certify failed");
+            int32_t pick = -1; cudaMemcpy(&pick, d_picks, 4, cudaMemcpyDeviceToHost);
+            if (!(st.z_ratio > 1.2) || st.rescored_rows <= 2 * 2048 || pick != exact_pick_from_logits(ref_l, sp, 0)) {
+                std::fprintf(stderr, "FAIL: uniform flat tp=%.2f z_ratio=%.4f rescored=%d pick=%d ref=%d\n",
+                             tp, st.z_ratio, st.rescored_rows, pick, exact_pick_from_logits(ref_l, sp, 0));
+                return false;
+            }
+            std::printf("PASS: Fix 3 uniform/flat logits tp=%.2f z_ratio=%.4f rescored=%d/%d (multi-round geometric tighten_slack exact)\n",
+                        tp, st.z_ratio, st.rescored_rows, V - V_hot);
+        }
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_logits); cudaFree(d_picks);
+    }
+
+    // 3. V_hot == V exact-domain (0 rescores, any_approx == false)
+    {
+        const int V = 1024, H = 128;
+        std::mt19937 rng(4040); std::normal_distribution<float> nd(0.0f, 0.3f);
+        std::vector<uint16_t> h_w((size_t) V * H);
+        for (auto& w : h_w) w = __bfloat16_as_ushort(__float2bfloat16_rn(nd(rng)));
+        std::vector<float> h_x(H);
+        for (float& v : h_x) v = nd(rng);
+        uint16_t* d_w = nullptr; float *d_x = nullptr, *d_logits = nullptr; int32_t* d_picks = nullptr;
+        cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_x, (size_t) H * 4);
+        cudaMalloc(&d_logits, (size_t) V * 4); cudaMalloc(&d_picks, 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x, h_x.data(), (size_t) H * 4, cudaMemcpyHostToDevice);
+
+        CertifiedQ8LmHead head; std::string err;
+        if (!head.build(d_w, V, H, V, 1.0f, true, err)) return fail(err.c_str());
+        const std::vector<float> ref_l = exact_bf16_logits(h_x, h_w, V, H, 1.0f);
+        for (int mode = 0; mode < 4; ++mode) {
+            SamplerParams sp; sp.seed = 0x55AAULL; sp.counter = (uint64_t) mode + 1;
+            sp.greedy = (mode == 0);
+            sp.temperature = (mode == 3) ? 1e-40f : 0.7f;
+            sp.top_k = 0; sp.top_p = (mode == 1) ? 0.9f : 1.0f;
+            sp.use_gumbel_fgs = (mode == 2);
+            CertifiedQ8Stats st{};
+            if (!head.certify_and_sample(d_x, 1, sp, d_picks, d_logits, nullptr, 0, nullptr, &st))
+                return fail("V_hot==V certify failed");
+            int32_t pick = -1; cudaMemcpy(&pick, d_picks, 4, cudaMemcpyDeviceToHost);
+            if (st.rescored_rows != 0 || pick != exact_pick_from_logits(ref_l, sp, 0))
+                return fail("V_hot==V exact-domain mismatch");
+        }
+        std::printf("PASS: Fix 3 V_hot==V exact-domain (0 rescores) exact across greedy/top_p/Gumbel/subnormal-T\n");
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_logits); cudaFree(d_picks);
+    }
+
+    // 4. certify_max NaN -> -kInf survivor test (0x7FC0u NaN weight, greedy + sampled)
+    {
+        const int V = 1024, V_hot = 128, H = 128;
+        std::vector<uint16_t> h_w((size_t) V * H, __bfloat16_as_ushort(__float2bfloat16_rn(0.01f)));
+        std::vector<float> h_x(H, 1.0f);
+        // Put true peak in tail (V_hot + 50), second peak in tail (V_hot + 60), and NaN weight row (V_hot + 10)
+        for (int i = 0; i < H; ++i) {
+            h_w[(size_t) (V_hot + 50) * H + i] = __bfloat16_as_ushort(__float2bfloat16_rn(0.12f));
+            h_w[(size_t) (V_hot + 60) * H + i] = __bfloat16_as_ushort(__float2bfloat16_rn(0.10f));
+        }
+        h_w[(size_t) (V_hot + 10) * H + 0] = 0x7FC0u;   // BF16 quiet NaN
+        uint16_t* d_w = nullptr; float *d_x = nullptr, *d_logits = nullptr; int32_t* d_picks = nullptr;
+        cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_x, (size_t) H * 4);
+        cudaMalloc(&d_logits, (size_t) V * 4); cudaMalloc(&d_picks, 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x, h_x.data(), (size_t) H * 4, cudaMemcpyHostToDevice);
+
+        CertifiedQ8LmHead head; std::string err;
+        if (!head.build(d_w, V, H, V_hot, 1.0f, true, err)) return fail(err.c_str());
+        const std::vector<float> ref_l = exact_bf16_logits(h_x, h_w, V, H, 1.0f);
+        for (int mode = 0; mode < 4; ++mode) {
+            SamplerParams sp; sp.seed = 0x7FC0ULL; sp.counter = (uint64_t) mode + 5;
+            sp.greedy = (mode == 0);
+            sp.temperature = (mode == 0) ? 0.0f : 0.7f;
+            sp.top_k = 0; sp.top_p = (mode == 1) ? 0.9f : 1.0f;
+            sp.use_gumbel_fgs = (mode == 3);
+            if (!head.certify_and_sample(d_x, 1, sp, d_picks, d_logits, nullptr, 0, nullptr))
+                return fail("certify_max NaN survivor certify failed");
+            int32_t pick = -1; cudaMemcpy(&pick, d_picks, 4, cudaMemcpyDeviceToHost);
+            if (pick != exact_pick_from_logits(ref_l, sp, 0))
+                return fail("certify_max NaN survivor pick mismatch");
+            if (mode == 0 && pick != V_hot + 50) return fail("certify_max NaN survivor greedy did not pick true tail peak");
+        }
+        std::printf("PASS: Fix 3 certify_max NaN (0x7FC0u) -> -kInf survivor test (greedy + sampled)\n");
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_logits); cudaFree(d_picks);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -280,6 +531,7 @@ int main(int argc, char** argv) {
     if (!test_z_ratio_tail_mass_and_mask64(check_timing)) return 1;
     if (!test_scaling_6_10k_real()) return 1;
     if (!test_p0_06_p1_10_and_nan_inf()) return 1;
+    if (!test_fix3_tail_bounds_and_edge_cases()) return 1;
     std::printf("ALL certified_q8_vhead_parity TESTS PASSED\n");
     return 0;
 }

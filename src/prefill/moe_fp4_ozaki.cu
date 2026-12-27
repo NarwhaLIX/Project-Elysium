@@ -7,7 +7,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 
 namespace basalt::prefill::fp4 {
 namespace {
@@ -32,25 +34,39 @@ void ensure_dyn_smem(size_t smem) {
     }
 }
 
-template <bool SWIGLU, bool FLAT, int ROWS_N>
-void launch_smallm(const oz::OzakiKernelArgs& a, int64_t y_blocks, cudaStream_t s) {
-    constexpr size_t kSmem = 2u * (1152u + (size_t) ROWS_N * 72u);
-    const int64_t n_tiles = (a.N + ROWS_N - 1) / ROWS_N;
-    if (n_tiles <= 0 || y_blocks <= 0) return;
-    ensure_dyn_smem<oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N>>(kSmem);
-    oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) y_blocks, 1), 256, kSmem, s>>>(a);
-    ck_oz(cudaGetLastError(), "ozaki smallm");
-}
-
-template <bool SWIGLU, bool FLAT, int ROWS_N>
-void launch_prefill(const oz::OzakiKernelArgs& a, int64_t y_blocks, cudaStream_t s) {
-    constexpr size_t kSmem = 2u * (8u * 1152u + (size_t) ROWS_N * 72u);
+template <bool PREFILL, bool SWIGLU, bool FLAT, int ROWS_N>
+void launch_ozaki(oz::OzakiKernelArgs a, int64_t y_blocks, cudaStream_t s) {
+    constexpr size_t kSmem = PREFILL ? (2u * (8u * 1152u + (size_t) ROWS_N * 72u))
+                                     : (2u * (1152u + (size_t) ROWS_N * 72u));
     static_assert(kSmem <= 73728u, "Ozaki-S3 SMEM must stay <= 73,728 B");
+    constexpr const char* kWhat = PREFILL ? "ozaki prefill" : "ozaki smallm";
+    if (y_blocks <= 0) return;
+    if (a.N <= 0 || a.N > (int64_t) std::numeric_limits<int32_t>::max() - ROWS_N ||
+        a.K <= 0 || a.K > (int64_t) std::numeric_limits<int32_t>::max()) {
+        ck_oz(cudaErrorInvalidConfiguration, kWhat);
+    }
+    if constexpr (SWIGLU) {
+        if (a.N < 2 || (a.N & 1) != 0) ck_oz(cudaErrorInvalidConfiguration, kWhat);
+    }
+    if constexpr (FLAT) {
+        if (y_blocks > (int64_t) std::numeric_limits<int32_t>::max()) ck_oz(cudaErrorInvalidConfiguration, kWhat);
+    }
     const int64_t n_tiles = (a.N + ROWS_N - 1) / ROWS_N;
-    if (n_tiles <= 0 || y_blocks <= 0) return;
-    ensure_dyn_smem<oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N>>(kSmem);
-    oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) y_blocks, 1), 256, kSmem, s>>>(a);
-    ck_oz(cudaGetLastError(), "ozaki prefill");
+    if (n_tiles <= 0) return;
+    if constexpr (PREFILL) ensure_dyn_smem<oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N>>(kSmem);
+    else ensure_dyn_smem<oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N>>(kSmem);
+    constexpr int64_t kMaxGridY = 65535;
+    for (int64_t y0 = 0; y0 < y_blocks;) {
+        const int64_t chunk_y = std::min<int64_t>(kMaxGridY, y_blocks - y0);
+        a.y_offset = y0;
+        if constexpr (PREFILL) {
+            oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
+        } else {
+            oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
+        }
+        ck_oz(cudaGetLastError(), kWhat);
+        y0 += chunk_y;
+    }
 }
 
 void split_a4_ptrs(const void* a4, int64_t a4_rows, int64_t cols, const uint8_t*& codes, const uint8_t*& scales,
@@ -133,12 +149,12 @@ void ozaki_dense_gemm(const uint8_t* w_codes, const uint8_t* w_scales, float w_w
     const bool narrow_n = N <= 1024;
     if (small_m) {
         const int64_t yb = (M + oz::kTSub - 1) / oz::kTSub;
-        if (narrow_n) launch_smallm<false, false, 128>(a, yb, s);
-        else launch_smallm<false, false, 256>(a, yb, s);
+        if (narrow_n) launch_ozaki<false, false, false, 128>(a, yb, s);
+        else launch_ozaki<false, false, false, 256>(a, yb, s);
     } else {
         const int64_t yb = (M + oz::kLargeBlkTokens - 1) / oz::kLargeBlkTokens;
-        if (narrow_n) launch_prefill<false, false, 128>(a, yb, s);
-        else launch_prefill<false, false, 256>(a, yb, s);
+        if (narrow_n) launch_ozaki<true, false, false, 128>(a, yb, s);
+        else launch_ozaki<true, false, false, 256>(a, yb, s);
     }
 }
 
@@ -175,19 +191,19 @@ void ozaki_moe_split(const OzakiMoeArgs& m, void* stream) {
     const bool narrow_n = out_n <= 1024;
     if (m.small_m) {
         if (m.swiglu) {
-            if (narrow_n) launch_smallm<true, true, 128>(a, m.blocks, s);
-            else launch_smallm<true, true, 256>(a, m.blocks, s);
+            if (narrow_n) launch_ozaki<false, true, true, 128>(a, m.blocks, s);
+            else launch_ozaki<false, true, true, 256>(a, m.blocks, s);
         } else {
-            if (narrow_n) launch_smallm<false, true, 128>(a, m.blocks, s);
-            else launch_smallm<false, true, 256>(a, m.blocks, s);
+            if (narrow_n) launch_ozaki<false, false, true, 128>(a, m.blocks, s);
+            else launch_ozaki<false, false, true, 256>(a, m.blocks, s);
         }
     } else {
         if (m.swiglu) {
-            if (narrow_n) launch_prefill<true, true, 128>(a, m.blocks, s);
-            else launch_prefill<true, true, 256>(a, m.blocks, s);
+            if (narrow_n) launch_ozaki<true, true, true, 128>(a, m.blocks, s);
+            else launch_ozaki<true, true, true, 256>(a, m.blocks, s);
         } else {
-            if (narrow_n) launch_prefill<false, true, 128>(a, m.blocks, s);
-            else launch_prefill<false, true, 256>(a, m.blocks, s);
+            if (narrow_n) launch_ozaki<true, false, true, 128>(a, m.blocks, s);
+            else launch_ozaki<true, false, true, 256>(a, m.blocks, s);
         }
     }
 }

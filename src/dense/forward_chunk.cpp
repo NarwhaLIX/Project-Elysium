@@ -10,6 +10,82 @@
 namespace basalt::dense {
 
 namespace {
+struct CublasDec {
+    cublasHandle_t h = nullptr;
+    void* ws = nullptr;
+    size_t ws_bytes = 0;
+};
+
+struct DecGemmShape {
+    int64_t rn;
+    int64_t cols;
+    int64_t full_rows;
+    bool operator==(const DecGemmShape& o) const {
+        return rn == o.rn && cols == o.cols && full_rows == o.full_rows;
+    }
+};
+
+bool layer_has_any_linear(const Layer& L) {
+    for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) {
+        if (l->w != nullptr) return true;
+    }
+    return false;
+}
+
+bool layer_has_no_linears(const Layer& L) { return !layer_has_any_linear(L); }
+
+bool any_layer_populated(const std::vector<Layer>& layers, size_t from) {
+    for (size_t i = from; i < layers.size(); ++i) {
+        if (layer_has_any_linear(layers[i])) return true;
+    }
+    return false;
+}
+
+std::vector<DecGemmShape> collect_decode_nvfp4_split_shapes(const Model& m) {
+    std::vector<DecGemmShape> out;
+    if (m.lb == 0 && m.w.layers.size() > 1 && layer_has_no_linears(m.w.layers[0]) &&
+        any_layer_populated(m.w.layers, 1)) {
+        return out;
+    }
+    auto add_unique = [&](int64_t rn, int64_t cols, int64_t full_rows) {
+        if (rn <= 0 || cols <= 0 || full_rows <= 0) return;
+        const DecGemmShape sh{rn, cols, full_rows};
+        if (std::find(out.begin(), out.end(), sh) == out.end()) out.push_back(sh);
+    };
+    auto add_lin = [&](const Linear& l) {
+        if (l.w == nullptr || l.type != kTypeNvfp4Split || l.rows <= 0 || l.cols <= 0) return;
+        const int64_t step = std::min<int64_t>(l.rows, kDequantSliceRows);
+        add_unique(step, l.cols, l.rows);
+        if (l.rows > kDequantSliceRows && (l.rows % kDequantSliceRows) != 0) {
+            add_unique(l.rows % kDequantSliceRows, l.cols, l.rows);
+        }
+    };
+    auto add_layer = [&](const Layer& L) {
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) {
+            add_lin(*l);
+        }
+    };
+    const int l0 = std::max(0, m.lb);
+    const int l1 = std::min<int>(m.le, (int) m.w.layers.size());
+    for (int il = l0; il < l1; ++il) add_layer(m.w.layers[(size_t) il]);
+    if (m.lb == 0) {
+        add_lin(m.w.head);
+        if (m.o.drafter == Drafter::Mtp) {
+            add_lin(m.w.mtp.fc);
+            add_layer(m.w.mtp.layer);
+        }
+        if (m.o.drafter == Drafter::Block) {
+            for (const Linear& l : m.w.dflash.fc) add_lin(l);
+            for (const BlockDrafter::Layer& D : m.w.dflash.layers) {
+                for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) {
+                    add_lin(*l);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 void cublas_bf16_gemm(cublasHandle_t h, const uint16_t* w_bf16, int64_t rows, int64_t cols, const uint16_t* x_bf16,
                       int T, float* y, int64_t ld_y) {
     const float alpha = 1.0f, beta = 0.0f;
@@ -22,19 +98,123 @@ void cublas_bf16_gemm(cublasHandle_t h, const uint16_t* w_bf16, int64_t rows, in
 
 bool init_cublas(Model& m, std::string& err) {
     const core::OnDevice on(m.dev);
-    auto mk = [&](void*& slot) -> bool {
-        cublasHandle_t h = nullptr;
-        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return false;
-        slot = h; return true;
+    auto* dec = new CublasDec();
+    m.cublas_dec = dec;
+    if (cublasCreate(&dec->h) != CUBLAS_STATUS_SUCCESS) {
+        destroy_cublas(m);
+        err = m.o.arch + ": cublasCreate failed";
+        return false;
+    }
+    cublasHandle_t pre = nullptr;
+    if (cublasCreate(&pre) != CUBLAS_STATUS_SUCCESS) {
+        destroy_cublas(m);
+        err = m.o.arch + ": cublasCreate failed";
+        return false;
+    }
+    m.cublas_pre = pre;
+
+    const std::vector<DecGemmShape> shapes = collect_decode_nvfp4_split_shapes(m);
+    if (shapes.empty()) return true;
+
+    int cc_major = 0;
+    (void) cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, m.dev);
+    const size_t want_ws = (cc_major >= 9) ? (32ull << 20) : (4ull << 20);
+    if (cudaMalloc(&dec->ws, want_ws) != cudaSuccess) {
+        destroy_cublas(m);
+        (void) cudaGetLastError();
+        err = m.o.arch + ": out of device memory for decode cuBLAS workspace";
+        return false;
+    }
+    dec->ws_bytes = want_ws;
+    if (cublasSetStream(dec->h, nullptr) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(dec->h, dec->ws, dec->ws_bytes) != CUBLAS_STATUS_SUCCESS) {
+        destroy_cublas(m);
+        err = m.o.arch + ": configuring decode cuBLAS handle failed";
+        return false;
+    }
+
+    float* y_buf = nullptr;
+    size_t y_cap = 0;
+    auto consider_y = [&](float* ptr, size_t cap) {
+        if (ptr != nullptr && cap > y_cap) {
+            y_buf = ptr;
+            y_cap = cap;
+        }
     };
-    if (!mk(m.cublas_dec) || !mk(m.cublas_pre)) { destroy_cublas(m); err = m.o.arch + ": cublasCreate failed"; return false; }
+    const size_t W = m.rows > 0 ? (size_t) m.rows : 0;
+    const size_t H = m.g.n_embd > 0 ? (size_t) m.g.n_embd : 0;
+    const size_t V = m.g.n_vocab > 0 ? (size_t) m.g.n_vocab : 0;
+    const size_t AQ = (m.g.n_head > 0 && m.g.head_dim > 0) ? (size_t) m.g.n_head * (size_t) m.g.head_dim : 0;
+    const size_t FF = m.g.n_ff > 0 ? (size_t) m.g.n_ff : 0;
+    const size_t C = (m.g.gdn_layers() > 0 && m.g.conv_channels() > 0) ? (size_t) m.g.conv_channels() : 0;
+    if (W > 0) {
+        if (V > 0) consider_y(m.ws.hl, W * V);
+        if (AQ > 0) consider_y(m.ws.qfull, W * 2 * AQ);
+        if (FF > 0) consider_y(m.ws.g, W * FF);
+        if (C > 0) consider_y(m.ws.rq, W * C);
+        if (H > 0) consider_y(m.ws.tmp, W * H);
+    }
+    const int64_t widest_dec = std::max<int64_t>(
+        {2 * (int64_t) m.g.n_embd, (int64_t) m.g.n_ff, (int64_t) m.g.value_width(), (int64_t) AQ});
+    if (!m.ws.bf16_w || !m.ws.xq || !y_buf || y_cap < 1 || widest_dec < 64 || m.rows <= 0) {
+        destroy_cublas(m);
+        err = m.o.arch + ": decode scratch unavailable for cuBLAS warmup";
+        return false;
+    }
+
+    const auto* wq_u8 = static_cast<const uint8_t*>(m.ws.xq);
+    kernels::dequant_nvfp4_split_to_bf16(wq_u8, wq_u8 + 32, y_buf, 0, 1, 64, m.ws.bf16_w, nullptr, false);
+    if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaStreamSynchronize(nullptr);
+        destroy_cublas(m);
+        (void) cudaGetLastError();
+        err = m.o.arch + ": decode NVFP4 dequant warmup failed";
+        return false;
+    }
+
+    const int max_n = (m.o.sessions <= 1) ? std::min(m.rows, kWindow) : m.rows;
+    const auto* x16 = static_cast<const uint16_t*>(m.ws.xq);
+    const float alpha = 1.0f, beta = 0.0f;
+    for (const DecGemmShape& sh : shapes) {
+        if (sh.cols > widest_dec || sh.rn > kDequantSliceRows) continue;
+        for (int n_w = 1; n_w <= max_n; ++n_w) {
+            const int64_t ld_y = ((size_t) sh.full_rows * (size_t) n_w <= y_cap) ? sh.full_rows : sh.rn;
+            if ((size_t) ld_y * (size_t) n_w > y_cap) continue;
+            const cublasStatus_t st = cublasGemmEx(
+                dec->h, CUBLAS_OP_T, CUBLAS_OP_N, (int) sh.rn, n_w, (int) sh.cols, &alpha,
+                m.ws.bf16_w, CUDA_R_16BF, (int) sh.cols, x16, CUDA_R_16BF, (int) sh.cols,
+                &beta, y_buf, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                (void) cudaStreamSynchronize(nullptr);
+                destroy_cublas(m);
+                (void) cudaGetLastError();
+                err = m.o.arch + ": decode cuBLAS warmup failed (" + std::to_string((int) st) + ")";
+                return false;
+            }
+        }
+    }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        destroy_cublas(m);
+        (void) cudaGetLastError();
+        err = m.o.arch + ": decode cuBLAS warmup sync failed";
+        return false;
+    }
     return true;
 }
 
 void destroy_cublas(Model& m) {
     const core::OnDevice on(m.dev);
-    if (m.cublas_dec) { cublasDestroy(static_cast<cublasHandle_t>(m.cublas_dec)); m.cublas_dec = nullptr; }
-    if (m.cublas_pre) { cublasDestroy(static_cast<cublasHandle_t>(m.cublas_pre)); m.cublas_pre = nullptr; }
+    if (m.cublas_dec) {
+        auto* dec = static_cast<CublasDec*>(m.cublas_dec);
+        if (dec->h) cublasDestroy(dec->h);
+        if (dec->ws) cudaFree(dec->ws);
+        delete dec;
+        m.cublas_dec = nullptr;
+    }
+    if (m.cublas_pre) {
+        cublasDestroy(static_cast<cublasHandle_t>(m.cublas_pre));
+        m.cublas_pre = nullptr;
+    }
 }
 
 void lossless_chunk_act(Model& m, const float* x, int, int64_t cols, int T, cudaStream_t s) {
@@ -42,8 +222,22 @@ void lossless_chunk_act(Model& m, const float* x, int, int64_t cols, int T, cuda
 }
 
 void lossless_gemm(Model& m, const Linear& l, const void* x_bf16, float* y, int T, cudaStream_t s, bool prefill) {
-    auto h = static_cast<cublasHandle_t>(prefill ? m.cublas_pre : m.cublas_dec);
-    cublasSetStream(h, s);
+    auto* dec = prefill ? nullptr : static_cast<CublasDec*>(m.cublas_dec);
+    cublasHandle_t h = prefill ? static_cast<cublasHandle_t>(m.cublas_pre) : (dec ? dec->h : nullptr);
+    if (!h) {
+        basalt::log::error("basalt", "dense: cuBLAS handle is null");
+        std::abort();
+    }
+    if (const cublasStatus_t st = cublasSetStream(h, s); st != CUBLAS_STATUS_SUCCESS) {
+        basalt::log::error("basalt", "dense: cublasSetStream failed (%d)", (int) st);
+        std::abort();
+    }
+    if (!prefill && dec && dec->ws) {
+        if (const cublasStatus_t st = cublasSetWorkspace(h, dec->ws, dec->ws_bytes); st != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "dense: cublasSetWorkspace failed (%d)", (int) st);
+            std::abort();
+        }
+    }
     const auto* x16 = static_cast<const uint16_t*>(x_bf16);
     if (l.type == kTypeBf16) {
         cublas_bf16_gemm(h, static_cast<const uint16_t*>(l.w), l.rows, l.cols, x16, T, y, l.rows);

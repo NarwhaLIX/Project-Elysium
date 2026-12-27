@@ -241,6 +241,102 @@ void test_crest_and_ozaki_parity() {
     cudaFree(dx); cudaFree(dy); cudaFree(dwc); cudaFree(dws); cudaFree(da4); cudaFree(duf); cudaFree(dladder_uf);
 }
 
+void test_ozaki_grid_y_chunking() {
+    const int H = 256, F = 128, E = 2;
+    const size_t blob = moe::blob_bytes(moe::kTypeNvfp4Split, H, F);
+    const size_t pc = (size_t) H * (size_t) F / 2, ps = (size_t) H * (size_t) F / 16;
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+
+    std::vector<uint8_t> hblobs((size_t) E * blob, 0);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* dst = hblobs.data() + (size_t) e * blob;
+        for (size_t i = 0; i < 3 * pc; ++i) dst[i] = (uint8_t) byte_d(rng);
+        for (size_t i = 0; i < 3 * ps; ++i) dst[3 * pc + i] = (uint8_t) (0x28 + (i % 0x20));
+        const float tail[4] = {0.02f, 0.025f, 0.03f, 0.0f};
+        std::memcpy(dst + 3 * pc + 3 * ps, tail, 16);
+    }
+
+    const int M_max = 128;
+    std::vector<float> hx((size_t) M_max * (size_t) H);
+    for (float& v : hx) v = ud(rng);
+
+    uint8_t *d_blobs = nullptr, *d_a4 = nullptr;
+    float *d_x = nullptr, *d_dst_ref = nullptr, *d_dst_chunk = nullptr;
+    uint16_t *d_bf_ref = nullptr, *d_bf_chunk = nullptr;
+    int32_t *d_bounds = nullptr, *d_blk_ref = nullptr, *d_blk_chunk = nullptr;
+    cudaMalloc(&d_blobs, hblobs.size());
+    cudaMalloc(&d_a4, ozaki_a4_bytes(M_max, H));
+    cudaMalloc(&d_x, hx.size() * 4);
+    cudaMalloc(&d_dst_ref, (size_t) M_max * (size_t) H * 4);
+    cudaMalloc(&d_dst_chunk, (size_t) M_max * (size_t) H * 4);
+    cudaMalloc(&d_bf_ref, (size_t) M_max * (size_t) F * 2);
+    cudaMalloc(&d_bf_chunk, (size_t) M_max * (size_t) F * 2);
+    cudaMalloc(&d_bounds, 3 * 4);
+    cudaMalloc(&d_blk_ref, 3 * 4);
+    cudaMalloc(&d_blk_chunk, 3 * 4);
+
+    cudaMemcpy(d_blobs, hblobs.data(), hblobs.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+    const int32_t h_blk_ref[3] = {0, 1, 5};
+    const int32_t h_blk_chunk[3] = {0, 65534, 65538};
+    cudaMemcpy(d_blk_ref, h_blk_ref, sizeof(h_blk_ref), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_blk_chunk, h_blk_chunk, sizeof(h_blk_chunk), cudaMemcpyHostToDevice);
+
+    const std::vector<float> f_sentinel((size_t) M_max * (size_t) H, -1234.5f);
+    const std::vector<uint16_t> bf_sentinel((size_t) M_max * (size_t) F, 0x5555u);
+
+    for (bool small_m : {false, true}) {
+        const int M = small_m ? 20 : 128;
+        const int32_t h_bounds[3] = {0, 0, M};
+        cudaMemcpy(d_bounds, h_bounds, sizeof(h_bounds), cudaMemcpyHostToDevice);
+
+        // 1. swiglu = true (gate+up -> dst_bf16)
+        ozaki_quantize_f32(d_x, nullptr, M, H, H, d_a4, nullptr);
+        cudaMemcpy(d_bf_ref, bf_sentinel.data(), (size_t) M * (size_t) F * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bf_chunk, bf_sentinel.data(), (size_t) M * (size_t) F * 2, cudaMemcpyHostToDevice);
+        OzakiMoeArgs a{};
+        a.base = d_blobs; a.stride = blob; a.bounds = d_bounds; a.n_experts = E; a.hidden = H; a.ff = F;
+        a.w_rows = 2 * F; a.w_cols = H; a.a4 = d_a4; a.a4_rows = M; a.ld_dst = F; a.swiglu = true; a.small_m = small_m;
+        a.blk_off = d_blk_ref; a.blocks = 5; a.dst_bf16 = d_bf_ref;
+        ozaki_moe_split(a, nullptr);
+        a.blk_off = d_blk_chunk; a.blocks = 65538; a.dst_bf16 = d_bf_chunk;
+        ozaki_moe_split(a, nullptr);
+        std::vector<uint16_t> hb_ref((size_t) M * (size_t) F), hb_chk((size_t) M * (size_t) F);
+        cudaMemcpy(hb_ref.data(), d_bf_ref, hb_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hb_chk.data(), d_bf_chunk, hb_chk.size() * 2, cudaMemcpyDeviceToHost);
+        const bool ok_gu = (cudaGetLastError() == cudaSuccess) &&
+                           (std::memcmp(hb_ref.data(), hb_chk.data(), hb_ref.size() * 2) == 0) &&
+                           (std::memcmp(hb_chk.data(), bf_sentinel.data(), hb_chk.size() * 2) != 0);
+        check(ok_gu, small_m ? "Ozaki-S3 gridDim.y>65535 chunking small_m=true swiglu=true 0-ULP"
+                             : "Ozaki-S3 gridDim.y>65535 chunking small_m=false swiglu=true 0-ULP");
+
+        // 2. swiglu = false (down -> dst_f32)
+        ozaki_quantize_bf16(d_bf_ref, nullptr, M, F, F, d_a4, nullptr);
+        cudaMemcpy(d_dst_ref, f_sentinel.data(), (size_t) M * (size_t) H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dst_chunk, f_sentinel.data(), (size_t) M * (size_t) H * 4, cudaMemcpyHostToDevice);
+        OzakiMoeArgs d = a;
+        d.swiglu = false; d.w_rows = H; d.w_cols = F; d.dst_bf16 = nullptr; d.ld_dst = H;
+        d.blk_off = d_blk_ref; d.blocks = 5; d.dst_f32 = d_dst_ref;
+        ozaki_moe_split(d, nullptr);
+        d.blk_off = d_blk_chunk; d.blocks = 65538; d.dst_f32 = d_dst_chunk;
+        ozaki_moe_split(d, nullptr);
+        std::vector<float> hf_ref((size_t) M * (size_t) H), hf_chk((size_t) M * (size_t) H);
+        cudaMemcpy(hf_ref.data(), d_dst_ref, hf_ref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hf_chk.data(), d_dst_chunk, hf_chk.size() * 4, cudaMemcpyDeviceToHost);
+        const bool ok_dn = (cudaGetLastError() == cudaSuccess) &&
+                           (std::memcmp(hf_ref.data(), hf_chk.data(), hf_ref.size() * 4) == 0) &&
+                           (std::memcmp(hf_chk.data(), f_sentinel.data(), hf_chk.size() * 4) != 0);
+        check(ok_dn, small_m ? "Ozaki-S3 gridDim.y>65535 chunking small_m=true swiglu=false 0-ULP"
+                             : "Ozaki-S3 gridDim.y>65535 chunking small_m=false swiglu=false 0-ULP");
+    }
+
+    cudaFree(d_blobs); cudaFree(d_a4); cudaFree(d_x);
+    cudaFree(d_dst_ref); cudaFree(d_dst_chunk); cudaFree(d_bf_ref); cudaFree(d_bf_chunk);
+    cudaFree(d_bounds); cudaFree(d_blk_ref); cudaFree(d_blk_chunk);
+}
+
 void test_bf16_and_f8_w8a16_prefill_decode() {
     const int M = 8, N = 512, K = 1024;
     std::mt19937 rng(7);
@@ -528,6 +624,7 @@ int main(int argc, char** argv) {
 
     test_prmt_lut();
     test_crest_and_ozaki_parity();
+    test_ozaki_grid_y_chunking();
     test_bf16_and_f8_w8a16_prefill_decode();
 
     std::string home;

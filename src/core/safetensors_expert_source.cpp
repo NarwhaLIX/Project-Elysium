@@ -7,11 +7,143 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
 
 namespace basalt::core {
+
+namespace {
+
+size_t float_dtype_bytes(StDtype dt) {
+    if (dt == StDtype::F32) return 4;
+    if (dt == StDtype::BF16 || dt == StDtype::F16) return 2;
+    return 0;
+}
+
+uint64_t shape_numel(const SmallShape& s) {
+    uint64_t n = 1;
+    for (uint64_t d : s) {
+        if (d == 0 || d > std::numeric_limits<uint64_t>::max() / n) return 0;
+        n *= d;
+    }
+    return n;
+}
+
+float f16_bits_to_f32(uint16_t b) {
+    const uint32_t s = (uint32_t) (b & 0x8000u) << 16, e = (b >> 10) & 0x1Fu, m = b & 0x3FFu;
+    if (e == 0 && m != 0) {
+        const float v = std::ldexp((float) m, -24);
+        return s ? -v : v;
+    }
+    const uint32_t u = s | (e == 0 ? 0u : e == 31 ? (0x7F800000u | (m << 13)) : (((e + 112u) << 23) | (m << 13)));
+    float out = 0.0f;
+    std::memcpy(&out, &u, 4);
+    return out;
+}
+
+struct ScaleReq {
+    uint64_t off;
+    uint32_t li, ei;
+    int shard_idx;
+    StDtype dt;
+    uint8_t role, recip;
+};
+
+bool read_nvfp4_scales_batch(const SafetensorsDir& dir, const std::vector<LayerExpertsMeta>& layers,
+                             std::vector<std::vector<ExpertEntry>>& entries, int n_layers, int li_begin, int li_end,
+                             const std::string& lp, std::string& err) {
+    static constexpr const char* kRoles[3] = {"gate_proj", "up_proj", "down_proj"};
+    const auto& shards = dir.shard_paths();
+    size_t est = 0;
+    for (int li = li_begin; li < li_end; ++li) {
+        if (layers[(size_t) li].kind == ExpertLayoutKind::Nvfp4Split6) est += entries[(size_t) li].size() * 3;
+    }
+    std::vector<ScaleReq> reqs;
+    reqs.reserve(est);
+    std::string key;
+    key.reserve(128);
+    for (int li = li_begin; li < li_end; ++li) {
+        if (layers[(size_t) li].kind != ExpertLayoutKind::Nvfp4Split6) continue;
+        key.clear();
+        if (li == n_layers) {
+            key.append("mtp.layers.0.mlp.experts.");
+        } else {
+            key.append(lp);
+            key.append("layers.");
+            key.append(std::to_string(li));
+            key.append(".mlp.experts.");
+        }
+        const size_t lbase_len = key.size();
+        for (size_t ei = 0; ei < entries[(size_t) li].size(); ++ei) {
+            key.resize(lbase_len);
+            key.append(std::to_string(ei));
+            key.push_back('.');
+            const size_t ebase_len = key.size();
+            for (uint8_t m = 0; m < 3; ++m) {
+                key.resize(ebase_len);
+                key.append(kRoles[m]);
+                const size_t rbase_len = key.size();
+                key.append(".weight_scale_2");
+                const ShardTensor* st = dir.find_raw(key);
+                uint8_t recip = 0;
+                if (!st) {
+                    key.resize(rbase_len);
+                    key.append(".weight_global_scale");
+                    st = dir.find_raw(key);
+                    recip = 1;
+                }
+                if (!st) continue;
+                const size_t db = float_dtype_bytes(st->dtype);
+                if (st->shard_idx < 0 || (size_t) st->shard_idx >= shards.size() || db == 0 ||
+                    shape_numel(st->shape) != 1ull || st->nbytes != db) {
+                    err = "safetensors_expert_source: invalid NVFP4 scalar scale '" + key + "'";
+                    return false;
+                }
+                reqs.push_back({st->data_offset, (uint32_t) li, (uint32_t) ei, st->shard_idx, st->dtype, m, recip});
+            }
+        }
+    }
+    std::sort(reqs.begin(), reqs.end(), [](const ScaleReq& a, const ScaleReq& b) {
+        return a.shard_idx < b.shard_idx || (a.shard_idx == b.shard_idx && a.off < b.off);
+    });
+    int cur_shard = -1, cur_fd = -1;
+    struct FdGuard { int& fd; ~FdGuard() { if (fd >= 0) platform::close_fd(fd); } } guard{cur_fd};
+    for (const ScaleReq& r : reqs) {
+        if (r.shard_idx != cur_shard) {
+            if (cur_fd >= 0) {
+                platform::close_fd(cur_fd);
+                cur_fd = -1;
+            }
+            cur_fd = platform::open_fd_utf8(shards[(size_t) r.shard_idx]);
+            if (cur_fd < 0) {
+                err = "cannot open shard " + shards[(size_t) r.shard_idx];
+                return false;
+            }
+            cur_shard = r.shard_idx;
+        }
+        const size_t db = float_dtype_bytes(r.dt);
+        uint8_t buf[4]{};
+        if (!platform::pread_all(cur_fd, buf, db, r.off)) {
+            err = "short read on expert scale";
+            return false;
+        }
+        float v = 1.0f;
+        if (r.dt == StDtype::F32) {
+            std::memcpy(&v, buf, 4);
+        } else {
+            uint16_t b = 0;
+            std::memcpy(&b, buf, 2);
+            v = (r.dt == StDtype::BF16) ? bf16_bits_to_f32(b) : f16_bits_to_f32(b);
+        }
+        entries[(size_t) r.li][(size_t) r.ei].ws2[r.role] =
+            r.recip ? (v != 0.0f ? (float) (1.0 / (double) v) : 0.0f) : v;
+    }
+    return true;
+}
+
+}  // namespace
 
 void mask_variable_expert_logits(float* logits, int ld, int n_tokens, int e_max, int e_layer) {
     if (!logits || e_layer >= e_max || n_tokens <= 0) return;
@@ -24,25 +156,47 @@ void mask_variable_expert_logits(float* logits, int ld, int n_tokens, int e_max,
 }
 
 bool SafetensorsExpertSource::open(const SafetensorsDir& dir, std::string& err) {
+    auto reset_state = [&]() {
+        dir_ = nullptr;
+        n_layers_ = max_experts_ = hidden_ = ff_ = 0;
+        has_mtp_experts_ = false;
+        layers_.clear();
+        entries_.clear();
+    };
+    reset_state();
     dir_ = &dir;
     n_layers_ = dir.n_layers();
     max_experts_ = dir.n_experts();
     hidden_ = dir.n_embd();
     ff_ = dir.moe_ff();
-    has_mtp_experts_ = false;
-    layers_.clear();
-    entries_.clear();
     if (n_layers_ <= 0 || max_experts_ <= 0 || hidden_ <= 0 || ff_ <= 0) {
+        reset_state();
         err = "safetensors_expert_source: model has no routed experts";
         return false;
     }
     const std::string& lp = dir.layer_prefix();
     for (int l = 0; l < n_layers_; ++l) {
-        if (!index_layer(dir, l, lp + "layers." + std::to_string(l) + ".", false, err)) return false;
+        if (!index_layer(dir, l, lp + "layers." + std::to_string(l) + ".", false, err)) {
+            reset_state();
+            return false;
+        }
+    }
+    if (!dir.metadata_only() &&
+        !read_nvfp4_scales_batch(dir, layers_, entries_, n_layers_, 0, n_layers_, lp, err)) {
+        reset_state();
+        return false;
     }
     if (dir.has_mtp()) {
         std::string mtp_err;
-        if (index_layer(dir, n_layers_, "mtp.layers.0.", true, mtp_err)) has_mtp_experts_ = true;
+        if (index_layer(dir, n_layers_, "mtp.layers.0.", true, mtp_err)) {
+            if (!dir.metadata_only() &&
+                !read_nvfp4_scales_batch(dir, layers_, entries_, n_layers_, n_layers_, n_layers_ + 1, lp, mtp_err)) {
+                layers_.resize((size_t) n_layers_);
+                entries_.resize((size_t) n_layers_);
+            } else {
+                has_mtp_experts_ = true;
+            }
+        }
     }
     return true;
 }
@@ -144,22 +298,6 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
             ent.slices[3] = {ds->shard_idx, ds->data_offset, 3 * pc, ps};
             ent.slices[4] = {gs->shard_idx, gs->data_offset, 3 * pc + ps, ps};
             ent.slices[5] = {us->shard_idx, us->data_offset, 3 * pc + 2 * ps, ps};
-            if (!dir.metadata_only()) {
-                const char* roles[3] = {"gate_proj", "up_proj", "down_proj"};
-                for (int m = 0; m < 3; ++m) {
-                    const std::string k2 = ep + roles[m] + ".weight_scale_2";
-                    const std::string kg = ep + roles[m] + ".weight_global_scale";
-                    float v = 1.0f;
-                    if (dir.find_raw(k2)) {
-                        if (!dir.read_raw_scalar_f32(k2, v, err)) return false;
-                    } else if (dir.find_raw(kg)) {
-                        if (!dir.read_raw_scalar_f32(kg, v, err)) return false;
-                        v = v != 0.0f ? (float) (1.0 / (double) v) : 0.0f;
-                    }
-                    ent.ws2[m] = v;
-                }
-                ent.ws2[3] = 0.0f;
-            }
         } else {
             ent.n_slices = 3;
             ent.slices[0] = {dw->shard_idx, dw->data_offset, 0, bf_mat};

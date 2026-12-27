@@ -23,6 +23,7 @@ struct OzakiKernelArgs {
     int64_t M = 0, N = 0, K = 0, ld_dst = 0;
     float gate_softcap = 0.0f, up_softcap = 0.0f, swiglu_limit = 0.0f;
     int gelu = 0;
+    int64_t y_offset = 0;
 };
 
 __device__ __forceinline__ float oz_gate_act(const OzakiKernelArgs& a, float g, float u) {
@@ -180,14 +181,18 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
     __shared__ int64_t tok_s[kTSub];
 
     const int nb_blk = blockIdx.x;
-    int j = 0, tp = blockIdx.y;
+    const int64_t y = a.y_offset + (int64_t) blockIdx.y;
+    int j = 0;
+    int64_t tp = y;
     int64_t row0 = 0, cnt = a.M;
     if constexpr (FLAT) {
-        if ((int) blockIdx.y >= a.blk_off[a.n_experts]) return;
-        find_expert_block(a.blk_off, a.n_experts, blockIdx.y, j, tp);
+        if (y >= (int64_t) a.blk_off[a.n_experts]) return;
+        int tp32 = 0;
+        find_expert_block(a.blk_off, a.n_experts, (int) y, j, tp32);
+        tp = tp32;
         row0 = a.bounds[j]; cnt = a.bounds[j + 1] - row0;
     }
-    const int64_t first = (int64_t) tp * kTSub;
+    const int64_t first = tp * kTSub;
     if (first >= cnt) return;
     const int tok_cnt = (int) min((int64_t) kTSub, cnt - first), active_ar = tok_cnt * kSlices;
     if (threadIdx.x < kTSub) {
@@ -270,14 +275,18 @@ __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelAr
     __shared__ int64_t tok_s[kLargeBlkTokens];
 
     const int nb_blk = blockIdx.x;
-    int j = 0, tp = blockIdx.y;
+    const int64_t y = a.y_offset + (int64_t) blockIdx.y;
+    int j = 0;
+    int64_t tp = y;
     int64_t row0 = 0, cnt = a.M;
     if constexpr (FLAT) {
-        if ((int) blockIdx.y >= a.blk_off[a.n_experts]) return;
-        find_expert_block(a.blk_off, a.n_experts, blockIdx.y, j, tp);
+        if (y >= (int64_t) a.blk_off[a.n_experts]) return;
+        int tp32 = 0;
+        find_expert_block(a.blk_off, a.n_experts, (int) y, j, tp32);
+        tp = tp32;
         row0 = a.bounds[j]; cnt = a.bounds[j + 1] - row0;
     }
-    const int64_t first = (int64_t) tp * kLargeBlkTokens;
+    const int64_t first = tp * kLargeBlkTokens;
     if (first >= cnt) return;
     const int blk_toks = (int) min((int64_t) kLargeBlkTokens, cnt - first);
     if (threadIdx.x < kLargeBlkTokens) {

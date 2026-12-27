@@ -700,7 +700,8 @@ bool bind_numa_memory(void* addr, uint64_t bytes, int numa_node) {
 #if defined(__linux__) && defined(SYS_mbind)
     if (!addr || !bytes || numa_node < 0 || numa_node >= 64 || numa_node >= (int) (sizeof(unsigned long) * 8)) return false;
     uint64_t free_b = 0;
-    if (std::ifstream in("/sys/devices/system/node/node" + std::to_string(numa_node) + "/meminfo"))
+    std::ifstream in("/sys/devices/system/node/node" + std::to_string(numa_node) + "/meminfo");
+    if (in)
         for (std::string l; std::getline(in, l);)
             if (const size_t p = l.find("MemFree:"); p != std::string::npos) {
                 unsigned long long kb = 0; if (std::sscanf(l.c_str() + p + 8, "%llu", &kb) == 1) free_b = (uint64_t) kb * 1024ull; break;

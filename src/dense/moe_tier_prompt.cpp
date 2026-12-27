@@ -267,7 +267,7 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
     if (max_off > 0 && stage_bytes < desired_stage) {
         size_t free_b = 0, tot_b = 0;
         const bool have_room = core::gpu_mem_info(&free_b, &tot_b) == cudaSuccess && free_b > desired_stage + (256ull << 20);
-        uint64_t want = have_room ? desired_stage : (stage_bytes < blob_aligned ? std::min(desired_stage, 32ull * blob_aligned) : 0);
+        uint64_t want = have_room ? desired_stage : (stage_bytes < blob_aligned ? std::min<uint64_t>(desired_stage, 32ull * blob_aligned) : 0);
         while (want >= blob_aligned) {
             if (cudaMalloc((void**) &owned_stage, (size_t) want) == cudaSuccess) { stage_buf = owned_stage; stage_bytes = want; break; }
             (void) cudaGetLastError();

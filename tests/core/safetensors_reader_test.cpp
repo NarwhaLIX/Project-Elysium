@@ -7,6 +7,7 @@
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
 
 #ifdef BASALT_HAS_QWEN35
@@ -244,11 +245,408 @@ void test_snapshot(const std::string& label, const std::string& path, size_t exp
     }
 }
 
+struct SyntheticTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> data;
+};
+
+struct TempDirGuard {
+    fs::path dir;
+    explicit TempDirGuard(const std::string& tag) {
+        const auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = to_path(basalt::platform::temp_dir()) /
+              ("basalt_st_test_" + tag + "_" + std::to_string((unsigned long long) ns));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+bool write_text(const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(s.data(), (std::streamsize) s.size());
+    return (bool) f;
+}
+
+bool write_shard(const fs::path& p, const std::vector<SyntheticTensor>& tensors) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        if (i > 0) hdr += ",";
+        hdr += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < t.shape.size(); ++j) {
+            if (j > 0) hdr += ",";
+            hdr += std::to_string(t.shape[j]);
+        }
+        const uint64_t end = off + (uint64_t) t.data.size();
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+        off = end;
+    }
+    hdr += "}";
+    const uint64_t hlen = (uint64_t) hdr.size();
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), (std::streamsize) hdr.size());
+    for (const auto& t : tensors) {
+        if (!t.data.empty()) f.write(reinterpret_cast<const char*>(t.data.data()), (std::streamsize) t.data.size());
+    }
+    return (bool) f;
+}
+
+std::vector<uint8_t> f32_bytes(const std::vector<float>& vals) {
+    std::vector<uint8_t> out(vals.size() * 4);
+    std::memcpy(out.data(), vals.data(), out.size());
+    return out;
+}
+
+std::vector<uint8_t> bf16_bytes(const std::vector<float>& vals) {
+    std::vector<uint8_t> out(vals.size() * 2);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        const uint16_t b = f32_to_bf16_rn(vals[i]);
+        std::memcpy(out.data() + i * 2, &b, 2);
+    }
+    return out;
+}
+
+std::vector<uint8_t> f16_bytes_raw(const std::vector<uint16_t>& bits) {
+    std::vector<uint8_t> out(bits.size() * 2);
+    std::memcpy(out.data(), bits.data(), out.size());
+    return out;
+}
+
+void test_fix1b_fp8_hardening() {
+    // 1. Main suite: FP8 [1,1] normal linear + token_embd [1,1] + [B_r,1] + [1,cols] w/ weight_block_size
+    //    + 192x192 weight_block_size key-level fallback + mismatch + transposed + invalid 1D + U8 scale dtype
+    {
+        TempDirGuard td("fp8_main");
+        const std::string cfg =
+            "{"
+            "\"model_type\":\"qwen3_5\","
+            "\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]},"
+            "\"text_config\":{"
+            "  \"model_type\":\"qwen3_5_text\","
+            "  \"num_hidden_layers\":2,\"hidden_size\":8,\"vocab_size\":8,"
+            "  \"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":8,"
+            "  \"intermediate_size\":8,\"layer_types\":[\"full_attention\",\"full_attention\"],"
+            "  \"quantization_config\":{\"quant_method\":\"fp8\"}"
+            "}}";
+        check(write_text(td.dir / "config.json", cfg), "fix1b: write main config.json");
+
+        std::vector<uint8_t> f8_64(64, 0x38u);  // 0x38 = 1.0f in E4M3FN
+        std::vector<uint8_t> f8_32(32, 0x38u);
+        std::vector<uint8_t> f8_192(192 * 192, 0x38u);
+        std::vector<uint8_t> f8_128(128 * 128, 0x38u);
+        std::vector<SyntheticTensor> ts = {
+            // [1,1] scalar on normal linear -> native kGgmlF8 + .scale {1}
+            {"model.layers.0.self_attn.k_proj.weight", "F8_E4M3", {8, 8}, f8_64},
+            {"model.layers.0.self_attn.k_proj.weight_scale", "F32", {1, 1}, f32_bytes({0.25f})},
+            // [1,1] scalar on token_embd -> kGgmlBf16 unpacked (never kGgmlF8)
+            {"model.embed_tokens.weight", "F8_E4M3", {8, 8}, f8_64},
+            {"model.embed_tokens.weight_scale", "F32", {1, 1}, f32_bytes({0.5f})},
+            // [1, cols] per-column with declared weight_block_size -> passes!
+            {"model.layers.0.self_attn.o_proj.weight", "F8_E4M3", {8, 4}, f8_32},
+            {"model.layers.0.self_attn.o_proj.weight_scale", "F32", {1, 4}, f32_bytes({0.25f, 0.5f, 1.0f, 2.0f})},
+            // 192x192 with [2,2] scale & key-level fallback weight_block_size=[128,128] -> (100,100) uses block (0,0)
+            {"model.layers.0.mlp.gate_proj.weight", "F8_E4M3", {192, 192}, f8_192},
+            {"model.layers.0.mlp.gate_proj.weight_scale", "F32", {2, 2}, f32_bytes({1.0f, 2.0f, 3.0f, 4.0f})},
+            // Declared weight_block_size=[128,128] mismatch on divisible 128x128 with [2,2] scale -> MUST error
+            {"model.layers.0.mlp.up_proj.weight", "F8_E4M3", {128, 128}, f8_128},
+            {"model.layers.0.mlp.up_proj.weight_scale", "F32", {2, 2}, f32_bytes({1.0f, 1.0f, 1.0f, 1.0f})},
+            // Transposed [4,8] on [8,4] -> error
+            {"model.layers.0.self_attn.q_proj.weight", "F8_E4M3", {8, 4}, f8_32},
+            {"model.layers.0.self_attn.q_proj.weight_scale", "F32", {4, 8}, f32_bytes(std::vector<float>(32, 1.0f))},
+            // Invalid 1D [3] on [8,4] -> error
+            {"model.layers.0.self_attn.v_proj.weight", "F8_E4M3", {8, 4}, f8_32},
+            {"model.layers.0.self_attn.v_proj.weight_scale", "F32", {3}, f32_bytes({1.0f, 1.0f, 1.0f})},
+            // U8 scale dtype -> error (both unpacked and scalar scale tensor)
+            {"model.layers.0.mlp.down_proj.weight", "F8_E4M3", {8, 4}, f8_32},
+            {"model.layers.0.mlp.down_proj.weight_scale", "U8", {8, 1}, std::vector<uint8_t>(8, 1)},
+            {"model.layers.1.self_attn.q_proj.weight", "F8_E4M3", {8, 8}, f8_64},
+            {"model.layers.1.self_attn.q_proj.weight_scale", "U8", {1, 1}, std::vector<uint8_t>(1, 1)},
+        };
+        check(write_shard(td.dir / "model.safetensors", ts), "fix1b: write main shard");
+
+        SafetensorsDir st;
+        std::string err;
+        check(st.open(from_path(td.dir), err), "fix1b: open main fixture");
+        const MappedTensor* mk = st.find_mapped("blk.0.attn_k.weight");
+        const MappedTensor* mks = st.find_mapped("blk.0.attn_k.scale");
+        check(mk && mk->ggml_type == 44 && !mk->unpack_fp8_to_bf16 && mks && mks->gguf_shape.size() == 1 && mks->gguf_shape[0] == 1,
+              "fix1b: FP8 [1,1] on normal linear -> native kGgmlF8 + .scale {1}");
+        std::vector<uint8_t> bytes;
+        float sc_v = 0.0f;
+        check(st.read_tensor_bytes("blk.0.attn_k.scale", bytes, err) && bytes.size() == 4, "fix1b: read [1,1] .scale");
+        if (bytes.size() == 4) std::memcpy(&sc_v, bytes.data(), 4);
+        check(sc_v == 0.25f, "fix1b: [1,1] .scale value exact");
+
+        const MappedTensor* mte = st.find_mapped("token_embd.weight");
+        check(mte && mte->ggml_type == 30 && mte->unpack_fp8_to_bf16 && st.find_mapped("token_embd.scale") == nullptr,
+              "fix1b: FP8 [1,1] on token_embd -> kGgmlBf16 unpacked");
+        check(st.read_tensor_bytes("token_embd.weight", bytes, err) && bytes.size() == 128, "fix1b: unpack token_embd [1,1]");
+        if (bytes.size() == 128) {
+            uint16_t b0 = 0;
+            std::memcpy(&b0, bytes.data(), 2);
+            check(bf16_bits_to_f32(b0) == 0.5f, "fix1b: token_embd [1,1] value == 0.5f");
+        }
+
+        check(st.read_tensor_bytes("blk.0.attn_output.weight", bytes, err) && bytes.size() == 64,
+              "fix1b: FP8 [1,cols] per-column with declared weight_block_size passes");
+        if (bytes.size() == 64) {
+            uint16_t b0 = 0, b3 = 0;
+            std::memcpy(&b0, bytes.data() + (5 * 4 + 0) * 2, 2);
+            std::memcpy(&b3, bytes.data() + (5 * 4 + 3) * 2, 2);
+            check(bf16_bits_to_f32(b0) == 0.25f && bf16_bits_to_f32(b3) == 2.0f, "fix1b: FP8 [1,cols] per-col values exact");
+        }
+
+        check(st.read_tensor_bytes("blk.0.ffn_gate.weight", bytes, err) && bytes.size() == 192 * 192 * 2,
+              "fix1b: FP8 192x192 weight_block_size key-level fallback from text_config to root");
+        if (bytes.size() == 192 * 192 * 2) {
+            uint16_t b_100 = 0, b_130 = 0;
+            std::memcpy(&b_100, bytes.data() + (100 * 192 + 100) * 2, 2);
+            std::memcpy(&b_130, bytes.data() + (130 * 192 + 130) * 2, 2);
+            check(bf16_bits_to_f32(b_100) == 1.0f && bf16_bits_to_f32(b_130) == 4.0f,
+                  "fix1b: 192x192 (100,100) uses block (0,0) and (130,130) uses block (1,1)");
+        }
+
+        err.clear();
+        check(!st.read_tensor_bytes("blk.0.ffn_up.weight", bytes, err) && !err.empty(),
+              "fix1b: declared weight_block_size mismatch on divisible shape errors");
+        err.clear();
+        check(!st.read_tensor_bytes("blk.0.attn_q.weight", bytes, err) && !err.empty(),
+              "fix1b: transposed [4,8] on [8,4] errors");
+        err.clear();
+        check(!st.read_tensor_bytes("blk.0.attn_v.weight", bytes, err) && !err.empty(),
+              "fix1b: invalid 1D [3] scale errors");
+        err.clear();
+        check(!st.read_tensor_bytes("blk.0.ffn_down.weight", bytes, err) && !err.empty(),
+              "fix1b: U8 scale dtype on unpacked FP8 errors");
+        err.clear();
+        check(!st.read_tensor_bytes("blk.1.attn_q.scale", bytes, err) && !err.empty(),
+              "fix1b: U8 scale dtype on scalar .scale errors");
+    }
+
+    // 2. Unscaled FP8 token_embd + [B_r, 1] divisible + non-divisible 129x129 without weight_block_size
+    {
+        TempDirGuard td("fp8_nowbs");
+        const std::string cfg =
+            "{\"model_type\":\"qwen3_5\",\"num_hidden_layers\":1,\"hidden_size\":8,\"vocab_size\":8,"
+            "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":8,\"intermediate_size\":8,"
+            "\"layer_types\":[\"full_attention\"]}";
+        check(write_text(td.dir / "config.json", cfg), "fix1b: write no-wbs config.json");
+        std::vector<SyntheticTensor> ts = {
+            {"model.embed_tokens.weight", "F8_E4M3", {8, 8}, std::vector<uint8_t>(64, 0x40u)},  // 0x40 = 2.0f
+            {"model.layers.0.self_attn.v_proj.weight", "F8_E4M3", {8, 4}, std::vector<uint8_t>(32, 0x38u)},
+            {"model.layers.0.self_attn.v_proj.weight_scale", "F32", {2, 1}, f32_bytes({0.5f, 3.0f})},
+            {"model.layers.0.mlp.gate_proj.weight", "F8_E4M3", {129, 129}, std::vector<uint8_t>(129 * 129, 0x38u)},
+            {"model.layers.0.mlp.gate_proj.weight_scale", "F32", {2, 2}, f32_bytes({1.0f, 2.0f, 3.0f, 4.0f})},
+        };
+        check(write_shard(td.dir / "model.safetensors", ts), "fix1b: write no-wbs shard");
+        SafetensorsDir st;
+        std::string err;
+        check(st.open(from_path(td.dir), err), "fix1b: open no-wbs fixture");
+        std::vector<uint8_t> bytes;
+        const MappedTensor* mte = st.find_mapped("token_embd.weight");
+        check(mte && mte->ggml_type == 30 && mte->unpack_fp8_to_bf16, "fix1b: unscaled FP8 token_embd -> kGgmlBf16");
+        check(st.read_tensor_bytes("token_embd.weight", bytes, err) && bytes.size() == 128, "fix1b: unpack unscaled token_embd");
+        if (bytes.size() == 128) {
+            uint16_t b0 = 0;
+            std::memcpy(&b0, bytes.data(), 2);
+            check(bf16_bits_to_f32(b0) == 2.0f, "fix1b: unscaled token_embd implicit unit scale == 2.0f");
+        }
+        check(st.read_tensor_bytes("blk.0.attn_v.weight", bytes, err) && bytes.size() == 64, "fix1b: FP8 [B_r,1] divisible passes");
+        if (bytes.size() == 64) {
+            uint16_t r0 = 0, r5 = 0;
+            std::memcpy(&r0, bytes.data(), 2);
+            std::memcpy(&r5, bytes.data() + (5 * 4) * 2, 2);
+            check(bf16_bits_to_f32(r0) == 0.5f && bf16_bits_to_f32(r5) == 3.0f, "fix1b: FP8 [B_r,1] values exact");
+        }
+        err.clear();
+        check(!st.read_tensor_bytes("blk.0.ffn_gate.weight", bytes, err) && !err.empty(),
+              "fix1b: non-divisible 129x129 without weight_block_size errors");
+    }
+
+    // 3. text_config.quantization_config.weight_block_size direct lookup (no root quantization_config)
+    {
+        TempDirGuard td("fp8_tc_wbs");
+        const std::string cfg =
+            "{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":\"qwen3_5_text\","
+            "\"num_hidden_layers\":1,\"hidden_size\":8,\"vocab_size\":8,\"num_attention_heads\":1,"
+            "\"num_key_value_heads\":1,\"head_dim\":8,\"intermediate_size\":8,\"layer_types\":[\"full_attention\"],"
+            "\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]}}}";
+        check(write_text(td.dir / "config.json", cfg), "fix1b: write tc_wbs config.json");
+        std::vector<SyntheticTensor> ts = {
+            {"model.layers.0.mlp.gate_proj.weight", "F8_E4M3", {192, 192}, std::vector<uint8_t>(192 * 192, 0x38u)},
+            {"model.layers.0.mlp.gate_proj.weight_scale", "F32", {2, 2}, f32_bytes({1.0f, 2.0f, 3.0f, 4.0f})},
+        };
+        check(write_shard(td.dir / "model.safetensors", ts), "fix1b: write tc_wbs shard");
+        SafetensorsDir st;
+        std::string err;
+        std::vector<uint8_t> bytes;
+        check(st.open(from_path(td.dir), err) && st.quant().quant_method == "fp8",
+              "fix1b: text_config quantization_config ingested");
+        check(st.read_tensor_bytes("blk.0.ffn_gate.weight", bytes, err) && bytes.size() == 192 * 192 * 2,
+              "fix1b: text_config weight_block_size=[128,128] resolves 192x192");
+        if (bytes.size() == 192 * 192 * 2) {
+            uint16_t b_100 = 0;
+            std::memcpy(&b_100, bytes.data() + (100 * 192 + 100) * 2, 2);
+            check(bf16_bits_to_f32(b_100) == 1.0f, "fix1b: text_config 192x192 (100,100) uses block (0,0)");
+        }
+    }
+}
+
+void test_fix1a_expert_source() {
+    const uint64_t H = 64, F = 64;
+    const size_t pc = (size_t) (H * F / 2), ps = (size_t) (H * F / 16);
+    auto push_nvfp4_expert = [&](std::vector<SyntheticTensor>& shard, const std::string& ep,
+                                 bool use_gs, const std::string& dt, const std::vector<uint8_t>& s0,
+                                 const std::vector<uint8_t>& s1, const std::vector<uint8_t>& s2) {
+        const char* roles[3] = {"gate_proj", "up_proj", "down_proj"};
+        const std::vector<uint8_t>* sbs[3] = {&s0, &s1, &s2};
+        for (int m = 0; m < 3; ++m) {
+            const std::string base = ep + roles[m];
+            shard.push_back({base + ".weight", "U8", {F, H / 2}, std::vector<uint8_t>(pc, (uint8_t) (m + 1))});
+            shard.push_back({base + ".weight_scale", "F8_E4M3", {F, H / 16}, std::vector<uint8_t>(ps, 0x38u)});
+            shard.push_back({base + (use_gs ? ".weight_global_scale" : ".weight_scale_2"), dt, {1}, *sbs[m]});
+        }
+    };
+
+    // 1. Multi-shard NVFP4 with mixed weight_scale_2 (F32/BF16/F16) + reciprocal weight_global_scale + C-20a (E0=3, E1=2)
+    //    + optional MTP scale failure rollback!
+    {
+        TempDirGuard td("exp_multi");
+        const std::string cfg =
+            "{\"model_type\":\"qwen3_5_moe\",\"num_hidden_layers\":2,\"hidden_size\":64,\"vocab_size\":64,"
+            "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,\"num_experts\":3,"
+            "\"num_experts_per_tok\":1,\"moe_intermediate_size\":64,\"layer_types\":[\"full_attention\",\"full_attention\"]}";
+        check(write_text(td.dir / "config.json", cfg), "fix1a: write multi-shard config");
+        std::vector<SyntheticTensor> sh0, sh1;
+        // Layer 0: 3 experts across shard 0 and shard 1
+        push_nvfp4_expert(sh0, "model.layers.0.mlp.experts.0.", false, "F32", f32_bytes({0.25f}), f32_bytes({0.5f}), f32_bytes({1.25f}));
+        push_nvfp4_expert(sh1, "model.layers.0.mlp.experts.1.", true, "F32", f32_bytes({4.0f}), f32_bytes({2.0f}), f32_bytes({-0.0f}));
+        push_nvfp4_expert(sh0, "model.layers.0.mlp.experts.2.", false, "BF16", bf16_bytes({0.75f}), bf16_bytes({1.5f}), bf16_bytes({2.0f}));
+        // Layer 1: C-20a variable count E_1 = 2 < max_experts (3), F16 scales (0x3C00=1.0, 0x3800=0.5, 0x0001=2^-24 subnormal)
+        push_nvfp4_expert(sh1, "model.layers.1.mlp.experts.0.", false, "F16", f16_bytes_raw({0x3C00u}), f16_bytes_raw({0x3800u}), f16_bytes_raw({0x0001u}));
+        push_nvfp4_expert(sh0, "model.layers.1.mlp.experts.1.", true, "BF16", bf16_bytes({8.0f}), bf16_bytes({4.0f}), bf16_bytes({2.0f}));
+        // Optional MTP layer with corrupted U8 weight_scale_2 -> must roll back MTP while main layers succeed!
+        sh1.push_back({"mtp.fc.weight", "BF16", {H, 2 * H}, std::vector<uint8_t>((size_t) (H * 2 * H * 2), 0)});
+        push_nvfp4_expert(sh1, "mtp.layers.0.mlp.experts.0.", false, "U8", {1}, {1}, {1});
+
+        check(write_shard(td.dir / "model-00001-of-00002.safetensors", sh0), "fix1a: write shard 0");
+        check(write_shard(td.dir / "model-00002-of-00002.safetensors", sh1), "fix1a: write shard 1");
+
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && st.has_mtp(), "fix1a: open multi-shard SafetensorsDir");
+        check(es.open(st, err), "fix1a: SafetensorsExpertSource::open succeeds despite bad optional MTP scale");
+        check(es.layer_expert_count(0) == 3 && es.layer_expert_count(1) == 2,
+              "fix1a: C-20a variable expert counts E_0=3 != E_1=2");
+        check(!es.has_mtp_experts() && es.layer_meta(2) == nullptr,
+              "fix1a: optional MTP scale failure rolled back cleanly");
+
+        std::vector<uint8_t> blob((size_t) es.blob_bytes(0));
+        auto check_tail = [&](int l, int e, float w0, float w1, float w2, const char* msg) {
+            std::string rerr;
+            const bool ok = es.read_expert_blob(l, e, blob.data(), rerr);
+            float t[4] = {};
+            std::memcpy(t, blob.data() + es.layer_meta(l)->tail_offset, 16);
+            uint32_t b2 = 0, w2b = 0;
+            std::memcpy(&b2, &t[2], 4);
+            std::memcpy(&w2b, &w2, 4);
+            check(ok && t[0] == w0 && t[1] == w1 && b2 == w2b && t[3] == 0.0f, msg);
+        };
+        check_tail(0, 0, 0.25f, 0.5f, 1.25f, "fix1a: shard0 F32 weight_scale_2 exact");
+        check_tail(0, 1, 0.25f, 0.5f, 0.0f, "fix1a: shard1 F32 reciprocal weight_global_scale + -0.0->+0.0 exact");
+        check_tail(0, 2, 0.75f, 1.5f, 2.0f, "fix1a: shard0 BF16 weight_scale_2 exact");
+        check_tail(1, 0, 1.0f, 0.5f, std::ldexp(1.0f, -24), "fix1a: shard1 F16 incl subnormal weight_scale_2 exact");
+        check_tail(1, 1, 0.125f, 0.25f, 0.5f, "fix1a: shard0 BF16 reciprocal weight_global_scale exact");
+    }
+
+    // 2. metadata_only MTP preservation
+    {
+        TempDirGuard td("exp_meta_mtp");
+        const std::string cfg =
+            "{\"model_type\":\"qwen3_5_moe\",\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":64,"
+            "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,\"num_experts\":1,"
+            "\"num_experts_per_tok\":1,\"moe_intermediate_size\":64,\"layer_types\":[\"full_attention\"]}";
+        const std::string idx =
+            "{\"weight_map\":{"
+            "\"model.layers.0.mlp.experts.0.gate_proj.weight\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.up_proj.weight\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.down_proj.weight\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.gate_proj.weight_scale\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.up_proj.weight_scale\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.down_proj.weight_scale\":\"s.safetensors\","
+            "\"model.layers.0.mlp.experts.0.gate_proj.weight_scale_2\":\"s.safetensors\","
+            "\"mtp.fc.weight\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.gate_proj.weight\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.up_proj.weight\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.down_proj.weight\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.gate_proj.weight_scale\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.up_proj.weight_scale\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.down_proj.weight_scale\":\"s.safetensors\","
+            "\"mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_2\":\"s.safetensors\""
+            "}}";
+        check(write_text(td.dir / "config.json", cfg) && write_text(td.dir / "model.safetensors.index.json", idx),
+              "fix1a: write metadata_only MTP fixture");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && st.metadata_only() && es.open(st, err) && es.has_mtp_experts(),
+              "fix1a: metadata_only preserves MTP experts");
+    }
+
+    // 3. Failed open() (early dim failure & bad-scale failure) -> queue_tier_experts() returns false
+    {
+        TempDirGuard td("exp_fail");
+        const std::string cfg_nodim =
+            "{\"model_type\":\"qwen3_5\",\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":64,"
+            "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,\"intermediate_size\":64}";
+        check(write_text(td.dir / "config.json", cfg_nodim), "fix1a: write nodim config");
+        check(write_shard(td.dir / "model.safetensors", {{"model.embed_tokens.weight", "BF16", {64, 64}, std::vector<uint8_t>(64 * 64 * 2, 0)}}),
+              "fix1a: write nodim shard");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        LoadPlan plan;
+        auto noop = [](int, int, uint8_t*&, uint8_t*&, int&) {};
+        check(st.open(from_path(td.dir), err) && !es.open(st, err), "fix1a: early dim failure returns false");
+        err.clear();
+        check(!es.queue_tier_experts(1, 1, noop, plan, err) && !err.empty(),
+              "fix1a: queue_tier_experts returns false after early dim open() failure");
+
+        TempDirGuard td2("exp_badsc");
+        const std::string cfg_bad =
+            "{\"model_type\":\"qwen3_5_moe\",\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":64,"
+            "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,\"num_experts\":1,"
+            "\"num_experts_per_tok\":1,\"moe_intermediate_size\":64,\"layer_types\":[\"full_attention\"]}";
+        std::vector<SyntheticTensor> sh_bad;
+        push_nvfp4_expert(sh_bad, "model.layers.0.mlp.experts.0.", false, "U8", {1}, {1}, {1});
+        check(write_text(td2.dir / "config.json", cfg_bad) && write_shard(td2.dir / "model.safetensors", sh_bad),
+              "fix1a: write bad-scale fixture");
+        SafetensorsDir st2;
+        SafetensorsExpertSource es2;
+        check(st2.open(from_path(td2.dir), err) && !es2.open(st2, err), "fix1a: bad main-layer scale fails open()");
+        err.clear();
+        check(!es2.queue_tier_experts(1, 1, noop, plan, err) && !err.empty() && es2.layer_meta(0) == nullptr,
+              "fix1a: queue_tier_experts returns false & state reset after bad-scale open() failure");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     test_json_unbounded();
     test_fp64_conversions();
+    test_fix1b_fp8_hardening();
+    test_fix1a_expert_source();
 
     std::string dump_root;
     for (int i = 1; i + 1 < argc; ++i)

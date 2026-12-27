@@ -52,10 +52,19 @@ bool sampler_supported(const kernels::SamplerParams& sp) {
            sp.dyna_low == sp.dyna_high && sp.smooth_factor <= 0.0f;
 }
 
+inline double exp_term(float x, float scale_f, double scale_d, double m_star, float smx_f, bool use_f32) {
+    if (!std::isfinite(x)) return x > 0.0f ? 1e300 : 0.0;
+    const float sx = use_f32 ? (x * scale_f) : 0.0f;
+    const double d = (use_f32 && std::isfinite(sx))
+                         ? ((double) sx - (double) smx_f)
+                         : (((double) x - m_star) * scale_d);
+    return d >= 690.7755 ? 1e300 : std::exp(d);
+}
+
 int sample_from_exact_sorted(const std::vector<int>& ids, const std::vector<float>& lgs,
                              const kernels::SamplerParams& sp, uint64_t seq_pos, bool apply_top_p = true) {
     if (ids.empty()) return 0;
-    if (sp.greedy || sp.temperature <= 0.0f) return ids[0];
+    if (sp.greedy || !(sp.temperature > 0.0f) || !std::isfinite(1.0f / sp.temperature)) return ids[0];
     int keep = (sp.top_k > 0 && sp.top_k < (int) ids.size()) ? sp.top_k : (int) ids.size();
     std::vector<double> probs((size_t) keep, 0.0);
     if (sp.use_gumbel_fgs)
@@ -76,9 +85,15 @@ int sample_from_exact_sorted(const std::vector<int>& ids, const std::vector<floa
     }
     if (keep <= 0) return ids[0];
     const float inv_tf = 1.0f / sp.temperature;
-    const double smx = (double) (lgs[0] * inv_tf);
+    const double inv_t = 1.0 / (double) sp.temperature;
+    const double m_star = (double) lgs[0];
+    const float smx_f = (float) m_star * inv_tf;
+    const bool use_f32 = std::isfinite(inv_tf) && std::isfinite(smx_f);
     double sum = 0.0, cum = 0.0;
-    for (int i = 0; i < keep; ++i) { probs[(size_t) i] = std::exp((double) (lgs[(size_t) i] * inv_tf) - smx); sum += probs[(size_t) i]; }
+    for (int i = 0; i < keep; ++i) {
+        probs[(size_t) i] = exp_term(lgs[(size_t) i], inv_tf, inv_t, m_star, smx_f, use_f32);
+        sum += probs[(size_t) i];
+    }
     const double u = (double) kernels::philox_uniform_hd(sp.seed, seq_pos);
     for (int i = 0; i < keep; ++i) { cum += probs[(size_t) i] / sum; if (u < cum) return ids[(size_t) i]; }
     return ids[(size_t) (keep - 1)];
@@ -268,16 +283,32 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
             }
             return true;
         };
-        auto certify_max = [&]() -> bool {
-            float best_lb = -kInf;
-            for (int v = 0; v < V; ++v) best_lb = std::max(best_lb, lb[(size_t) v]);
-            std::vector<int32_t> surv;
-            for (int v = VH; v < V; ++v) if (!exact_flag[(size_t) v] && ub[(size_t) v] >= best_lb) surv.push_back(v);
-            return rescore_batch(surv);
+        auto certify_max = [&](bool finite_only) -> bool {
+            auto ok_val = [&](float x) { return finite_only ? std::isfinite(x) : (x > -kInf); };
+            float best_ex = -kInf;
+            for (int v = 0; v < VH; ++v) {
+                if (ok_val(row_l[v])) best_ex = std::max(best_ex, row_l[v]);
+            }
+            for (;;) {
+                float best_lb = best_ex;
+                for (int v = VH; v < V; ++v) {
+                    if (!exact_flag[(size_t) v] && ok_val(lb[(size_t) v])) best_lb = std::max(best_lb, lb[(size_t) v]);
+                }
+                std::vector<int32_t> surv;
+                for (int v = VH; v < V; ++v) {
+                    if (!exact_flag[(size_t) v] && ub[(size_t) v] >= best_lb) surv.push_back(v);
+                }
+                if (surv.empty()) return true;
+                if (!rescore_batch(surv)) return false;
+                for (int32_t v : surv) {
+                    if (ok_val(row_l[v])) best_ex = std::max(best_ex, row_l[v]);
+                }
+                if (best_ex >= best_lb) return true;
+            }
         };
 
-        if (sp.greedy || sp.temperature <= 0.0f) {
-            if (!certify_max()) return false;
+        if (sp.greedy || !(sp.temperature > 0.0f) || !std::isfinite(1.0f / sp.temperature)) {
+            if (!certify_max(false)) return false;
             int best_id = 0; float best_val = -kInf;
             for (int v = 0; v < V; ++v) {
                 const float val = exact_flag[(size_t) v] ? row_l[v] : ub[(size_t) v];
@@ -317,8 +348,9 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
             continue;
         }
 
+        const float inv_tf = 1.0f / sp.temperature;
         // Full-vocab (top_k == 0): certify exact m* = max_v l_v first.
-        if (!certify_max()) return false;
+        if (!certify_max(true)) return false;
         std::vector<int32_t> domain; domain.reserve((size_t) V);
         double m_star = -1e300;
         for (int v = 0; v < V; ++v) {
@@ -327,64 +359,143 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
         }
         if (domain.empty() || m_star <= -1e299) continue;
 
-        auto z_bounds = [&](double scale, double& zl, double& zh, bool& any_approx) {
-            zl = zh = 0.0; any_approx = false;
+        auto z_bounds = [&](float scale_f, double scale_d, double& zl, double& zh, bool& any_approx) {
+            const float smx_f = (float) m_star * scale_f;
+            const bool use_f32 = std::isfinite(scale_f) && std::isfinite(smx_f);
+            zl = zh = 0.0;
+            any_approx = false;
             for (int32_t v : domain) {
-                any_approx = any_approx || !exact_flag[(size_t) v];
-                if (std::isfinite(lb[(size_t) v])) zl += std::exp(((double) lb[(size_t) v] - m_star) * scale);
-                zh += std::isfinite(ub[(size_t) v]) ? std::exp(((double) ub[(size_t) v] - m_star) * scale) : 1e300;
+                if (exact_flag[(size_t) v]) {
+                    const double w = exp_term(row_l[v], scale_f, scale_d, m_star, smx_f, use_f32);
+                    zl += w;
+                    zh += w;
+                    continue;
+                }
+                any_approx = true;
+                zl += exp_term(lb[(size_t) v], scale_f, scale_d, m_star, smx_f, use_f32);
+                zh += exp_term(ub[(size_t) v], scale_f, scale_d, m_star, smx_f, use_f32);
             }
-            if (any_approx) { zl *= (1.0 - 1e-9); zh *= (1.0 + 1e-9); }
+            if (any_approx) {
+                zl *= (1.0 - 1e-9);
+                zh *= (1.0 + 1e-9);
+            }
         };
-        double z_lo = 0.0, z_hi = 0.0; bool z_approx = false;
-        z_bounds(inv_t, z_lo, z_hi, z_approx);
-        if (z_lo > 0.0 && std::isfinite(z_hi)) max_z_ratio = std::max(max_z_ratio, z_hi / z_lo);
+        if (stats) {
+            double z_lo = 0.0, z_hi = 0.0;
+            bool z_approx = false;
+            z_bounds(inv_tf, inv_t, z_lo, z_hi, z_approx);
+            if (z_lo > 0.0 && std::isfinite(z_hi)) max_z_ratio = std::max(max_z_ratio, z_hi / z_lo);
+        }
 
-        auto certify_prefix = [&](double scale, double target, bool inclusive_ge, int floor_k, int& out_k) -> bool {
+        auto certify_prefix = [&](float scale_f, double scale_d, double target, bool inclusive_ge, int floor_k,
+                                  int& out_k) -> bool {
+            const float smx_f = (float) m_star * scale_f;
+            const bool use_f32 = std::isfinite(scale_f) && std::isfinite(smx_f);
+            size_t tighten_take = (size_t) kRescoreChunk;
+            bool trimmed_prefix = false;
             auto tighten_slack = [&]() -> bool {
                 std::vector<std::pair<double, int32_t>> sl;
-                for (int32_t v : domain) if (!exact_flag[(size_t) v]) {
-                    const double lo = std::isfinite(lb[(size_t) v]) ? std::exp(((double) lb[(size_t) v] - m_star) * scale) : 0.0;
-                    const double hi = std::isfinite(ub[(size_t) v]) ? std::exp(((double) ub[(size_t) v] - m_star) * scale) : 1e300;
-                    sl.push_back({hi - lo, v});
+                for (int32_t v : domain) {
+                    if (!exact_flag[(size_t) v]) {
+                        const double lo = exp_term(lb[(size_t) v], scale_f, scale_d, m_star, smx_f, use_f32);
+                        const double hi = exp_term(ub[(size_t) v], scale_f, scale_d, m_star, smx_f, use_f32);
+                        sl.push_back({hi - lo, v});
+                    }
                 }
                 if (sl.empty()) return false;
-                const size_t take = std::min<size_t>(sl.size(), (size_t) kRescoreChunk);
-                std::partial_sort(sl.begin(), sl.begin() + (ptrdiff_t) take, sl.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                std::vector<int32_t> batch; batch.reserve(take);
+                const size_t take = std::min<size_t>(sl.size(), tighten_take);
+                if (take < sl.size()) {
+                    std::partial_sort(sl.begin(), sl.begin() + (ptrdiff_t) take, sl.end(),
+                                      [](const auto& a, const auto& b) { return a.first > b.first; });
+                }
+                std::vector<int32_t> batch;
+                batch.reserve(take);
                 for (size_t i = 0; i < take; ++i) batch.push_back(sl[i].second);
-                return rescore_batch(batch);
+                if (!rescore_batch(batch)) return false;
+                tighten_take = (tighten_take >= domain.size() / 2) ? domain.size() : tighten_take * 2;
+                return true;
             };
             for (;;) {
+                double zl = 0.0, zh = 0.0;
+                bool any_approx = std::any_of(domain.rbegin(), domain.rend(),
+                                              [&](int32_t v) { return !exact_flag[(size_t) v]; });
+                if (any_approx) {
+                    z_bounds(scale_f, scale_d, zl, zh, any_approx);
+                    if (target * zh >= zl) {
+                        if (!tighten_slack()) return false;
+                        continue;
+                    }
+                }
                 std::sort(domain.begin(), domain.end(), [&](int32_t a, int32_t b) {
-                    const float va = exact_flag[(size_t) a] ? row_l[a] : ub[(size_t) a], vb = exact_flag[(size_t) b] ? row_l[b] : ub[(size_t) b];
-                    return va > vb || (va == vb && a < b);
+                    return ub[(size_t) a] > ub[(size_t) b] || (ub[(size_t) a] == ub[(size_t) b] && a < b);
                 });
-                double zl = 0.0, zh = 0.0, cum_lo = 0.0; float run_min_lb = +kInf; bool any_approx = false;
-                z_bounds(scale, zl, zh, any_approx);
-                if (inclusive_ge && any_approx && target * zh >= zl) { if (!tighten_slack()) return false; continue; }
-                size_t stop_i = domain.size() - 1;
+                if (!any_approx) z_bounds(scale_f, scale_d, zl, zh, any_approx);
+                double cum_lo = 0.0;
+                float run_min_lb = +kInf;
+                size_t stop_i = domain.size() - 1, i_zl = domain.size() - 1;
+                bool found_zl = false;
                 for (size_t i = 0; i < domain.size(); ++i) {
                     const int32_t v = domain[i];
                     run_min_lb = std::min(run_min_lb, lb[(size_t) v]);
-                    if (std::isfinite(lb[(size_t) v])) cum_lo += std::exp(((double) lb[(size_t) v] - m_star) * scale);
-                    if (inclusive_ge ? (cum_lo >= target * zh && (int) (i + 1) >= floor_k) : (target * zh < cum_lo)) { stop_i = i; break; }
+                    cum_lo += exp_term(lb[(size_t) v], scale_f, scale_d, m_star, smx_f, use_f32);
+                    if (!found_zl && (inclusive_ge ? (cum_lo >= target * zl && (int) (i + 1) >= floor_k)
+                                                   : (target * zl < cum_lo))) {
+                        i_zl = i;
+                        found_zl = true;
+                    }
+                    if (inclusive_ge ? (cum_lo >= target * zh && (int) (i + 1) >= floor_k)
+                                     : (target * zh < cum_lo)) {
+                        stop_i = i;
+                        break;
+                    }
                 }
                 std::vector<int32_t> need;
-                for (size_t i = 0; i <= stop_i; ++i) if (!exact_flag[(size_t) domain[i]]) need.push_back(domain[i]);
-                for (size_t j = stop_i + 1; j < domain.size(); ++j)
-                    if (!exact_flag[(size_t) domain[j]] && ub[(size_t) domain[j]] >= run_min_lb) need.push_back(domain[j]);
-                if (!need.empty()) { if (!rescore_batch(need)) return false; continue; }
+                for (size_t i = 0; i <= stop_i; ++i) {
+                    if (!exact_flag[(size_t) domain[i]]) need.push_back(domain[i]);
+                }
+                const size_t need_prefix = need.size();
+                for (size_t j = stop_i + 1; j < domain.size(); ++j) {
+                    if (!exact_flag[(size_t) domain[j]] && ub[(size_t) domain[j]] >= run_min_lb) {
+                        need.push_back(domain[j]);
+                    }
+                }
+                if (!need.empty()) {
+                    if (any_approx && need.size() > (size_t) kRescoreChunk && stop_i > i_zl &&
+                        (stop_i - i_zl) > (size_t) kRescoreChunk) {
+                        if (!tighten_slack()) return false;
+                        continue;
+                    }
+                    if (!trimmed_prefix && need_prefix > 0 && need.size() > need_prefix &&
+                        need.size() > (size_t) kRescoreChunk) {
+                        need.resize(need_prefix);
+                        trimmed_prefix = true;
+                    }
+                    if (!rescore_batch(need)) return false;
+                    continue;
+                }
                 double s_ex = 0.0;
                 int k_lo = inclusive_ge ? (int) domain.size() : (int) stop_i, k_hi = k_lo;
                 bool f_lo = false, f_hi = false;
                 for (size_t i = 0; i <= stop_i; ++i) {
-                    s_ex += std::exp(((double) row_l[domain[i]] - m_star) * scale);
-                    if (!f_lo && (inclusive_ge ? (s_ex >= target * zl) : (target * zl < s_ex))) { k_lo = inclusive_ge ? (int) (i + 1) : (int) i; f_lo = true; }
-                    if (!f_hi && (inclusive_ge ? (s_ex >= target * zh) : (target * zh < s_ex))) { k_hi = inclusive_ge ? (int) (i + 1) : (int) i; f_hi = true; break; }
+                    s_ex += exp_term(row_l[domain[i]], scale_f, scale_d, m_star, smx_f, use_f32);
+                    if (!f_lo && (inclusive_ge ? (s_ex >= target * zl) : (target * zl < s_ex))) {
+                        k_lo = inclusive_ge ? (int) (i + 1) : (int) i;
+                        f_lo = true;
+                    }
+                    if (!f_hi && (inclusive_ge ? (s_ex >= target * zh) : (target * zh < s_ex))) {
+                        k_hi = inclusive_ge ? (int) (i + 1) : (int) i;
+                        f_hi = true;
+                        break;
+                    }
                 }
-                if (inclusive_ge) { k_lo = std::max(k_lo, floor_k); k_hi = std::max(k_hi, floor_k); }
-                if (k_lo == k_hi || !any_approx) { out_k = k_hi; return true; }
+                if (inclusive_ge) {
+                    k_lo = std::max(k_lo, floor_k);
+                    k_hi = std::max(k_hi, floor_k);
+                }
+                if (k_lo == k_hi || !any_approx) {
+                    out_k = k_hi;
+                    return true;
+                }
                 if (!tighten_slack()) return false;
             }
         };
@@ -392,7 +503,7 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
         // Case 1: top_p < 1.0 (runs BEFORE min_p) -> certify exact nucleus P_nuc (100% exact BF16 logits!).
         if (sp.top_p < 1.0f && domain.size() > 1) {
             int exact_cut = (int) domain.size();
-            if (!certify_prefix(1.0, (double) sp.top_p, true, std::min(sp.min_keep, (int) domain.size()), exact_cut)) return false;
+            if (!certify_prefix(1.0f, 1.0, (double) sp.top_p, true, std::min(sp.min_keep, (int) domain.size()), exact_cut)) return false;
             std::vector<std::pair<float, int>> nuc; nuc.reserve((size_t) exact_cut);
             for (int i = 0; i < exact_cut; ++i) nuc.push_back({row_l[domain[(size_t) i]], domain[(size_t) i]});
             picks_host[(size_t) m] = sample_pairs(nuc, 0, sp, seq_pos, /*apply_top_p=*/false);
@@ -433,7 +544,7 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
             picks_host[(size_t) m] = best_id;
         } else {
             int k_pick = 0;
-            if (!certify_prefix(inv_t, (double) kernels::philox_uniform_hd(sp.seed, seq_pos), false, 0, k_pick)) return false;
+            if (!certify_prefix(inv_tf, inv_t, (double) kernels::philox_uniform_hd(sp.seed, seq_pos), false, 0, k_pick)) return false;
             picks_host[(size_t) m] = domain[(size_t) k_pick];
         }
     }
