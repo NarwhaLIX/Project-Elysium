@@ -65,19 +65,28 @@ bool is_valid_json_object(std::string_view s) {
         if (s[i] == '{') {
             ++i; skip_ws(); if (i < s.size() && s[i] == '}') { ++i; return true; }
             for (;;) {
-                skip_ws(); if (!parse_str()) return false;
-                skip_ws(); if (i >= s.size() || s[i] != ':') return false; ++i;
+                skip_ws();
+                if (!parse_str()) return false;
+                skip_ws();
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
                 if (!self(self)) return false;
-                skip_ws(); if (i >= s.size()) return false;
+                skip_ws();
+                if (i >= s.size()) return false;
                 if (s[i] == '}') { ++i; return true; }
-                if (s[i] != ',') return false; ++i;
+                if (s[i] != ',') return false;
+                ++i;
             }
         }
         if (s[i] == '[') {
             ++i; skip_ws(); if (i < s.size() && s[i] == ']') { ++i; return true; }
             for (;;) {
-                if (!self(self)) return false; skip_ws(); if (i >= s.size()) return false;
-                if (s[i] == ']') { ++i; return true; } if (s[i] != ',') return false; ++i;
+                if (!self(self)) return false;
+                skip_ws();
+                if (i >= s.size()) return false;
+                if (s[i] == ']') { ++i; return true; }
+                if (s[i] != ',') return false;
+                ++i;
             }
         }
         if (s.substr(i, 4) == "true") { i += 4; return true; }

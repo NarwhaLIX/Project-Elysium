@@ -151,7 +151,7 @@ NativeExpertLayout layout_of(const Experts& e) {
     if (sp) {
         L.gu_row = L.up_row = (size_t) e.hidden / 2; L.d_row = (size_t) e.ff / 2;
         L.down_off = 0; L.up_off = (size_t) e.hidden * (size_t) e.ff;
-        L.bytes = tail_offset(xt::kNvfp4Split, e.hidden, e.ff) + 16;
+        L.bytes = 3 * (L.up_off / 2) + 3 * (L.up_off / 16) + 16;
         return L;
     }
     L.gu_row = L.up_row = mx ? (size_t) e.hidden / 128 * 132 : (size_t) e.hidden / 64 * 36;

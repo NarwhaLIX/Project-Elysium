@@ -123,7 +123,7 @@ void test_type47_parity_and_bitexact() {
     }
     const kc::SwiGlu glu{};
     // Include odd n_g16 (48x48 -> 3 groups of 16) to exercise dot_g16_nv_fma tail + standard 128x64.
-    for (const auto [H, F] : std::vector<std::pair<int, int>>{{48, 48}, {128, 64}}) {
+    for (const auto& [H, F] : std::vector<std::pair<int, int>>{{48, 48}, {128, 64}}) {
         const auto blob = make_split_blob(H, F, (uint32_t) (H * 31 + F), 0.125f, 0.25f, 0.0625f);
         std::mt19937 rng(777 + H);
         std::normal_distribution<float> nd(0.0f, 0.8f);
@@ -296,7 +296,7 @@ void test_type40_f32_and_native_dispatch() {
 
 void test_flagship_pool_and_layout() {
     kc::ExpertPool pool(4);
-    for (const auto [H, F] : std::vector<std::pair<int, int>>{{2048, 512}, {3072, 1024}}) {
+    for (const auto& [H, F] : std::vector<std::pair<int, int>>{{2048, 512}, {3072, 1024}}) {
         kc::NativeFmt f;
         std::string err;
         const size_t pc = (size_t) H * (size_t) F / 2, ps = pc / 8;
@@ -378,10 +378,10 @@ void test_lossy_q8_outlier_bypass() {
     const float* x4[4] = {xs[0].data(), xs[1].data(), xs[2].data(), xs[5].data()};
     std::vector<float> h_f32(4 * F), h_q8(4 * F), y_f32(4 * H), y_q8(4 * H);
     float *hf[4], *hq[4], *yf[4], *yq[4];
-    const float *chf[4], *chq[4];
+    const float* chf[4];
     for (int t = 0; t < 4; ++t) {
         hf[t] = h_f32.data() + t * F; chf[t] = hf[t];
-        hq[t] = h_q8.data() + t * F;  chq[t] = hq[t];
+        hq[t] = h_q8.data() + t * F;
         yf[t] = y_f32.data() + t * H;
         yq[t] = y_q8.data() + t * H;
     }
