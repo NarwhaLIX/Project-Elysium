@@ -97,7 +97,7 @@ The BF16-reference gate cannot reach the shipped path (its rows are 512 keys, be
 | Probe (DQ8 pack, RTX 5080, 360 W, 100 chunks of 512, T=3) | Mean KLD | Top-1 | Paired dNLL | PPL |
 | --- | ---: | ---: | ---: | ---: |
 | `--kv int8`, scalar reader | — | — |  | — |
-| tensor-core reader on every row, change | — | — | +0.00036 ± 0.00046 | — |
+| tensor-core reader on every row, change | — | — | — | — |
 
 The depth the probe cannot reach is measured by scoring 1,000 forced tokens after each of 8 distinct 131,072-token prompts (a code corpus under a chat framing: the absolute NLL is high and only the paired differences carry meaning). The paired dNLL is the 95% interval over the 8,000 tokens; the scalar reader run twice scores byte-identically, so a difference is the reader and not run-to-run noise. A flip is a token whose NLL differs by more than 5 nats.
 
@@ -229,8 +229,7 @@ guarantee.
 With `--kv int8` the drafter's full layer keeps its K/V in int8 too (2.06 KiB a position instead of 4 KiB). That changes
 which tokens it drafts, and the VRAM it frees goes to experts, so the expert placement moves (at `--max-context 262144` on a
 16 GB card, 2,124 experts in RAM instead of 2,236). The target still verifies every token, but served output is not that of
-an fp16 drafter: greedy decodes after 32K and 131K prompts part from the fp16 drafter's at tokens 71 and 40, and the BF16
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+an fp16 drafter. *(Legacy upstream Basalt draft-divergence and BF16 KLD comparisons omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 The DFlash 2 drafter's window attention deals a block's 32-cell key chunks over a quarter as many splits as its ring holds
 chunks, the same for every block, alone or batched: a block's rows round the same at any depth, slot count and mix of

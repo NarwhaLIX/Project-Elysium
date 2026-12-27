@@ -36,9 +36,7 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
 
 An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
 routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q5_K, Q6_K, MXFP4 or
-MXFP8). It is meant for
-machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+MXFP8). It is meant for machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD. *(Legacy upstream Basalt decode-speed measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 A native pack is built from DeepSeek's release itself (`deepseek-ai/DeepSeek-V4.1-Flash-1214` or `-1017`, about 476 GiB):
 MXFP4 routed experts bit for bit, the FP8 projections as MXFP8 with their own codes and scales, the FP8 Engram table, the
@@ -211,9 +209,9 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 
 | | Code | Conversation | Prose |
 |---|---|---|---|
-| Plain | 62.2 | — | — |
-| `--spec 3`, 32 experts | 82.6 (2.64) | — | — |
-| `--spec 3`, all 128 | 56.4 (2.69) |  | — |
+| Plain | — | — | — |
+| `--spec 3`, 32 experts | — | — | — |
+| `--spec 3`, all 128 | — | — | — |
 
 - Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **Where it pays:** code and structured output. On long prose at temperature 1 it is about even.

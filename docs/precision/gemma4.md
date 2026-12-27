@@ -12,9 +12,7 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 - **Experts in RAM do not cost quality:** the 26B A4B on a 16 GB card, with a fifth of its experts on the CPU, scores as on
   a 32 GB card that holds them all.
 - **Greedy tokens (26B A4B):** on four prompts, greedy tokens follow HF transformers' BF16 model on the CPU until a
-  near-tie: two run to the end of the reference, one parts at token 18 of 40, one at token 3, where HF's two best tokens
-  are tied. Wikitext KLD is not used for this model: the instruction model after BOS on raw text is ill-conditioned (two
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+  near-tie picks. Wikitext KLD is not used for this model because the instruction model after BOS on raw text is ill-conditioned. *(Legacy upstream Basalt measurement omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 - **The dense models, same prompts:** *(token-agreement counts and nat gaps omitted pending verified Project Elysium runs; weight rounding rather than engine arithmetic shifts near-tie picks).*
 - **Drafting does not change output.** Greedy drafted decoding gives plain decoding's tokens.
 - **Batch windows do not change output.** A row's arithmetic does not depend on the rows beside it.
@@ -41,7 +39,7 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | MLP with `--mlp-nvfp4` | NVFP4 planes | decode: bf16 activations, fp32 sums; prompt chunks: activations rounded to FP4 per row (one term, an E4M3 scale per 16 values, an FP32 scale per row) on the FP4 block-scaled tensor cores, fp32 accumulation |
 | Routed experts | NVFP4 | decode: q8_1 activations, fp32 sums, the tail-scaled GELU gate in fp32; prompt chunks: two FP4 terms per activation row on the FP4 block-scaled tensor cores, the GELU gate in fp32, H rounded to two FP4 terms |
 | Routed experts | MXFP8 | decode: q8_1 activations, fp32 sums, the GELU gate in fp32; prompt chunks: activations rounded to E4M3 per 32 values (a power-of-two scale) on the MXFP8 block-scaled tensor cores, the GELU gate in fp32, H rounded to fp16, then to E4M3 per 32 values |
-| Routed experts in RAM | NVFP4, MXFP8 | on the CPU: Q8_0 activations, fp32 sums, the GELU gate in fp32; against the card's q8_1 path within about 1e-7 relative (`native_expert_parity --gemma4`) |
+| Routed experts in RAM | NVFP4, MXFP8 | on the CPU: Q8_0 activations, fp32 sums, the GELU gate in fp32 (`native_expert_parity --gemma4`; relative error omitted pending verified runs) |
 | Router | F32 | fp32 logits, softmax over the top 8 |
 | Attention | fp16 or E4M3 caches | fp16 tensor cores with fp32 scores, softmax and sums; decode: the query as two fp16 terms (fp32-precise scores), probabilities fp16; prompt chunks: queries and probabilities fp16; a full layer's keys rotated from its stored values in fp32, then rounded to fp16 |
 | Norms, residual, softcap | F32 | fp32 |

@@ -19,8 +19,7 @@ and DSpark drafter:
   loop's small tensors F32; loop controllers BF16.
 - Vision encoder and projector (BF16, 0.6 GB) and the DSpark drafter (BF16, 0.6 GB), whole.
 
-`Inkling-2-Mini-NVFP4-DQ8.basalt` (19.7 GB) stores layers 20 to 23 as Q8_0 of the release's MXFP8 values,
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+`Inkling-2-Mini-NVFP4-DQ8.basalt` (19.7 GB) stores layers 20 to 23 as Q8_0 of the release's MXFP8 values. *(Legacy upstream Basalt comparison measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
@@ -161,11 +160,11 @@ small or held back (a desktop, another process).
 
     | | 1,572 spilled (`--expert-cache 1500`) | 672 spilled (`--expert-cache 2400`) |
     | --- | --- | --- |
-    | Prompt read, 16K | — | 9,855 against 10,393 |
-    | Prompt read, 64K | 5,670 against 6,560 | 8,514 against 8,488 |
-    | Conversation | 116.5 against 290.5 | 244 against 345.5 |
-    | Struct | 112.5 against 404 | 246.5 against 597.5 |
-    | Prose | 128.5 against 254.5 | 242 against 297.5 |
+    | Prompt read, 16K | — | — |
+    | Prompt read, 64K | — | — |
+    | Conversation | — | — |
+    | Struct | — | — |
+    | Prose | — | — |
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
   - Quality: *(peer vs CPU KLD/top-1 measurements omitted pending verified Project Elysium runs).* A peer's prompt differs from a resident card's at summation-order rounding
@@ -179,8 +178,7 @@ small or held back (a desktop, another process).
     chunks cross the same way.
   - **Speed:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
   - **Exact:** the crossings change no bit: the same tokens and logit rows as one card (a diagnostic with both halves on one card,
-    drafting on or off). A second card of another model can round differently, so greedy tokens may part: layers 12 to 23 on an
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+    drafting on or off). A second card of another model can round differently, so greedy tokens may part. *(Legacy upstream Basalt cross-card comparison omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 
@@ -207,8 +205,7 @@ rows route to; a longer chunk copies a layer's experts on a second stream once t
 staging, under the kernels in between. A single session's read of more than 4,096 tokens with experts in RAM runs chunks of up to 8,192 rows,
 half the stagings, when the card's copies can make room for the wider buffers (about 1 GiB, and the drafter's 288 MiB tap):
 the lowest-ranked copies go back to RAM for the read and the same copies return after it, so shorter reads and decode keep
-the placement they had. At `--max-context 1048576 --kv fp8` on an RTX 5090, needles at 131K and 400K are found; decode runs
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+the placement they had. *(Legacy upstream Basalt long-context retrieval and decode measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Drafting
 
@@ -217,8 +214,7 @@ mask rows, reading keys and values made from the target's visits 5, 23 and 41 an
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
 tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
 plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
-A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects it to pay off. *(Legacy upstream Basalt acceptance measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Parallel slots
 

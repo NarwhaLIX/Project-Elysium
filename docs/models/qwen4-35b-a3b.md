@@ -71,8 +71,7 @@ encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, th
 The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
 to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
 the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
-`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
-*(Third-party benchmark comparison numbers for the thinking-block option are omitted pending verified Project Elysium runs.)*
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. *(Third-party benchmark comparison numbers for the thinking-block option are omitted pending verified Project Elysium runs.)*
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
@@ -151,8 +150,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 - **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
   ([GPUs](../configuration/gpus.md#tensor-mode)).
 
-On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt long-prompt prefill measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ### Direct n-gram row cache
 

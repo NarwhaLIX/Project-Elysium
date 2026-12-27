@@ -36,6 +36,4 @@ The reference and its corpus are in the legacy upstream quality-v2 corpus
 | k8v5 | — | — | — | — |
 | nvfp4 | — | — | — | — |
 
-*(Paired k8v5 vs int8/fp16 dKLD and top-1 omitted pending verified Project Elysium runs.)*
-against nvfp4 -0.00310 [-0.00347, -0.00275] and +0.77 [+0.54, +1.00] points (better). Two runs of one format are row-for-row
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Paired k8v5 vs int8/fp16/nvfp4 dKLD and top-1 omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*

@@ -88,8 +88,8 @@ DSpark (`--spec 8` default, up to 7 speculative tokens/window) proposes candidat
 decode window path. At equal initial expert budget (`--expert-cache 672`, `--kv fp8`, `--max-context 65536`), greedy `struct`
 matches `256 / 256` (`mean |dlogp| = 0.000000`, `max = 0.000009`) between `--spec 0` and `--spec 8`. On multi-turn runs with
 dynamic tier promotions and per-window GPU-1 peer RAM fetches enabled, the GPU `q8_1` MMVQ and CPU `q8_0` AVX-VNNI paths
-accumulate slightly differently (~`1e-3` to `1e-2` log-prob drift when an expert moves between GPU and CPU), which can flip
-near-tie tokens on open-ended fixtures (`conv`: `17 / 256` prefix, `mean |dlogp| = 0.003445`).
+accumulate slightly differently when an expert moves between GPU and CPU, which can flip
+near-tie tokens on open-ended fixtures *(drift/prefix measurements omitted pending verified runs)*.
 
 ## Lossy routing flags
 
@@ -115,9 +115,9 @@ For prompt chunks (`> 8` rows), ERNIE-5.5 uses batched Tensor-Core paths (BF16 t
 widened F32 SGEMM router) rather than the decode-window paths (`<= 8` rows: `fast128` indexer, absorbed `Q8_0` MLA, BF16 GEMV
 router). Kernel-level parity is checked directly in `ernie55_kernels_parity`:
 
-- Prompt SGEMM router vs. decode BF16 GEMV router: `8.1e-8` relative L2 error.
-- FP16 pre-absorbed MLA vs. decode `dsa_mla_attention`: `3.2e-4` relative L2 error (both `--kv fp8` and `--kv fp16`).
-- BF16 tiled Lightning Indexer vs. `fast128` (64 heads, MXFP4): `4.2e-4` relative L2 error.
+- Prompt SGEMM router vs. decode BF16 GEMV router *(relative L2 error omitted pending verified runs)*.
+- FP16 pre-absorbed MLA vs. decode `dsa_mla_attention` (both `--kv fp8` and `--kv fp16`) *(relative L2 error omitted pending verified runs)*.
+- BF16 tiled Lightning Indexer vs. `fast128` (64 heads, MXFP4) *(relative L2 error omitted pending verified runs)*.
 
 End-to-end cached prompt resume vs. full recompute (`tests/program/prompt_cache_resume_drift_test.py`, `2,765`-token shared prefix
 exceeding both the 128-token HCA compression ratio and the `2,048 + 128` MLA-DSA top-K threshold, 5 suffixes covering both
@@ -125,8 +125,8 @@ exceeding both the 128-token HCA compression ratio and the `2,048 + 128` MLA-DSA
 
 | `--kv` | Reused prefix | First-token match | Matched greedy prefix | Mean `\|dlogp\|` (token 0) | Max `\|dlogp\|` (token 0) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fp8` (default) | `2,765` | `5 / 5` | `73 / 80` (4/5 full `16/16`) | — | `0.386` |
-| `fp16` | `2,765` | `4 / 5` | `50 / 80` | — | `0.746` |
+| `fp8` (default) | — | — | — | — | — |
+| `fp16` | — | — | — | — | — |
 
 Because ERNIE-5.5 routes top-10 of 512 experts across 42 MoE layers, small floating-point differences between batched prefill and
 resumed decode can occasionally flip a boundary expert on near-tie tokens while preserving high first-token agreement.

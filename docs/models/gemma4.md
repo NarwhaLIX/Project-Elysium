@@ -119,8 +119,7 @@ size of whole 48 x 48 cells within 280 cells, up or down, as the checkpoint's pr
 picture takes up to 280 tokens. Transparent pixels are laid over white. The encoder's weights are staged in page-locked RAM
 (1.1 GiB) and keep no card memory at rest: the tower's 27 layers stream through two slots of a region (0.35 GiB) that a
 request's pictures borrow from the prompt path's buffers (idle while pictures are read: they are read before the chunk that
-holds them), and the buffers come back when the pictures are read. On an RTX 5090 a request with one fresh picture gives
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+holds them), and the buffers come back when the pictures are read. *(Legacy upstream Basalt vision-timing measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Speed
 

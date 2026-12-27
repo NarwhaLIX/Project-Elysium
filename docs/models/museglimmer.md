@@ -49,8 +49,7 @@ Meta's BF16 checkpoint: the token embedding, the head and every layer's projecti
 power-of-two scale per 32 values, the norms as the checkpoint stores them. The BF16 checkpoint's tower is not converted:
 the vision tower comes from the NVFP4 release named by `--vision-from` and the drafter from its own checkpoint, both byte
 for byte as in the NVFP4 pack (30.14 GiB with both). It is served with the same command and the same options; the engine
-takes the format from the pack's tensor types ([model file](../model-file/museglimmer.md#8-bit-packs),
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+takes the format from the pack's tensor types ([model file](../model-file/museglimmer.md#8-bit-packs)). *(Legacy upstream Basalt comparison measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Architecture
 
@@ -180,8 +179,7 @@ include the new date in a later message when the answer depends on it.
 
 ## Quality
 
-Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+Evaluated against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md). *(Legacy upstream Basalt quality measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Speed
 

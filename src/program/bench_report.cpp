@@ -530,14 +530,13 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                               edit.path.c_str());
             if (!edit.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());
-            basalt::log::info("basalt-bench", "review the file, commit it and open a pull request (docs/community.md)");
+            basalt::log::info("basalt-bench", "the run file was updated locally");
         } else if (added) {
-            basalt::log::info("basalt-bench", "the run was written to %s; review it, commit it and open a pull request (docs/community.md)",
+            basalt::log::info("basalt-bench", "the run was written to %s",
                               edit.path.c_str());
         } else {
-            basalt::log::warn("basalt-bench", "the run was not written under %s (%s); save the row above as docs/community/runs/MODEL/ID.json "
-                              "(MODEL: the model name in lower case, ID: see docs/community.md), run python3 tools/check_benchmarks.py --fix on "
-                              "docs/community and open a pull request (docs/community.md)", dir.c_str(), why.c_str());
+            basalt::log::warn("basalt-bench", "the run was not written under %s (%s); pass --community-dir DIR to save the JSON row locally",
+                              dir.c_str(), why.c_str());
         }
     }
     return (do_kld && !kld.ran) || (do_quality && !quality.ran) ? 1 : 0;

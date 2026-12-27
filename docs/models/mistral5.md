@@ -189,9 +189,7 @@ rate that falls with the length.
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
 bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
-A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8 *(throughput delta omitted pending verified Project Elysium runs)*, and a run with the
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+A peer trades activations with the main card over PCIe on every token, so its link sets what it adds. *(Legacy upstream Basalt peer throughput measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the

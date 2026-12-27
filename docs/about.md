@@ -2,7 +2,7 @@
 
 Project Elysium is a Blackwell-focused, lossless-first local inference engine for large language models. It targets single NVIDIA Blackwell GPUs (`sm_120` on Linux and Windows x64, `sm_121` integrated Blackwell on Arm64) with optional Ada/Ampere peer cards for MoE experts, speaks the OpenAI and Anthropic APIs, and ships a [web console](console.md) with a fail-closed runtime purity badge (`/health`).
 
-Key Project Elysium additions on `int/e2b @ 18d0aee` include ratcheted lossless-purity and graveyard CI linters, direct zero-conversion multi-shard Hugging Face `.safetensors` loading for `qwen35`/`qwen35moe`, `Ozaki-FP4 (S=3)` and pure-FP32 GDN prefill kernels, single-pass `TreeWY-SpecLA` and position-keyed FP64 `Gumbel-FGS`, `qwen35moe` hybrid VRAM/RAM/SSD `ExpertTier` offloading with `RLS_ExactC_v05` and Belady Shield, multi-shard `DirectFile`/`io_uring` staging, `W6-02b` SSD-only leaf shedding, and a zero-VRAM host-DDR5 MTP-1L drafter.
+Key Project Elysium additions on `main @ d7d6638` include ratcheted lossless-purity and graveyard CI linters, direct zero-conversion multi-shard Hugging Face `.safetensors` loading for `qwen35`/`qwen35moe`, `Ozaki-FP4 (S=3)` and pure-FP32 GDN prefill kernels, single-pass `TreeWY-SpecLA` and position-keyed FP64 `Gumbel-FGS`, `qwen35moe` hybrid VRAM/RAM/SSD `ExpertTier` offloading with `RLS_ExactC_v05` and Belady Shield, multi-shard `DirectFile`/`io_uring` staging, `W6-02b` SSD-only leaf shedding, and a zero-VRAM host-DDR5 MTP-1L drafter.
 
 See [Project Elysium Documentation](elysium/index.md), [Adapters & Model Support Matrix](elysium/adapters-and-models.md), and [Verification & CI](elysium/verification-and-ci.md) for full scope and current status.
 

@@ -14,8 +14,7 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
   *(agreement percentage omitted pending verified runs);* the misses are near-ties).
 - **The prompt path runs W4A4:** the MLP's activations rounded to NVFP4 with the release's static input scales (the
-  release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+  release's recipe), the attention projections' with per-token scales; the embedding stays A16. *(Legacy upstream Basalt measurement omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 - Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
@@ -41,8 +40,7 @@ on eight chat-templated prompts (chat, code, a C bug fix, Spanish, Chinese, arit
 | MLP activations NVFP4, per-token scale (the training recipe) | — | — | — | — |
 | MLP activations NVFP4, the release's static input scales (as ModelOpt runtimes serve it) | — | — | — | — |
 
-A16 is closer to the base on every prompt. Decode runs A16; a prompt chunk runs the MLP with static-scale NVFP4 activations,
-which reads long prompts at several times the A16 rate.
+A16 is closer to the base on every prompt. Decode runs A16; a prompt chunk runs the MLP with static-scale NVFP4 activations *(speed ratio omitted pending verified runs)*.
 
 ## The prompt path
 
@@ -53,7 +51,7 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 | MLP W4A4 (static scales), attention A16 | — | — | — |
 | MLP and attention W4A4 (per-token scales) | — | — | — |
 
-Rounding the attention's projections too moves the rows after the prompt three to four times as far.
+Rounding the attention's projections too increases output drift *(multiplier omitted pending verified runs)*.
 
 ## KV cache
 

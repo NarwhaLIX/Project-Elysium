@@ -27,8 +27,8 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
 | Norms, router, hyper-connections | F32 | fp32 |
-| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
-| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
+| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge |
+| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge |
 | Indexer keys and queries | E2M1, a power-of-two scale per 32 values (`--kv fp16`: fp16 keys, fp32 queries) | fp32 scores |
 | Output head | Q6_K | q8_1 activations, fp32 logits; when all experts on the head card are GPU-resident with spare VRAM headroom, greedy and narrow `top_k <= 64` decode (and DSpark) use a two-stage verify head (`q6k_vhead`: 2-bit proxy screening top-256 candidates, exact `Q6_K` `native_mmvq` rescoring on candidates, matching full `native_mmvq` on target top candidates; in DSpark, `q6k_vhead` runs before `dspark_markov_bias`, so proposals can differ if Markov bias would lift a token outside the raw top-64 while target verification remains lossless); full exact `native_mmvq` runs directly for wide sampling, logit bias, penalties, or `--diag-logits`, and lazily recomputes before `resample_row`, `row_logprobs`, or `copy_logits` |
 
@@ -48,11 +48,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU round differently (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
-  On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
-  With automatic placement on Flash 1017 UD-IQ1_M, this changed mean KLD against BF16 from 0.279737 to 0.280268
-  (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
-  These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
-  .
+  On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission. *(Legacy upstream Basalt KLD/top-1 deltas omitted pending verified Project Elysium runs.)*
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
@@ -65,10 +61,10 @@ Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against deco
 | Part | Change |
 |---|---|
 | Routed experts in prompt chunks | a different int8 reduction order |
-| Shared expert | about 1e-3 per layer |
-| Attention projections | about 2e-3 relative RMS per layer |
+| Shared expert | prompt GEMM rounding vs decode |
+| Attention projections | prompt GEMM rounding vs decode |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
-| Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
+| Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16); bitwise independent of token count |
 | Router logits | — |
 
 With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
@@ -77,9 +73,9 @@ rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM
 
 | Prompt | Split across the cards vs the main card's launches | Main card's launches halved vs whole |
 |---|---:|---:|
-| 600 tokens | — | 7.4e-3 |
-| 2,500 tokens | — | 1.8e-2 |
-| 15,400 tokens | — | 1.4e-2 |
+| 600 tokens | — | — |
+| 2,500 tokens | — | — |
+| 15,400 tokens | — | — |
 
 The halved launches' smaller buffers also moved four experts a layer into the main card's homes. Greedy text parts after 3 to 24
 tokens either way. A fixed prompt on a fixed placement repeats exactly.
@@ -100,8 +96,7 @@ Past layer 20, a row reads only its own 127-position window and layer 20's compr
 read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-prompt-skip` runs every row.
 
 - The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
-- In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
-  chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
+- In a real read the rounding moves across chunk sizes *(KL figures omitted pending verified runs)*.
 - State is saved or resumed only at a read's end.
 
 ## Verify windows
@@ -110,9 +105,7 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
 picks and 1 to 6 code picks differ over 800 tokens.
 
-Where a promotion lands decides which experts the CPU computes later, so it moves the rounding too. Sending one to the second card
-only when what it replaces there has gone unused 1,280 lookups longer than the main card's oldest (rather than any longer) scores
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+Where a promotion lands decides which experts the CPU computes later, so it moves the rounding too. *(Legacy upstream Basalt peer-eviction comparison omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 Bandwidth-proportional rank striping, load-aware peer promotion and background main-to-peer rebalancing in `--gpu-mode peer` leave
 decode execution bitwise identical across the two cards (1-token decode-only prompts match 900/900 greedy tokens with frozen tiers),
@@ -130,9 +123,7 @@ adaptive placement (116 main copies, loans and promotions active) stay within no
 
 ## Against llama.cpp
 
-Basalt's kernels are its own ports of the same graph. Per-layer tensors on the same weights, relative RMS: router logits 1e-7 (decode),
-hyper-connection chain 1e-7 (decode) to 5e-5 (prompt), `attn_out` 4e-3 to 1.1e-2 (llama.cpp's own prompt noise is the same size). Top-512
-selection overlap 0.998 over a 6,250-token prompt. Greedy decoding reproduces llama.cpp's first 16 tokens on two of three fixtures.
+Basalt's kernels are its own ports of the same graph. *(Legacy upstream Basalt tensor-RMS, top-512 overlap, and greedy-match figures vs llama.cpp omitted pending verified Project Elysium runs.)*
 
 ## Against the BF16 reference
 
@@ -153,16 +144,13 @@ The STQ rows are two RTX 5070 Ti 16 GB cards at 300 W each with 183 GiB of RAM (
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores change the prompt's rounding, not its quality
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores change the prompt's rounding, not its quality. *(Legacy upstream Basalt measurement omitted pending verified runs.)*
 
-Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel. *(Legacy upstream Basalt measurement omitted pending verified runs.)*
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely
-(KL mean 6.2e-4 between the two runs).
+Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, output after `--prompt-skip` tracks `--no-prompt-skip` closely *(KL figure omitted pending verified runs)*.
 
 ## 1214 UD-IQ1_M
 
@@ -222,11 +210,7 @@ CPU and bus picks: the run's `TIER final` line. Quality: the gate at 100 chunks 
 | `--route-tail-skip 3` | — | — | — | — | — | — | — |
 | both (0.1, 5) | — | — | — | — | — | — | — |
 
-On two cards fewer picks miss both GPUs, so each flag has less to win and less to cost than on one card *(miss rates omitted pending verified runs)*: `--route-prior 0.1`
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
-
-`--route-prior` on one card: UD-IQ1_M on a 32 GB card with a 123 GiB RAM tier
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+On two cards fewer picks miss both GPUs, so each flag has less to win and less to cost than on one card. *(Legacy upstream Basalt `--route-prior` / `--route-tail-skip` measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 | `--route-prior` | Picks in VRAM | PPL | KLD | Same top-1 | tg conv | tg struct | tg prose |
 |---|---:|---:|---:|---:|---:|---:|---:|

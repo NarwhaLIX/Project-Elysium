@@ -57,9 +57,7 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
   64-value group's integer sum times both scales in fp32; P V in 8 bits (Infernix's prompt-pv8): per 64-value V group
   each probability times its cell's fp16 scale, rounded to u8 against the row's largest product in the 64-cell tile
   (255 = that maximum), times the stored V codes on the int8 tensor cores with exact int32 sums, scaled back into the
-  fp32 output; long prompts split the cells and merge the splits in fp32. Softmax in fp32. Measured against serial
-  decode (the prompt path vs the same prompt one token at a time, int8 KV, natural text, NVIDIA's pack): KL 0.059 at 16,023 tokens and
-  0.016 at 64,023, the same next token (one row each, BF16 activations in both paths). The gate's int8-KV rows below read
+  fp32 output; long prompts split the cells and merge the splits in fp32. Softmax in fp32 *(serial-decode KL figures omitted pending verified runs)*. The gate's int8-KV rows below read
   this path.
   With the experimental `--kv k8v5` both sides are turned by the normalized Hadamard transform and stored as Q8_0 K blocks
   (fp16 scale per 32 values) and Q5_1 V blocks (fp16 scale and minimum per 32); every query is turned the same way and the
@@ -153,7 +151,7 @@ against the same rows with linear verification:
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 These teacher-forced windows are chains; branching recurrence is also checked against a double-precision CPU reference
-at 16 and 32 nodes, with maximum relative error 2.52e-6 at the 27B geometry. This is a wikitext check, not the full chat
+at 16 and 32 nodes *(max relative error omitted pending verified runs)*. This is a wikitext check, not the full chat
 quality suite.
 
 ## Agreement with Hugging Face
@@ -169,7 +167,4 @@ dequantized (`basalt --diag-serial-prompt --diag-logits`):
 | 2 | 21 | — | — | — |
 | 3 (chat) | 60 | — | — | — |
 
-The prompt path's last position has the same top-1 on all four, KL at most 0.001 on the plain text and 0.11 on the chat
-prompt, where the prompt MLP reads its rows in FP4. For scale, the same reference run on the BF16
-model against the NVFP4 weights: 91 of 101 top-1, mean KL 0.01 on plain text and 0.18 on the chat prompt: the checkpoint's
-quantization, not the engine.
+*(Prompt-path vs serial-decode KL and top-1 summary figures omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*

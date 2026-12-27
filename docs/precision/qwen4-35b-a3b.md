@@ -130,10 +130,9 @@ NVFP4 pack (SHA-256 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3
 | primed and edited, `--prompt-cache-every 2048` | — | — | — |
 | primed, `--prompt-cache-every 512` | — | — | — |
 
-Paired against the primed run at 0, KLD moves by -0.00001 ± 0.00005 at 2048 and -0.00002 ± 0.00003 at 512. The edited run's rows
+*(Paired priming KLD deltas omitted pending verified runs.)* The edited run's rows
 are bit-identical to the unedited run's: a read resumed at a stop gives what a fresh read with the same stops gives. Only the long
-kind's seven conversations take a stop at either spacing (none lies within half a spacing of the root or of the read's end). On
-*(Priming KLD and top-1 agreement figures omitted pending verified runs.)* Reading the prompt as a served request instead of a scored one moves rows too, at no measurable cost.
+kind's seven conversations take a stop at either spacing (none lies within half a spacing of the root or of the read's end). Reading the prompt as a served request instead of a scored one moves rows too, at no measurable cost.
 
 ### 8-bit packs on one ruler
 
@@ -154,13 +153,11 @@ The last row is the 8-bit pack `convert.py --experts-mxfp8 0-39 --dense-q8-0 --p
 ### Activations
 
 Decode windows feed the experts on a card 16-bit activations (the tensor-core tiles, the main card's and a peer's), and the
-experts the CPU computes 8-bit activations (q8_1, one scale per 32 values), as does the main card's share beside a peer or a
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+experts the CPU computes 8-bit activations (`q8_1`, one scale per 32 values), as does the main card's share beside a peer or a split. *(Legacy upstream Basalt measurement omitted pending verified Project Elysium runs.)*
 
 ### KV cache
 
-`--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
-*(chat/multilingual KLD and top-1 deltas omitted pending verified runs.)* The multilingual gap to
+`--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets *(KLD and top-1 deltas omitted pending verified runs)*. The multilingual gap to
 BF16 comes from the NVFP4 weights, not the cache.
 
 `--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
@@ -203,7 +200,7 @@ bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storag
 bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storage/kld/qwen4-35b/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors --quality-role assistant --quality-max-context 5120 --quality-boot 2000 --logs /mnt/storage/kld/qwen4-kv-20261209/k8v5 -o json -- --kv k8v5 --spec 0 --max-context 5120
 ```
 
-The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371`; the raw logs and per-row output remain under `/mnt/storage/kld/qwen4-kv-20261209/` on the measurement machine.
+*(Raw verification logs and pack checksums are recorded alongside verified benchmark runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ### Written conversations in transformers
 
@@ -216,10 +213,7 @@ and Q8_0 n-gram tables.
 | From Qwen's BF16 checkpoint | 28, 12,383 | — | — | — | — | — |
 | From RadixArk's NVFP4 checkpoint (calibrated expert scales) | 28, 12,383 | — | — | — | — | — |
 
-Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)) converts to a pack that scores the
-same as the BF16 route within the error bars: its experts are dequantized from block FP8 and rounded to NVFP4 once, so they
-carry the FP8 release's rounding as well. Measured on one reference run against the BF16-route pack (the same 28 written
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)) converts to a pack whose experts are dequantized from block FP8 and rounded to NVFP4 once, so they carry the FP8 release's rounding as well. *(Legacy upstream Basalt BF16-vs-FP8-route comparison omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 These conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs lower than the vLLM
 sets above, whose chat and multilingual turns weigh heavily; compare rows within one table, not across tables or with another

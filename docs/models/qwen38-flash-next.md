@@ -39,9 +39,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
     in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. Room the peer has
     left holds copies of the main card's coldest experts, so the experts the elastic KV pushes off the main card are
-    already on the peer ([GPUs](../configuration/gpus.md#peer-mode)). A peer faster
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
-    *(KLD/top-1 comparison omitted pending verified Project Elysium runs; see [wikitext KLD](../precision/quality.md#wikitext-kld)).*
+    already on the peer ([GPUs](../configuration/gpus.md#peer-mode)). *(Legacy upstream Basalt peer throughput and KLD/top-1 comparisons omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md) and [wikitext KLD](../precision/quality.md#wikitext-kld)).*
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most. The split elastic KV and its swaps are measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured.
   - `tensor` is refused.

@@ -28,7 +28,7 @@ cmake --build build -j
 To build only a subset of model adapters, pass `-DBASALT_MODELS=qwen35moe` (or a semicolon-separated list from `cmake/models.cmake`).
 
 > [!NOTE]
-> On `int/e2b @ 18d0aee`, unmerged Linux CI fix `6f9e967` sits on `main` — avoid `-DWERROR=ON` on Linux GCC 13 until `6f9e967` is merged (see [What We Did](elysium/what-we-did.md#unmerged-ci-fix-on-main-6f9e967)).
+> On `main @ d7d6638`, the Linux GCC 13 `-Werror` and `moe_tile.cu` reverse-link CI fixes (`6f9e967`) are merged (see [What We Did](elysium/what-we-did.md)).
 
 Sync the Python runtime environment (if not created by the preset) and run `doctor`:
 

@@ -95,9 +95,7 @@ MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 18
 | QAD | — | — | — | — |
 | QAD, Q8_0 dense | — | — | — | — |
 
-*(QAD vs NVFP4 paired dKLD/dNLL omitted pending verified runs.)* The Q6_K re-quantization is
-+0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(QAD vs NVFP4 paired dKLD/dNLL and Q6_K contribution omitted pending verified runs.)*
 
 ## Candidate expert quantization
 
@@ -118,13 +116,11 @@ wikitext-2 chunks, int8 KV, T=3. One KLD base per table; values do not compare a
 - The down projection cannot take an IQ2_S (or any block-256) type: at `n_ff = 640` the rows are not whole 256-value blocks,
   and the native expert format rejects non-whole blocks. Down takes a 64-block (Q2_0, 2.25 bpw) or 32-block (IQ4_NL, 4.5 bpw)
   type, which matches the shipped native packs, pairing IQ gate/up with Q2_0 or IQ4_NL down.
-- Encode with `llama-quantize`, not ModelOpt's Python encoder: the same 48x512 experts take about 7 minutes in C++ against
-  about 30 h in Python. Any GPTQ step runs in Python first; `llama-quantize` encodes.
+- Encode with `llama-quantize`, not ModelOpt's Python encoder *(encode-time comparison omitted pending verified runs)*. Any GPTQ step runs in Python first; `llama-quantize` encodes.
 - The GSQ-RCO IQ3_XXS row is not allocation-matched to the candidates. Its allocation file
   ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/tensor-allocation)) gives down
   IQ4_NL on 18 of 48 layers and Q2_0 on 30, where the candidates are Q2_0 throughout, and mixes gate/up over IQ2_XXS (18),
-  IQ2_XS (20), IQ2_S (20), IQ3_XXS (12) and IQ3_S (26) across the 96 fused-expert tensors, where the candidates are uniform
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+  IQ2_XS (20), IQ2_S (20), IQ3_XXS (12) and IQ3_S (26) across the 96 fused-expert tensors, where the candidates are uniform. *(Legacy upstream Basalt KLD comparison omitted pending verified runs.)*
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
@@ -145,24 +141,24 @@ means it excludes 0.
 
 | Switch | Paired dKLD [95% CI] | Top-1 points | Verdict |
 |---|---|---|---|
-| Q6_K dense projections, against BF16 dense | -0.0072 [-0.0086, -0.0058] | — | measurable |
-| Q6_K dense, against Q8_0 dense | -0.0059 [-0.0074, -0.0043] | — | measurable |
-| Q8_0 dense, against BF16 dense | -0.0014 [-0.0025, -0.0003] | — | measurable |
-| int8 hc copy (`hc8`) in decode | -0.0002 [-0.0014, +0.0011] | — | lossless |
-| int8 activations into GDN and QSA projections | -0.0004 [-0.0014, +0.0006] | — | lossless |
-| int8 activations into the shared expert | +0.0005 [-0.0004, +0.0014] | — | lossless |
+| Q6_K dense projections, against BF16 dense | — | — | — |
+| Q6_K dense, against Q8_0 dense | — | — | — |
+| Q8_0 dense, against BF16 dense | — | — | — |
+| int8 hc copy (`hc8`) in decode | — | — | — |
+| int8 activations into GDN and QSA projections | — | — | — |
+| int8 activations into the shared expert | — | — | — |
 | int8 activations into the head | — | — | — |
-| int8 activations into routed experts (W4A8) | +0.0002 [-0.0008, +0.0012] | — | lossless |
-| fast math and approximate intrinsics | -0.0003 [-0.0012, +0.0006] | — | lossless |
-| int8 KV against fp16 KV | +0.0000 [-0.0010, +0.0010] | — | lossless |
-| fp16 KV prompt attention, one fp16 mma against hi + lo parts | -0.0003 [-0.0012, +0.0006] | — | lossless |
-| k8v4 KV | +0.0056 [+0.0038, +0.0073] | — | measurable |
+| int8 activations into routed experts (W4A8) | — | — | — |
+| fast math and approximate intrinsics | — | — | — |
+| int8 KV against fp16 KV | — | — | — |
+| fp16 KV prompt attention, one fp16 mma against hi + lo parts | — | — | — |
+| k8v4 KV | — | — | — |
 | CPU tier against GPU tiers | — | — | lossless |
-| prompt path against decode | -0.0000 [-0.0010, +0.0009] | — | lossless |
-| verify window width, T 1 against T 3 | 0 | — | lossless, 5,100 of 5,100 rows bitwise equal |
-| fp16 against fp32 indexer keys (below 2,048 tokens) | 0 | — | no effect, 25,500 of 25,500 rows equal |
-| Q5_0 down layers on MMQ prefill and the device-planned decode tail, against the dequant GEMM and the host-planned tail: UD-Q3_K_XL (20 such layers) | -0.0005 [-0.0014, +0.0005] | — | lossless |
-| the same on UD-Q2_K_XL (one such layer) | +0.0004 [-0.0006, +0.0013] | — | lossless |
+| prompt path against decode | — | — | — |
+| verify window width, T 1 against T 3 | — | — | lossless |
+| fp16 against fp32 indexer keys (below 2,048 tokens) | — | — | — |
+| Q5_0 down layers on MMQ prefill and the device-planned decode tail, against the dequant GEMM and the host-planned tail: UD-Q3_K_XL (20 such layers) | — | — | — |
+| the same on UD-Q2_K_XL (one such layer) | — | — | — |
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
@@ -193,13 +189,11 @@ tiers pinned are row-for-row identical.
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels, the same bits as
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels). *(Legacy upstream Basalt measurement omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-IQ2_S, IQ3_XXS and IQ3_S gate/up with Q5_1 down can use the device-planned tail. On the mixed IQ3_S-Q4 pack, enabling
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+IQ2_S, IQ3_XXS and IQ3_S gate/up with Q5_1 down can use the device-planned tail. *(Legacy upstream Basalt measurement omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## 6-bit dense projections
@@ -277,16 +271,14 @@ The verify window reads all 248,320 rows of the head for every column. Two stage
 
 ## Several cards
 
-`gpu-mode peer` on two cards against one card (BF16 KLD through the decode path, 100 chunks, `--kv int8`, window 3): 0.06174 against
-*(paired KLD and top-1 figures omitted pending verified runs).* A peer's prompt stages run each card's own
+`gpu-mode peer` on two cards against one card *(BF16 KLD and top-1 figures omitted pending verified runs)*. A peer's prompt stages run each card's own
 cuBLAS algorithms; `--diag-main-card-bits` gives them the main card's and the stages are then bitwise
 ([diagnostics](../configuration/diagnostics.md)). `gpu-mode split` against `--diag-gpu-same` is bitwise under the same flag, tokens and logits.
 
 ## GDN split across two cards
 
 With a peer card faster than the main card, each GDN mixer may be split by key head. The split changes reduction order, so output
-changes in the last bits. Quality against the BF16 reference, swapped card order (peer at 400 W), NVFP4, 20 chunks, whole mixer against
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+changes in the last bits. *(Legacy upstream Basalt quality comparison omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Video input
 

@@ -60,10 +60,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   | 32K | — | — |  |
   | 64K | — | — | — |
   | 128K | — | — | — |
-  | 200K | — | — |  |
+  | 200K | — | — | — |
 
-  Each position in RAM costs a token 33 KiB of bus reads (`--kv fp16`: 64 KiB; 60K positions at a 120K prompt decode at
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+  Each position in RAM costs a token 33 KiB of bus reads (`--kv fp16`: 64 KiB). *(Legacy upstream Basalt long-context decode measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
   cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
   and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
@@ -99,9 +98,7 @@ standard fixture order), mean tok/s and sample standard deviation:
 | Structured | — | 810 ± 11 |
 | Prose | — | — |
 
-Structured throughput is tied within the observed spread. A small reasoning spot check, the first four
-`HuggingFaceH4/MATH-500` test problems (revision `6e4ed1a2`), thinking enabled, greedy, stop at EOS, cap 8,192,
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt throughput and MATH-500 spot-check measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Cards
 
@@ -163,15 +160,14 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   first layers. With the MTP drafter (no block drafter in the pack) a prompt runs chunk by chunk.
 - **`--kv-resident`** applies on both cards: each keeps the first N positions of its attention layers in VRAM.
 
-What a split costs per window on an RTX 5090 (400 W) with an RTX 5060 Ti (180 W), PCIe x8 without GPU-to-GPU access, conversation,
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt split window-timing measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 | Layers on the 5060 Ti | `--spec 0` | `--spec 16` |
 | --- | ---: | ---: |
-| none (one card) | 11.2 | 14.4 |
-| 8 (cut 56) | 13.9 | 17.4 |
-| 16 (cut 48) | 17.2 | 20.6 |
-| 20 (cut 44) | 18.8 | 22.4 |
+| none (one card) | — | — |
+| 8 (cut 56) | — | — |
+| 16 (cut 48) | — | — |
+| 20 (cut 44) | — | — |
 
 ## Images and video
 

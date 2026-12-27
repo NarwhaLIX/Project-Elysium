@@ -42,8 +42,7 @@ own latents, and its experts get a tier of their own; a card that cannot compute
 every token as a full forward rather than failing the start. The model runs one slot: there is no batch window,
 and the KDA state and conv window belong to one sequence, so it takes no slot flag (`--max-running`).
 
-Drafting does not pay while the routed experts live in CPU RAM. With the UD-IQ3_XXS pack, `--gpu-mode peer` and
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt drafting-offload measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Conversations
 
@@ -114,8 +113,7 @@ An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build, and an s
 path uses are among those it compiles for the older peer. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
 with 45 model layers for the peer's slots.
 
-Peer speed, measured against the RTX 5080 alone with a GeForce RTX 4070 Ti SUPER as its peer - IQ1_S pack,
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt peer-speed measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 Pin the tier when a number has to read across runs; the arms never agree pick for pick, because a peer takes homes
@@ -153,8 +151,8 @@ tok/s and passes a second are the same figure in these rows: `--spec` is 0 for t
   [`tests/models/glm5next/kernels/`](../../tests/models/glm5next/kernels): the KDA recurrence and its front and
   output norm, the key pooling, the indexer's scores and selection, the sparse-MLA read, the cell expansion. The
   engine against the checkpoint's own forward pass over the tiny pack, teacher-forced on the ids the reference
-  itself fed: the prefill row's logits at cosine 0.9998 with the same top-5, so KDA, the indexer, the MoE, mHC and
-  the head are right across a window
+  itself fed: the prefill row's logits are checked against the reference forward pass *(cosine/top-k figures omitted pending verified runs)*, so KDA, the indexer, the MoE, mHC and
+  the head are checked across a window
   ([`tests/models/glm5next/forward_test.cpp`](../../tests/models/glm5next/forward_test.cpp)).
 - Engine against **llama.cpp over the same IQ1_S bytes** - two engines, one set of weights, so this measures
   Basalt's decode path and not the quantisation. `tools/ppl_gate.py`, 20 chunks of wikitext-2, 255 scored rows
@@ -205,8 +203,7 @@ python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_
 
 Reproduce it with
 `python3 tools/ppl_gate.py --model GLM5.3-Flash-UD-IQ1_S.basalt --base glm5-bf16-base.kld --out <dir> --architecture other --chunks 100`
-and the engine's own flags after it, `--gpu 0 --vram-reserve-mib 512 --diag-tier-vram 8`. Over the first 20 chunks these
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+and the engine's own flags after it, `--gpu 0 --vram-reserve-mib 512 --diag-tier-vram 8`. *(Legacy upstream Basalt KLD/PPL output omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ## Speed
 

@@ -30,8 +30,7 @@ deterministic and runs once in the converter; `convert.py --verify` repeats it a
 | Vision encoder and projector | BF16 (convolutions and position table F32) | as stored |
 | DFly2 drafter | BF16 in the file; projections rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0 (ggml's reference roundings; `kv_b` stays BF16), vectors widened to FP32; the drafts pick from the target's Q8_0 head through a 2-bit copy of its rows, the rows near the copy's best scored exactly | drafting only: cannot change output |
 
-The routed experts' weight RMS error is 0.081 in NVFP4 (the Q4_K_M test pack: 0.071 gate and up, 0.077 Q4_K down, 0.018 Q6_K
-down on 19 layers).
+*(Routed-expert weight RMS error figures omitted pending verified runs.)*
 
 ## Where each stage rounds
 
@@ -101,8 +100,7 @@ rows with `--kv fp8`) changes only which drafts are accepted.
 | FP32 (the engine's) | — | — | — |
 | bf16 | — | — | — |
 
-The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([below](#the-engram-gates-epsilon)). An earlier
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([below](#the-engram-gates-epsilon)). *(Legacy upstream Basalt epsilon-delta measurement omitted pending verified Project Elysium runs.)*
 
 ### Hybrid K-quant packs
 
@@ -119,8 +117,7 @@ The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([bel
 
 The gate norms the stream and the key with FP32's machine epsilon, as Maya and Strata do. bf16's
 (0.0078125) is what an unset `nn.RMSNorm` eps resolves to in vLLM's bf16 forward, and what the earlier base kept. That
-epsilon swamps small keys. After a line end sampled as `},` `\n` ` ` instead of `},\n` ` `, the next row put 77 to 94% on
-`...\n`, with byte tokens, `\x7f` and U+FEFF behind it. With FP32's epsilon the same prefix gives ` {"` at p 1.000.
+epsilon swamps small keys and shifts probability mass onto newline/byte tokens; with FP32's epsilon the prompt stays sharply peaked on the expected JSON delimiter *(exact probability figures omitted pending verified runs)*.
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
@@ -162,8 +159,7 @@ chunks against the bf16-epsilon BF16 base (12,750 rows).
 | `--route-prior 0.1` | — | — | — | — | — | — |
 | both (0.1, 12) | — | — | — | — | — | — |
 
-Decode here waits on the CPU's experts and the bus copies, so dropping them pays directly *(miss-drop percentages omitted pending verified runs)*: `--route-tail-skip 15`
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+Decode here waits on the CPU's experts and the bus copies, so dropping them trades routing exactness for lower miss latency *(legacy upstream Basalt miss-drop and throughput numbers omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md)).*
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*

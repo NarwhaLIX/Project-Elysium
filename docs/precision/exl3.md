@@ -75,8 +75,7 @@ limit on an RTX 5080, one build and session, two alternating rounds (first / sec
 | Base's Q8_0 | 54,400,261,120 | — | — | — | — | — | — | — |
 | Checkpoint's EXL3R_8 | 51,840,248,832 | — | — | — | — | — | — | — |
 
-*(Paired KLD difference omitted pending verified Project Elysium runs.)*
-chunks); top-1 agreement is the same within +0.07 points (-0.17 to +0.32). The engine decodes a row to fp32 where ExLlamaV3
+*(Paired KLD and top-1 differences omitted pending verified Project Elysium runs.)* The engine decodes a row to fp32 where ExLlamaV3
 rounds it to fp16, a difference of at most half an fp16 step. `exl3_ngram_parity` (bit-identical to its oracle at K = 1 to 8,
 and to `tools/convert/exl3.py`'s checksums): passes.
 
@@ -96,8 +95,7 @@ and to `tools/convert/exl3.py`'s checksums): passes.
 tiers as it would for a user. The EXL3 rows use `--kv int8`, and their 16K prompt and decode numbers come from separate
 commands. Each run is a fresh engine; two alternating rounds (first / second).
 
-The EXL3 rows below predate the prompt dequantizer's four-expert launch, which on an RTX 5090 at 475 W raised the 16K
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(Legacy upstream Basalt prefill-throughput comparison omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 | Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
 |---|---:|---:|---:|---:|---:|
@@ -106,12 +104,9 @@ The EXL3 rows below predate the prompt dequantizer's four-expert launch, which o
 | UD-IQ4_XS | — | — | — | — | 0.7 GiB |
 | NVFP4-DQ8 | — | — | — | — | 13 GiB |
 
-With about 57 GiB of RAM free at start, both EXL3 packs hold every expert the GPU does not in RAM. The 3.68 bpw pack is
-at the limit: with a little less, the RAM budget has no room for the adaptive tier's swap places (the start log says
-*(hit-rate and decode delta omitted pending verified Project Elysium runs).*
+With about 57 GiB of RAM free at start, both EXL3 packs hold every expert the GPU does not in RAM. With less, the RAM budget leaves no room for the adaptive tier's swap places *(hit-rate and decode delta omitted pending verified Project Elysium runs)*.
 
-The route flags run on EXL3 packs, and both are lossy. On 3.18 bpw, conv / struct / prose: `--route-tail-skip 9`
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+The route flags run on EXL3 packs, and both are lossy. *(Legacy upstream Basalt `--route-tail-skip` / `--route-prior` measurements omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md).)*
 
 ### Where decode time goes
 
@@ -137,13 +132,9 @@ decode on the CPU, and what one costs.
 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-That is the whole gap: `--adapt-swaps`, which trades nothing but residency, moves it end to end on EXL3 conv. Hit rate
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+`--adapt-swaps` changes only residency; *(hit-rate and end-to-end timing measurements omitted pending verified Project Elysium runs).*
 
-`gdn_commit_lazy` is not a cost of its own. It runs on a second stream beside the MoE block, and once its commit
-items are claimed its L2 prefetch loop turns on the combine's `cseen` markers (`ring | 0x80000000` while the combine
-waits for the CPU pool, `ring | 0x40000000` for the peers' rows) and ends when they clear, so its launch time measures
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+`gdn_commit_lazy` runs on a second stream beside the MoE block, and once its commit items are claimed its L2 prefetch loop turns on the combine's `cseen` markers (`ring | 0x80000000` while the combine waits for the CPU pool, `ring | 0x40000000` for the peers' rows) and ends when they clear. *(Legacy upstream Basalt launch-time measurements omitted pending verified Project Elysium runs.)*
 
 #### Can the pool wait be hidden?
 
@@ -151,9 +142,7 @@ No, on one sequence. `--wait-stats` measures how often the wait kernel waits on 
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 *Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-The chain a layer cannot break is `attention + hc + router` -> the pool's rows -> the combine -> the next layer.
-`start_split_multi_native` would only buy overlap with GPU work that does not read those rows, and the hit path is
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+The chain a layer cannot break is `attention + hc + router` -> the pool's rows -> the combine -> the next layer. `start_split_multi_native` only buys overlap with GPU work that does not read those rows. *(Legacy upstream Basalt hit-path measurements omitted pending verified Project Elysium runs.)*
 
 #### What one miss costs, instruction by instruction
 
@@ -193,9 +182,7 @@ slot's `dq_done` event before that slot's first GEMM, and the dequantizer waits 
 the slot's last GEMM, before writing the slot again — so no launch reads a slot before it is written, or writes one
 that is still being read.
 
-`--prefill 16384`, EXL3 3.68, interleaved A/B, six pairs, `--seed 1`: **6,379 6,383 6,384 6,408 6,414 6,411** with the
-overlap against serial *(raw timings and delta omitted pending verified runs)*: the slowest overlap
-*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+`--prefill 16384`, EXL3 3.68, interleaved A/B, six pairs, `--seed 1`: *(raw overlap vs serial timings and delta omitted pending verified Project Elysium runs; see [Benchmarks](../elysium/benchmarks.md)).*
 
 ### Device-planned tail quality
 
