@@ -354,7 +354,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
     // is not run.
-    const bool last_read = read_last || st.mtp_kc != nullptr ||
+    const bool last_read = read_last || st.mtp_kc != nullptr || (m.o.cpu_mtp && m.cpu_mtp != nullptr) ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
                                         taps->target_layers.end());
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile

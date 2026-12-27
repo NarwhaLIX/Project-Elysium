@@ -3,7 +3,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace basalt::program::serve {
@@ -38,6 +40,24 @@ inline std::vector<int> preempt_order(int64_t positions, const std::vector<Runni
     out.reserve(idx.size());
     for (const size_t i : idx) out.push_back(running[i].slot);
     return out;
+}
+
+struct ServeAdmissionGuard {
+    int64_t min_expert_slots = 0;
+    double max_itl_ms = 0.0;
+};
+
+inline bool admission_guard_refuse(int64_t active_expert_slots, bool has_expert_slots, double predicted_itl_ms,
+                                   const ServeAdmissionGuard& g, std::string* why = nullptr) {
+    if (g.min_expert_slots > 0 && has_expert_slots && active_expert_slots < g.min_expert_slots) {
+        if (why) *why = "active GPU expert slots (" + std::to_string(active_expert_slots) + ") < --min-expert-slots " + std::to_string(g.min_expert_slots);
+        return true;
+    }
+    if (g.max_itl_ms > 0.0 && std::isfinite(predicted_itl_ms) && predicted_itl_ms > g.max_itl_ms) {
+        if (why) *why = "predicted ITL (" + std::to_string((int64_t) std::llround(predicted_itl_ms)) + " ms) > --max-itl-ms";
+        return true;
+    }
+    return false;
 }
 
 }  // namespace basalt::program::serve

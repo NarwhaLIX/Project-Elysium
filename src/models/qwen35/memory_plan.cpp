@@ -91,7 +91,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                    req.diag_mtp_drafter);
     if (moe && is_st && o.drafter == dense::Drafter::Mtp) {
         const auto* st = (ask.file && ask.file->safetensors()) ? ask.file->safetensors() : rd.st_mf.safetensors();
-        if (!st || !st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale") ||
+        const bool force_off = req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0 || req.expert_cache > 0 || req.resident_budget > 0;
+        if (force_off || !st || !st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale") ||
             (!st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_2") && !st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_global_scale")))
             o.drafter = dense::Drafter::None;
     }

@@ -35,6 +35,26 @@ void certified_q8_rescore_rows_bf16_f32(const float* x_f32, const uint16_t* w_bf
 void certified_q8_score_draft_logits_1d(const float* x_f32, const uint16_t* w_bf16, const int32_t* tok_ids, int n_tok,
                                         int H, float* out_f32, bool round_x_bf16, float logits_scaling, void* stream);
 
+namespace cpu {
+class ExpertPool;
+void certified_q8_quantize_tail_cpu(ExpertPool* pool, const uint16_t* w_bf16_tail, int V_tail, int H,
+                                    int8_t* w_q8, uint16_t* w_scale_fp16, float* err_l2_f32,
+                                    uint16_t* err_l2_fp16, bool& err_l2_use_fp32);
+void certified_q8_hot_bf16_gemm_cpu(ExpertPool* pool, const float* x_f32, const uint16_t* w_hot_bf16,
+                                    int M, int V_hot, int H, float* out_f32, int out_stride,
+                                    bool round_x_bf16, const uint64_t* mask64);
+void certified_q8_tail_q8_gemm_cpu(ExpertPool* pool, const float* x_f32, const int8_t* w_q8,
+                                   const uint16_t* w_scale_fp16, const void* err_l2, bool err_l2_fp32,
+                                   int M, int V_hot, int V_tail, int H, float* out_f32, float* eps_out_f32,
+                                   bool round_x_bf16, const uint64_t* mask64);
+void certified_q8_rescore_rows_bf16_cpu(ExpertPool* pool, const float* x_f32, const uint16_t* w_bf16,
+                                        const int32_t* row_ids, int M, int n_rows, int H, float* out_f32,
+                                        bool round_x_bf16);
+void certified_q8_score_draft_logits_1d_cpu(ExpertPool* pool, const float* x_f32, const uint16_t* w_bf16,
+                                            const int32_t* tok_ids, int n_tok, int H, float* out_f32,
+                                            bool round_x_bf16, float logits_scaling);
+}  // namespace cpu
+
 }  // namespace basalt::kernels
 
 namespace basalt::core {
@@ -62,6 +82,13 @@ public:
                             CertifiedQ8Stats* stats = nullptr) const;
     bool score_draft_logits_1d(const float* x_f32_dev, const int32_t* tok_ids_dev, int n_tok, float* out_dev,
                                void* stream) const;
+    bool build_host(const uint16_t* w_bf16_host, int V, int H, int v_hot, float logits_scaling,
+                    bool match_bf16_output, kernels::cpu::ExpertPool* pool, std::string& err);
+    bool certify_and_sample_host(const float* x_f32_host, int M, const kernels::SamplerParams& sp,
+                                 int32_t* picks_host, float* logits_host, const uint64_t* mask64_host,
+                                 int mask64_popcount, CertifiedQ8Stats* stats = nullptr) const;
+    bool score_draft_logits_1d_host(const float* x_f32_host, const int32_t* tok_ids_host, int n_tok,
+                                    float* out_host) const;
     const kernels::CertifiedQ8HeadConfig& config() const;
     bool ready() const;
 

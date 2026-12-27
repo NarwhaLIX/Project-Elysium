@@ -26,6 +26,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/rls_cache_policy.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -173,6 +174,9 @@ struct ExpertTierSpec {
     /// RAM preload policy (0=auto, 1=on, 2=off) and whether the model supports lazy RAM preload with file==0.
     uint8_t preload_mode = 0;
     bool supports_lazy_ram = false;
+    float admit_hysteresis = 0.10f, promote_ratio = 2.0f, coupled_imc_alpha = 1.0f;
+    int coupled_imc_m_star = 0;
+    bool rls_eviction = true;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -503,6 +507,9 @@ public:
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+    void set_belady_shield(int layer, const int32_t* experts, int n_experts, int64_t ttl_steps);
+    void set_coupled_imc(float alpha, int m_star);
+    const RlsCachePolicy* rls_policy() const { return rls_.get(); }
 
 private:
     bool plan_ext(std::string& err);
@@ -827,7 +834,7 @@ private:
     bool direct_vram_ssd_ = false;
     uint8_t* stage_buf_ = nullptr;
     const uint8_t* stage_dev_ = nullptr;
-    uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped
+    bool stage_aligned_alloc_ = false, stage_direct_registered_ = false, stage_cuda_registered_ = false;
     uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
     uint64_t stage_bytes_ = 0;              ///< total ring bytes
     int stage_head_ = 0;
@@ -835,12 +842,15 @@ private:
     bool stage_in_flight_[kStageSlots] = {};
     std::vector<DirectPending> direct_pending_;
     bool open_direct_staging(uint64_t max_blob);
+    bool bind_direct_staging();
     void close_direct_staging();
+    FileReads::Blob make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st = nullptr) const;
     void wait_stage_all();
     void drain_direct_pending();
     void seed_direct_ext();
     int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
     bool await_direct_ssd(cudaStream_t main, std::string& err);
+    friend struct ExpertTierDirectTestAccess;
 
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
@@ -852,6 +862,12 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    bool rls_active() const;
+    RlsCachePolicy* ensure_rls();
+    bool rls_allows_slot(int layer, int incoming, bool homes_too, double ratio) const;
+    std::unique_ptr<RlsCachePolicy> rls_;
+    float coupled_imc_alpha_ = s_.coupled_imc_alpha;
+    int coupled_imc_m_star_ = s_.coupled_imc_m_star;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

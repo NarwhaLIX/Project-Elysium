@@ -6,6 +6,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/log.hpp"
+#include "basalt/spec/leaf_shedding.hpp"
 
 #include <cuda_runtime.h>
 
@@ -184,29 +185,112 @@ int group_host_routes(const int32_t* h_idx, int n, int K, int E, int32_t* uniq, 
     return nu;
 }
 
+struct TokenSpan {
+    int min_tok = 31;
+    uint32_t mask = 0u;
+};
+
+TokenSpan group_token_span(const int* tok_idx, int s0, int s1) {
+    TokenSpan sp;
+    for (int j = s0; j < s1; ++j) {
+        sp.min_tok = std::min(sp.min_tok, tok_idx[j]);
+        if (tok_idx[j] >= 0 && tok_idx[j] < 32) sp.mask |= (1u << tok_idx[j]);
+    }
+    return sp;
+}
+
+uint32_t apply_ssd_leaf_shedding(Model& m, core::ExpertTier& tier, int layer_id, int32_t* h_idx, int n, int K, int E) {
+    uint32_t active = (n >= 32) ? ~0u : ((1u << n) - 1u);
+    if (tier.file_homes() <= 0 || n <= 1 || m.active_shed == nullptr) return active;
+    const int pairs = n * K;
+    std::vector<uint8_t> tok_tier((size_t) pairs, spec::kTierRam);
+    for (int p = 0; p < pairs; ++p) {
+        const int e = h_idx[p];
+        if (e < 0 || e >= E) { tok_tier[(size_t) p] = spec::kTierDropped; continue; }
+        const auto src = tier.locate(layer_id, e);
+        tok_tier[(size_t) p] = src.dev ? spec::kTierVram : src.peer ? spec::kTierPeer
+                             : src.pinned ? spec::kTierRam : spec::kTierSsd;
+    }
+    active = spec::shed_ssd_leaves(*m.active_shed, {m.g.n_layers, (double) K * 2.0, 0.5},
+                                   layer_id, h_idx, tok_tier.data(), K);
+    for (int t = 0; t < n; ++t)
+        if (((active >> t) & 1u) == 0u)
+            for (int k = 0; k < K; ++k) h_idx[t * K + k] = -1;
+    if (m.active_st) {
+        m.active_st->verify_active_mask = active;
+        m.active_st->verify_shed_count = m.active_shed->shed_count;
+    }
+    return active;
+}
+
+void sort_ssd_route_groups(const core::ExpertTier& tier, int layer_id, int32_t* uniq, int* start, int nu,
+                           std::vector<int>& tok_idx, std::vector<int>& out_row) {
+    if (tier.file_homes() <= 0 || nu <= 1) return;
+    std::vector<spec::SsdMissKey> keys((size_t) nu);
+    const core::SafetensorsExpertSource* st_src = tier.safetensors_source();
+    for (int i = 0; i < nu; ++i) {
+        const TokenSpan sp = group_token_span(tok_idx.data(), start[i], start[i + 1]);
+        const core::ExpertEntry* ent = st_src ? st_src->expert(layer_id, uniq[i]) : nullptr;
+        keys[(size_t) i] = {uniq[i], sp.min_tok, ent ? ent->slices[0].shard_idx : 0,
+                            ent ? ent->slices[0].file_offset : (uint64_t) uniq[i], i};
+    }
+    spec::sort_ssd_misses(keys.data(), nu);
+    std::vector<int32_t> u2((size_t) nu);
+    std::vector<int> s2((size_t) nu + 1, 0), t2(tok_idx.size()), r2(out_row.size());
+    int cur = 0;
+    for (int i = 0; i < nu; ++i) {
+        const int o = keys[(size_t) i].orig_idx;
+        u2[(size_t) i] = uniq[o];
+        s2[(size_t) i] = cur;
+        for (int j = start[o]; j < start[o + 1]; ++j) {
+            t2[(size_t) cur] = tok_idx[(size_t) j];
+            r2[(size_t) cur++] = out_row[(size_t) j];
+        }
+    }
+    s2[(size_t) nu] = cur;
+    std::copy_n(u2.data(), nu, uniq);
+    std::copy_n(s2.data(), nu + 1, start);
+    tok_idx.swap(t2);
+    out_row.swap(r2);
+}
+
+void stage_quarantine_reads(spec::SpecQuarantineRing* quarantine, int layer_id, const int32_t* uniq, const int* start,
+                            const int* tok_idx, const core::ExpertTier::Lookup& lk, int nu) {
+    if (!quarantine) return;
+    for (int i = 0; i < nu; ++i) {
+        if (!lk.reading[i]) continue;
+        const TokenSpan sp = group_token_span(tok_idx, start[i], start[i + 1]);
+        if (sp.min_tok >= 1) quarantine->stage(layer_id, uniq[i], sp.min_tok, sp.mask);
+    }
+}
+
 void fill_safetensors_misses(core::ExpertTier& tier, MoeTierScratch& ts, int layer_id, int E, uint64_t blob_b,
-                             const int32_t* uniq, int nu, core::ExpertTier::Lookup& lk) {
+                             const int32_t* uniq, int nu, const int* start, const int* tok_idx,
+                             core::ExpertTier::Lookup& lk, spec::SpecQuarantineRing* quarantine) {
     const core::SafetensorsExpertSource* st_src = tier.safetensors_source();
     if (!st_src) return;
     const auto& ram_tab = tier.ram_table();
     const size_t base = (size_t) layer_id * (size_t) E;
-    auto need_st = [&](int i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i]) return false;
-        const size_t idx = base + (size_t) uniq[i];
-        return idx >= ram_tab.size() || ram_tab[idx] < 0;
-    };
-    int st_cnt = 0;
-    for (int i = 0; i < nu; ++i) st_cnt += need_st(i) ? 1 : 0;
-    if (st_cnt == 0) return;
-    const size_t need_bytes = (size_t) st_cnt * (size_t) blob_b;
-    if (ts.st_scratch.size() < need_bytes) ts.st_scratch.resize(need_bytes);
-    int slot = 0;
-    std::string err;
+    std::vector<spec::SsdMissKey> keys;
     for (int i = 0; i < nu; ++i) {
-        if (!need_st(i)) continue;
-        uint8_t* dst = ts.st_scratch.data() + (size_t) slot++ * (size_t) blob_b;
-        if (!st_src->read_expert_blob(layer_id, uniq[i], dst, err))
-            moe_fail("safetensors expert decode read", err);
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i]) continue;
+        const size_t idx = base + (size_t) uniq[i];
+        if (idx < ram_tab.size() && ram_tab[idx] >= 0) continue;
+        const TokenSpan sp = group_token_span(tok_idx, start[i], start[i + 1]);
+        const core::ExpertEntry* ent = st_src->expert(layer_id, uniq[i]);
+        keys.push_back({uniq[i], sp.min_tok, ent ? ent->slices[0].shard_idx : 0,
+                        ent ? ent->slices[0].file_offset : 0ull, i});
+        if (quarantine && sp.min_tok >= 1) quarantine->stage(layer_id, uniq[i], sp.min_tok, sp.mask);
+    }
+    if (keys.empty()) return;
+    spec::sort_ssd_misses(keys.data(), (int) keys.size());
+    const size_t need_bytes = keys.size() * (size_t) blob_b;
+    if (ts.st_scratch.size() < need_bytes) ts.st_scratch.resize(need_bytes);
+    std::string err;
+    for (size_t slot = 0; slot < keys.size(); ++slot) {
+        const int i = keys[slot].orig_idx;
+        uint8_t* dst = ts.st_scratch.data() + slot * (size_t) blob_b;
+        if (!st_src->read_expert_blob(layer_id, uniq[i], dst, err)) moe_fail("safetensors expert decode read", err);
         lk.host[i] = dst;
     }
 }
@@ -248,9 +332,12 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
                        "moe_tier x D2H");
         moe_check_cuda(cudaStreamSynchronize(s), "moe_tier route sync");
 
+        const uint32_t shed_act_m = apply_ssd_leaf_shedding(m, tier, L.layer_id, ts.h_idx, n, K, E);
         const int nu = group_host_routes(ts.h_idx, n, K, E, uniq.data(), start.data(), tok_idx.data(), out_row.data());
+        if (n > 1) sort_ssd_route_groups(tier, L.layer_id, uniq.data(), start.data(), nu, tok_idx, out_row);
         core::ExpertTier::Lookup lk;
         if (!tier.lookup(L.layer_id, uniq.data(), nu, lk, err)) moe_fail("moe_tier lookup", err);
+        stage_quarantine_reads(m.active_quarantine, L.layer_id, uniq.data(), start.data(), tok_idx.data(), lk, nu);
 
         // Fetch pinned misses into VRAM (non-evicting scratch / LRU slots) BEFORE lazy safetensors fallback.
         const int fetched = tier.fetch_rows(L.layer_id, lk, start.data());
@@ -259,7 +346,7 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
             for (int i = 0; i < nu; ++i)
                 if (lk.peer[i] && lk.fetched[i]) lk.peer[i] = nullptr;
         }
-        fill_safetensors_misses(tier, ts, L.layer_id, E, blob_b, uniq.data(), nu, lk);
+        fill_safetensors_misses(tier, ts, L.layer_id, E, blob_b, uniq.data(), nu, start.data(), tok_idx.data(), lk, m.active_quarantine);
 
         // Overlap: start CPU misses first while launching peer GPU(s) and main GPU TilePlan.
         tier.start_cpu_rows(L.layer_id, ts.h_xn, lk, start.data(), tok_idx.data(), out_row.data(), ts.h_cpu_y, false);
@@ -329,8 +416,16 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
         for (core::PeerExperts* pc : launched_peers)
             if (!pc->finish(ts.h_cpu_y, err)) moe_fail("moe_tier peer finish", err);
 
-        // Upload strictly CPU/peer/dropped output rows to ms.y without touching GPU-computed rows.
+        // Upload strictly CPU/peer/dropped/shed output rows to ms.y without touching GPU-computed rows.
         std::fill(upload_mask.begin(), upload_mask.begin() + pairs, 0);
+        for (int t = 0; t < n; ++t) {
+            if (((shed_act_m >> t) & 1u) != 0u) continue;
+            for (int k = 0; k < K; ++k) {
+                const int r = t * K + k;
+                std::memset(ts.h_cpu_y + (size_t) r * (size_t) H, 0, (size_t) H * sizeof(float));
+                upload_mask[(size_t) r] = 1;
+            }
+        }
         for (int i = 0; i < nu; ++i) {
             if (lk.dev[i]) continue;
             for (int j = start[i]; j < start[i + 1]; ++j) {

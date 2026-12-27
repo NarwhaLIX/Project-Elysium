@@ -29,6 +29,8 @@ class ExpertTier;
 
 namespace basalt::dense {
 
+struct CpuMtpWeights;
+
 // the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
 // many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
@@ -171,6 +173,8 @@ struct Options {
     bool lossy_fp8_prefill = false;     ///< opt-in lossy W8A8 FP8 prefill (default off)
     bool lossy_fp4_prefill = false;     ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
     bool lossy_gdn_tc = false;          ///< opt-in lossy TF32/BF16 GDN prefill (default off)
+    bool cpu_mtp = false;               ///< run MTP-1L drafter on host DDR5 CPU (0 B GPU VRAM)
+    std::shared_ptr<CpuMtpWeights> cpu_mtp_weights;     ///< host-DDR5 MTP-1L weights (when cpu_mtp == true)
     std::shared_ptr<core::ExpertTier> expert_tier;      ///< optional offloaded routed-expert tier
 };
 

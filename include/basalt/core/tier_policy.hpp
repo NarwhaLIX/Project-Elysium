@@ -539,7 +539,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
-constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMin = 0.0f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
@@ -552,11 +552,12 @@ constexpr int kBusRegimes = 2;
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
-/// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
-/// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
-/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+/// would go to the bus; when `s <= 0.0f` returns 0 immediately (DDR5-conservation AllCPU gate); when `s > 0.0f` keeps
+/// at least 1 probe fetch whenever `pinned > 0` and `m >= 2`; the CPU keeps every file-backed miss and the bus never
+/// takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
+    if (s <= 0.0f) return 0;
     const int m = pinned + file;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
@@ -566,6 +567,21 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
+/// Pure AllCPU gate on coupled-IMC hosts (`alpha > 1.0`) while CPU experts stay memory-bound (`max_m_e < m_star`).
+inline bool coupled_imc_all_cpu_gate(double alpha, int max_m_e, int m_star) {
+    return alpha > 1.0 && max_m_e < m_star;
+}
+
+/// Exact coupled-IMC H2D bus-share polytope cap (`B_cpu_eff = B_imc - alpha * B_h2d`), clamped to [0.0f, 0.85f].
+inline float coupled_imc_bus_cap(double alpha, double b_imc, double b_h2d) {
+    if (!(b_imc > 0.0) || !(b_h2d > 0.0) || !(alpha >= 0.0)) return 0.0f;
+    const double b_cpu_eff = b_imc - alpha * b_h2d;
+    if (b_cpu_eff <= 0.0) return 0.0f;
+    const double pen = alpha > 1.0 ? (alpha - 1.0) * b_h2d : 0.0;
+    const double cap = (b_h2d / (b_h2d + pen + b_cpu_eff)) * std::max(0.0, 1.0 - std::max(0.0, alpha - 1.0));
+    return (float) std::clamp(cap, 0.0, 0.85);
 }
 
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,

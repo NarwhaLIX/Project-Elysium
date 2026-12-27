@@ -3,6 +3,7 @@
 #include "basalt/platform/direct_file.hpp"
 #include "direct_file_internal.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
@@ -20,8 +21,13 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#endif
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
@@ -47,8 +53,9 @@ using direct_file_detail::valid_workers;
 // environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
 struct DirectFile::Impl {
     int fd = -1;
-    bool no_buffering = false;
-    bool writable = false;
+    std::vector<int> fds;
+    uint32_t max_read = 1u << 20;
+    bool no_buffering = false, writable = false;
     std::atomic<uint64_t> size{0};
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -60,16 +67,13 @@ struct DirectFile::Impl {
 #if defined(BASALT_HAS_IO_URING)
     struct Uring {
         struct Req {
-            uint64_t offset = 0;
-            void* buffer = nullptr;
-            uint32_t length = 0;
-            uint32_t done = 0;
-            uint64_t tag = 0;
+            uint64_t offset = 0; void* buffer = nullptr; uint32_t length = 0, done = 0;
+            uint64_t tag = 0; int file_idx = 0;
         };
+        struct BufReg { uintptr_t base = 0; size_t len = 0; };
 
-        bool active = false;
-        int ring_fd = -1;
-        int evfd = -1;
+        bool active = false, fixed_files = false, supports_read_fixed = false;
+        int ring_fd = -1, evfd = -1;
         void* sq_ptr = MAP_FAILED;
         void* cq_ptr = MAP_FAILED;
         void* sqe_ptr = MAP_FAILED;
@@ -92,9 +96,10 @@ struct DirectFile::Impl {
         std::vector<uint32_t> free_ids;
         std::deque<uint32_t> overflow;
         std::deque<Completion> ready;
+        std::vector<BufReg> reg_bufs;
         std::mutex wake_mu;
 
-        bool init(uint32_t entries) {
+        bool init(uint32_t entries, const std::vector<int>& fds) {
             cleanup_resources();
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
@@ -115,6 +120,8 @@ struct DirectFile::Impl {
                 cleanup_resources();
                 return false;
             }
+            supports_read_fixed = probe->ops_len > IORING_OP_READ_FIXED &&
+                                  (probe->ops[IORING_OP_READ_FIXED].flags & IO_URING_OP_SUPPORTED) != 0;
             sq_sz = p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
             cq_sz = p.cq_off.cqes + (size_t) p.cq_entries * sizeof(struct io_uring_cqe);
             const bool single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
@@ -153,6 +160,8 @@ struct DirectFile::Impl {
             sq_pending = 0;
             inflight_io = 0;
             submit_error = 0;
+            fixed_files = !fds.empty() &&
+                          ::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, fds.data(), (unsigned) fds.size()) == 0;
             active = true;
             return true;
         }
@@ -162,16 +171,23 @@ struct DirectFile::Impl {
             return sq_cap - (sq_tail_local - head);
         }
 
-        void push_read_sqe(int fd, uint32_t id) {
+        void push_read_sqe(const std::vector<int>& fds, uint32_t id) {
             const uint32_t idx = sq_tail_local & *sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
-            sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
+            const uint32_t len = r.length - r.done;
+            int buf_idx = -1;
+            for (size_t b = 0; supports_read_fixed && b < reg_bufs.size(); ++b)
+                if (addr >= reg_bufs[b].base && (addr - reg_bufs[b].base) <= reg_bufs[b].len &&
+                    len <= reg_bufs[b].len - (addr - reg_bufs[b].base)) { buf_idx = (int) b; break; }
+            sqe.opcode = buf_idx >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            if (buf_idx >= 0) sqe.buf_index = (uint16_t) buf_idx;
+            if (fixed_files) { sqe.flags |= IOSQE_FIXED_FILE; sqe.fd = r.file_idx; } else sqe.fd = fds[(size_t) r.file_idx];
             sqe.off = r.offset + r.done;
-            sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
-            sqe.len = r.length - r.done;
+            sqe.addr = (uint64_t) addr;
+            sqe.len = len;
             sqe.user_data = (uint64_t) id;
             sq_array[idx] = idx;
             ++sq_tail_local;
@@ -231,12 +247,12 @@ struct DirectFile::Impl {
             }
         }
 
-        void pump_overflow(int fd) {
+        void pump_overflow(const std::vector<int>& fds) {
             // Limit outstanding reads to SQ capacity, which is no larger than CQ capacity.
             while (!overflow.empty() && sq_space() > 0 && inflight_io < sq_cap) {
                 const uint32_t id = overflow.front();
                 overflow.pop_front();
-                push_read_sqe(fd, id);
+                push_read_sqe(fds, id);
             }
         }
 
@@ -291,6 +307,8 @@ struct DirectFile::Impl {
                     (void) ::poll(&pfd, 1, -1);
                 }
             }
+            if (!reg_bufs.empty()) { (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0); reg_bufs.clear(); }
+            if (fixed_files) { (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_FILES, nullptr, 0); fixed_files = false; }
             cleanup_resources();
         }
 
@@ -316,6 +334,8 @@ struct DirectFile::Impl {
             free_ids.clear();
             overflow.clear();
             ready.clear();
+            reg_bufs.clear();
+            fixed_files = supports_read_fixed = false;
             active = false;
         }
     } uring;
@@ -333,8 +353,9 @@ struct DirectFile::Impl {
             bool ok = true;
             uint32_t os_error = 0;
             auto* dst = static_cast<uint8_t*>(p.buffer);
+            const int target_fd = fds[(size_t) p.file_idx];
             while (total < p.length) {
-                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
+                const ssize_t got = pread(target_fd, dst + total, p.length - total, (off_t) (p.offset + total));
                 if (got < 0) {
                     if (errno == EINTR) continue;
                     ok = false;
@@ -371,24 +392,24 @@ DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
 bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+    return open_shards({path}, err, workers, mapped_elsewhere);
+}
+bool DirectFile::open_shards(const std::vector<std::string>& paths, std::string& err, int workers, bool mapped_elsewhere) {
     close();
     if (!valid_workers(workers, err)) return false;
+    if (paths.empty()) { err = "DirectFile: no shard paths"; return false; }
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
-    impl_->no_buffering = true;
+    bool direct_ok = true;
     impl_->writable = false;
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
-        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-        // to buffered reads and report bypasses_cache() == false.
-        impl_->no_buffering = false;
-        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    for (const std::string& p : paths) {
+        int f = direct_ok ? ::open(p.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC) : -1;
+        if (f < 0 && (!direct_ok || errno == EINVAL)) { direct_ok = false; f = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); }
+        if (f < 0) { err = "DirectFile: cannot open " + p + " (" + os_error_text((uint32_t) errno) + ")"; close(); return false; }
+        if (impl_->fd < 0) impl_->fd = f;
+        impl_->fds.push_back(f);
     }
-    if (impl_->fd < 0) {
-        impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
-        return false;
-    }
-    return finish_open(path, err, workers);
+    impl_->no_buffering = direct_ok;
+    return finish_open(paths[0], err, workers);
 }
 
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
@@ -425,6 +446,7 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
         return false;
     }
     impl_->writable = true;
+    impl_->fds = {impl_->fd};
     return finish_open(path, err, workers == 0 ? 64 : workers);
 }
 
@@ -432,8 +454,24 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
+    impl_->max_read = 1u << 20;
+#if defined(__linux__)
+    const dev_t dev = S_ISBLK(st.st_mode) ? st.st_rdev : st.st_dev;
+    const std::string bid = "/sys/dev/block/" + std::to_string(major(dev)) + ":" + std::to_string(minor(dev));
+    for (const char* tail : {"/queue/max_hw_sectors_kb", "/../queue/max_hw_sectors_kb"}) {
+        const int sfd = ::open((bid + tail).c_str(), O_RDONLY | O_CLOEXEC);
+        if (sfd < 0) continue;
+        char buf[32]{};
+        const ssize_t got = ::read(sfd, buf, sizeof(buf) - 1);
+        ::close(sfd);
+        if (got > 0) {
+            const uint64_t kb = std::strtoull(buf, nullptr, 10);
+            if (kb > 0) { impl_->max_read = (uint32_t) (std::clamp<uint64_t>(kb, 512ull, 2048ull) << 10); break; }
+        }
+    }
+#endif
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
+    if (impl_->uring.init(512, impl_->fds)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;
@@ -453,18 +491,60 @@ void DirectFile::close() {
     impl_->uring.close_ring(impl_->no_buffering);
 #endif
     impl_->stop_pool();
-    if (impl_->fd >= 0) ::close(impl_->fd);
+    for (int f : impl_->fds) if (f >= 0) ::close(f);
+    if (impl_->fds.empty() && impl_->fd >= 0) ::close(impl_->fd);
+    impl_->fds.clear();
     impl_->fd = -1;
-    impl_->no_buffering = false;
-    impl_->writable = false;
+    impl_->no_buffering = impl_->writable = false;
+    impl_->max_read = 1u << 20;
     impl_->size.store(0, std::memory_order_release);
-    impl_->done.clear();
-    impl_->queue.clear();
+    impl_->done.clear(); impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
+uint32_t DirectFile::max_read_bytes() const { return impl_->max_read; }
+
+bool DirectFile::register_staging_buffer(void* ptr, size_t bytes, std::string& err) {
+    (void) err;
+    if (!is_open() || ptr == nullptr || bytes == 0) return true;
+#if defined(BASALT_HAS_IO_URING)
+    auto& u = impl_->uring;
+    if (!u.active || !u.supports_read_fixed) return true;
+    unregister_staging_buffer();
+    size_t reg_bytes = bytes;
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        const uint64_t cap = (uint64_t) rl.rlim_cur / 4ull * 3ull;
+        if (cap < alignment()) { basalt::log::warn("basalt platform", "DirectFile: RLIMIT_MEMLOCK too small for io_uring fixed buffers"); return true; }
+        if (reg_bytes > cap) reg_bytes = (size_t) (cap / alignment() * alignment());
+    }
+    constexpr size_t kMaxIov = 1ull << 30;
+    std::vector<struct iovec> iovs;
+    for (size_t off = 0; off < reg_bytes; off += kMaxIov)
+        iovs.push_back({static_cast<uint8_t*>(ptr) + off, std::min(kMaxIov, reg_bytes - off)});
+    if (::syscall(__NR_io_uring_register, u.ring_fd, IORING_REGISTER_BUFFERS, iovs.data(), (unsigned) iovs.size()) < 0) {
+        const int e = errno;
+        if (e == ENOMEM || e == EPERM || e == EINVAL) {
+            basalt::log::warn("basalt platform", "DirectFile: IORING_REGISTER_BUFFERS failed (%s); keeping unregistered reads", os_error_text((uint32_t) e).c_str());
+            return true;
+        }
+        err = "DirectFile: IORING_REGISTER_BUFFERS failed (" + os_error_text((uint32_t) e) + ")";
+        return false;
+    }
+    for (const struct iovec& iv : iovs) u.reg_bufs.push_back({reinterpret_cast<uintptr_t>(iv.iov_base), iv.iov_len});
+#endif
+    return true;
+}
+void DirectFile::unregister_staging_buffer() {
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->uring.active && !impl_->uring.reg_bufs.empty()) {
+        (void) ::syscall(__NR_io_uring_register, impl_->uring.ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+        impl_->uring.reg_bufs.clear();
+    }
+#endif
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};
@@ -476,8 +556,8 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
     if (reqs == nullptr) { err = "DirectFile: unaligned request"; return 0; }
     size_t accepted = 0;
-    while (accepted < count && valid_request(reqs[accepted])) ++accepted;
-    if (accepted < count) err = "DirectFile: unaligned request";
+    while (accepted < count && valid_request(reqs[accepted]) && (size_t) reqs[accepted].file_idx < impl_->fds.size()) ++accepted;
+    if (accepted < count) err = valid_request(reqs[accepted]) ? "DirectFile: invalid file index" : "DirectFile: unaligned request";
     if (accepted == 0) return 0;
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->uring.active) {
@@ -495,10 +575,10 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
                 id = (uint32_t) u.reqs.size();
                 u.reqs.emplace_back();
             }
-            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag};
+            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag, reqs[i].file_idx};
             u.overflow.push_back(id);
         }
-        u.pump_overflow(impl_->fd);
+        u.pump_overflow(impl_->fds);
         u.submit_pending();
         return accepted;
     }
@@ -506,7 +586,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         for (size_t i = 0; i < accepted; ++i)
-            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, reqs[i].file_idx});
     }
     if (accepted == 1) impl_->cv_work.notify_one();
     else impl_->cv_work.notify_all();
@@ -576,7 +656,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         const auto deadline = clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
         for (;;) {
             u.reap_cqes(impl_->no_buffering, false);
-            u.pump_overflow(impl_->fd);
+            u.pump_overflow(impl_->fds);
             u.submit_pending();
             if (u.ready.empty()) u.drain_evfd();
             if (!u.ready.empty()) {

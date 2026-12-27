@@ -1,0 +1,188 @@
+// tests/core/elysium_tier_policy_test.cpp - Wave E2b Track 1 CPU unit tests:
+// kBusShareMin=0.0f DDR5 AllCPU gate, coupled-IMC helpers, ServeAdmissionGuard, and CLI flag parsing.
+#include "basalt/core/tier_policy.hpp"
+#include "basalt/program/options.hpp"
+#include "arguments.hpp"
+#include "batch_plan.hpp"
+#include "preempt_policy.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace basalt::core::policy;
+using namespace basalt::program::serve;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        if (!(c)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++g_fail;                                                         \
+        }                                                                     \
+    } while (0)
+
+void test_ddr5_all_cpu_bus_floor() {
+    CHECK(kBusShareMin == 0.0f);
+    for (int p = 0; p <= 24; ++p) {
+        for (int f = 0; f <= 12; ++f) {
+            CHECK(adaptive_bus_count(p, f, 0.0f) == 0);
+            CHECK(adaptive_bus_count(p, f, -0.5f) == 0);
+            CHECK(adaptive_bus_count(p, f, kBusShareMin) == 0);
+        }
+    }
+    // Positive shares still keep at least 1 probe fetch when pinned > 0 and m >= 2.
+    CHECK(adaptive_bus_count(6, 0, 0.15f) == 1);
+    CHECK(adaptive_bus_count(2, 0, 0.15f) == 1);
+    CHECK(adaptive_bus_count(1, 0, 0.15f) == 0);
+    CHECK(adaptive_bus_count(0, 6, 0.15f) == 0);
+
+    // Sustained bus contention converges smoothly down to 0.0f (AllCPU).
+    float share = kBusShareInit;
+    for (uint32_t i = 0; i < kBusShareFastObs; ++i) share = update_bus_share(share, /*bus_busy=*/true, i);
+    CHECK(share == 0.0f);
+    CHECK(adaptive_bus_count(8, 0, share) == 0);
+}
+
+void test_coupled_imc_helpers() {
+    // 2-channel consumer laptop (alpha > 1.0): AllCPU gate active when memory-bound (max_m_e < m_star).
+    CHECK(coupled_imc_all_cpu_gate(1.25, 1, 6));
+    CHECK(coupled_imc_all_cpu_gate(1.25, 5, 6));
+    CHECK(!coupled_imc_all_cpu_gate(1.25, 6, 6));
+    CHECK(!coupled_imc_all_cpu_gate(1.25, 12, 6));
+
+    // Multi-channel server (alpha <= 1.0): never forces AllCPU; keeps adaptive fetch_scratch splitting.
+    CHECK(!coupled_imc_all_cpu_gate(1.0, 1, 6));
+    CHECK(!coupled_imc_all_cpu_gate(0.75, 1, 6));
+    CHECK(!coupled_imc_all_cpu_gate(1.25, 1, 0));
+
+    // Exact polytope bus cap (90 GB/s DDR5 IMC, 28 GB/s PCIe 4.0 x16 H2D).
+    const double b_imc = 90.0;
+    const double b_h2d = 28.0;
+    const float cap_100 = coupled_imc_bus_cap(1.0, b_imc, b_h2d);
+    const float cap_125 = coupled_imc_bus_cap(1.25, b_imc, b_h2d);
+    const float cap_200 = coupled_imc_bus_cap(2.0, b_imc, b_h2d);
+    CHECK(std::fabs(cap_100 - (28.0f / 90.0f)) < 1e-4f);   // ~0.3111
+    CHECK(std::fabs(cap_125 - (21.0f / 90.0f)) < 1e-4f);   // ~0.2333
+    CHECK(cap_200 == 0.0f);
+    CHECK(coupled_imc_bus_cap(3.5, b_imc, b_h2d) == 0.0f); // b_cpu_eff <= 0
+    CHECK(coupled_imc_bus_cap(0.0, 10.0, 64.0) == 0.85f);  // upper clamp [0.0f, 0.85f]
+    CHECK(coupled_imc_bus_cap(1.0, 0.0, b_h2d) == 0.0f);
+    CHECK(coupled_imc_bus_cap(1.0, b_imc, 0.0) == 0.0f);
+    CHECK(coupled_imc_bus_cap(-0.1, b_imc, b_h2d) == 0.0f);
+
+    // Monotone non-decreasing on independent/sub-linear [0.0, 1.0] as CPU effective BW drops,
+    // then monotone non-increasing on coupled-IMC contention [1.0, 3.0] down to 0 at alpha >= 2.0.
+    float prev = 0.0f;
+    for (int i = 0; i <= 10; ++i) {
+        const float cur = coupled_imc_bus_cap(0.1 * (double) i, b_imc, b_h2d);
+        CHECK(cur >= 0.0f && cur <= 0.85f);
+        CHECK(cur >= prev - 1e-6f);
+        prev = cur;
+    }
+    for (int i = 10; i <= 30; ++i) {
+        const float cur = coupled_imc_bus_cap(0.1 * (double) i, b_imc, b_h2d);
+        CHECK(cur >= 0.0f && cur <= 0.85f);
+        CHECK(cur <= prev + 1e-6f);
+        prev = cur;
+    }
+}
+
+void test_serve_admission_guard() {
+    std::string why;
+    // Default disabled guard refuses nothing.
+    CHECK(!admission_guard_refuse(0, true, 500.0, ServeAdmissionGuard{}, &why));
+
+    // --min-expert-slots guards MoE sessions without blocking dense models (!has_expert_slots).
+    const ServeAdmissionGuard slot_guard{64, 0.0};
+    why.clear();
+    CHECK(admission_guard_refuse(48, true, 0.0, slot_guard, &why));
+    CHECK(!why.empty());
+    CHECK(!admission_guard_refuse(64, true, 0.0, slot_guard, &why));
+    CHECK(!admission_guard_refuse(128, true, 0.0, slot_guard, &why));
+    CHECK(!admission_guard_refuse(0, false, 0.0, slot_guard, &why));
+
+    // --max-itl-ms guards calibrated latency predictions and skips uncalibrated / non-finite values.
+    const ServeAdmissionGuard itl_guard{0, 50.0};
+    why.clear();
+    CHECK(admission_guard_refuse(128, true, 65.0, itl_guard, &why));
+    CHECK(!why.empty());
+    CHECK(!admission_guard_refuse(128, true, 50.0, itl_guard, &why));
+    CHECK(!admission_guard_refuse(128, true, 32.5, itl_guard, &why));
+    CHECK(!admission_guard_refuse(128, true, 0.0, itl_guard, &why));
+    CHECK(!admission_guard_refuse(128, true, std::numeric_limits<double>::quiet_NaN(), itl_guard, &why));
+
+    // Combined guard wired to a calibrated DraftCost predictor.
+    DraftCost dcost;
+    dcost.set_experts(128, 8);
+    for (int i = 0; i < 40; ++i) {
+        const int rows = 1 + (i % 4);
+        dcost.observe(rows, 20.0 + 15.0 * (double) rows);
+    }
+    CHECK(dcost.ready());
+    const double itl_r2 = dcost.predict(2);
+    const double itl_r4 = dcost.predict(4);
+    CHECK(itl_r2 > 35.0 && itl_r2 < 65.0);
+    CHECK(itl_r4 > 65.0 && itl_r4 < 95.0);
+    const ServeAdmissionGuard both{32, 65.0};
+    CHECK(!admission_guard_refuse(64, true, itl_r2, both));
+    CHECK(admission_guard_refuse(64, true, itl_r4, both));
+    CHECK(admission_guard_refuse(16, true, itl_r2, both));
+}
+
+void test_cli_flags() {
+    auto parse = [](std::vector<std::string> args, basalt::program::CommonOptions& o) {
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        std::string prog = "basalt";
+        argv.push_back(prog.data());
+        for (std::string& s : args) argv.push_back(s.data());
+        return basalt::program::cli::parse_options((int) argv.size(), argv.data(), o, nullptr);
+    };
+
+    {
+        basalt::program::CommonOptions o;
+        CHECK(o.min_expert_slots == 0 && o.max_itl_ms == 0.0);
+        const auto code = parse({"--min-expert-slots", "96", "--max-itl-ms", "42.5"}, o);
+        CHECK(!code.has_value());
+        CHECK(o.min_expert_slots == 96);
+        CHECK(std::fabs(o.max_itl_ms - 42.5) < 1e-9);
+        CHECK(o.lossy.empty());
+    }
+    {
+        basalt::program::CommonOptions o;
+        const auto code = parse({"--min-expert-slots", "-7"}, o);
+        CHECK(!code.has_value());
+        CHECK(o.min_expert_slots == 0);   // clamped to min = 0
+    }
+    {
+        basalt::program::CommonOptions o;
+        const auto code = parse({"--max-itl-ms", "-1.0"}, o);
+        CHECK(code.has_value() && *code == 2);
+    }
+    {
+        basalt::program::CommonOptions o;
+        const auto code = parse({"--max-itl-ms", "nan"}, o);
+        CHECK(code.has_value() && *code == 2);
+    }
+    {
+        basalt::program::CommonOptions o;
+        const auto code = parse({"--min-expert-slots", "12x"}, o);
+        CHECK(code.has_value() && *code == 2);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_ddr5_all_cpu_bus_floor();
+    test_coupled_imc_helpers();
+    test_serve_admission_guard();
+    test_cli_flags();
+    std::printf("elysium_tier_policy_test: %s\n", g_fail ? "FAILED" : "ok");
+    return g_fail ? 1 : 0;
+}

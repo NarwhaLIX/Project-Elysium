@@ -2,40 +2,40 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/region_copy.hpp"
-#include "basalt/core/vmm.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace basalt::core {
+
+namespace {
+cudaError_t copy_stage_spans(const uint8_t* stage_dev, const SpanCopy* spans, int n, cudaStream_t stream) {
+    if (stage_dev != nullptr) return core::copy_spans_sm(spans, n, stream);
+    for (int i = 0; i < n; ++i)
+        if (const cudaError_t ce = cudaMemcpyAsync(spans[i].dst, spans[i].src, spans[i].bytes, cudaMemcpyHostToDevice, stream);
+            ce != cudaSuccess) return ce;
+    return cudaSuccess;
+}
+}  // namespace
 
 bool ExpertTier::open_direct_staging(uint64_t max_blob) {
     close_direct_staging();
     const uint64_t align = platform::DirectFile::alignment();
     stage_stride_ = (max_blob + align - 1) / align * align;
     stage_bytes_ = stage_stride_ * (uint64_t) kStageSlots;
-    stage_mapped_ = 0;
-    stage_buf_ = core::vmm::alloc_host(stage_bytes_, stage_mapped_);
-    if (stage_buf_ != nullptr) {
-        stage_dev_ = stage_buf_;
-    } else {
-        void* p = nullptr;
-        void* dp = nullptr;
-        if (cudaHostAlloc(&p, (size_t) stage_bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
-            (void) cudaGetLastError();
-            if (p) cudaFreeHost(p);
-            stage_stride_ = stage_bytes_ = 0;
-            return false;
-        }
-        stage_buf_ = static_cast<uint8_t*>(p);
-        stage_dev_ = static_cast<const uint8_t*>(dp);
-    }
+    stage_buf_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) stage_bytes_, 65536));
+    if (stage_buf_ == nullptr) { stage_stride_ = stage_bytes_ = 0; return false; }
+    std::memset(stage_buf_, 0, (size_t) stage_bytes_);
+    stage_aligned_alloc_ = true;
+    stage_dev_ = nullptr;
     for (int i = 0; i < kStageSlots; ++i) {
         if (cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -45,10 +45,40 @@ bool ExpertTier::open_direct_staging(uint64_t max_blob) {
         stage_in_flight_[i] = false;
     }
     stage_head_ = 0;
+    if (reads_.is_open() && !bind_direct_staging()) { close_direct_staging(); return false; }
+    return true;
+}
+
+bool ExpertTier::bind_direct_staging() {
+    if (stage_buf_ == nullptr || stage_bytes_ == 0) return false;
+    if (!stage_direct_registered_ && reads_.is_open()) {
+        std::string reg_err;
+        if (!reads_.register_staging_buffer(stage_buf_, (size_t) stage_bytes_, reg_err))
+            basalt::log::warn(s_.area.c_str(), "staging buffer direct registration failed: %s", reg_err.c_str());
+        else
+            stage_direct_registered_ = true;
+    }
+    if (!stage_cuda_registered_) {
+        void* dp = nullptr;
+        if (cudaHostRegister(stage_buf_, (size_t) stage_bytes_, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+            stage_cuda_registered_ = true;
+            if (cudaHostGetDevicePointer(&dp, stage_buf_, 0) == cudaSuccess && dp != nullptr) stage_dev_ = static_cast<const uint8_t*>(dp);
+            else { (void) cudaGetLastError(); stage_dev_ = nullptr; }
+        } else {
+            (void) cudaGetLastError();
+            if (cudaHostRegister(stage_buf_, (size_t) stage_bytes_, cudaHostRegisterPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            stage_cuda_registered_ = true;
+            stage_dev_ = nullptr;
+        }
+    }
     return true;
 }
 
 void ExpertTier::close_direct_staging() {
+    if (reads_.busy()) { std::string rerr; (void) reads_.wait(rerr); }
     for (int i = 0; i < kStageSlots; ++i) {
         if (stage_ev_[i]) {
             if (stage_in_flight_[i]) cudaEventSynchronize(stage_ev_[i]);
@@ -58,16 +88,45 @@ void ExpertTier::close_direct_staging() {
         stage_in_flight_[i] = false;
     }
     if (stage_buf_) {
-        if (stage_mapped_ > 0) core::vmm::free_host(stage_buf_, stage_mapped_);
-        else cudaFreeHost(stage_buf_);
-        stage_buf_ = nullptr;
-        stage_dev_ = nullptr;
-        stage_mapped_ = 0;
+        if (stage_cuda_registered_) { (void) cudaHostUnregister(stage_buf_); stage_cuda_registered_ = false; }
+        if (stage_direct_registered_) { reads_.unregister_staging_buffer(); stage_direct_registered_ = false; }
+        if (stage_aligned_alloc_) { platform::free_aligned(stage_buf_); stage_aligned_alloc_ = false; }
+        stage_buf_ = nullptr; stage_dev_ = nullptr;
     }
-    stage_stride_ = 0;
-    stage_bytes_ = 0;
-    stage_head_ = 0;
+    stage_stride_ = stage_bytes_ = 0; stage_head_ = 0;
     direct_pending_.clear();
+}
+
+FileReads::Blob ExpertTier::make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st) const {
+    FileReads::Blob b{};
+    b.dst = dst;
+    b.state = st;
+    if (s_.safetensors_source != nullptr) {
+        const LayerExpertsMeta* meta = s_.safetensors_source->layer_meta(layer);
+        const ExpertEntry* ent = s_.safetensors_source->expert(layer, e);
+        if (meta && ent) {
+            b.bytes = meta->blob_bytes;
+            b.n_slices = ent->n_slices;
+            for (uint8_t si = 0; si < ent->n_slices && si < 6; ++si) {
+                const SliceSpec& sl = ent->slices[si];
+                const bool is_dn = (si == 0) || (ent->kind == ExpertLayoutKind::Nvfp4Split6 && si == 3);
+                b.slices[si] = {sl.shard_idx, sl.file_offset, sl.bytes, dst + sl.dst_offset, is_dn};
+            }
+            if (ent->kind == ExpertLayoutKind::Nvfp4Split6) {
+                std::memcpy(dst + meta->tail_offset, ent->ws2, 16);
+                if (meta->blob_bytes > meta->tail_offset + 16)
+                    std::memset(dst + meta->tail_offset + 16, 0, (size_t) (meta->blob_bytes - meta->tail_offset - 16));
+            }
+        }
+        return b;
+    }
+    b.off = blob_off_at(layer, e);
+    b.bytes = blob_bytes_at(layer, e);
+    if (!has_per_expert(layer) && (size_t) layer < fmt_.size()) {
+        const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
+        if (f.tail == 0 && f.down_off > 0 && f.down_off < b.bytes) b.gu_bytes = f.down_off;
+    }
+    return b;
 }
 
 void ExpertTier::wait_stage_all() {
@@ -159,18 +218,19 @@ void ExpertTier::seed_direct_ext() {
     for (size_t i = 0; i < items.size(); i += (size_t) kStageSlots) {
         const size_t n = std::min<size_t>((size_t) kStageSlots, items.size() - i);
         batch.clear();
+        const uint8_t* src_base = stage_dev_ ? stage_dev_ : stage_buf_;
         for (size_t j = 0; j < n; ++j) {
             const Item& it = items[i + j];
             uint8_t* stage = stage_buf_ + j * stage_stride_;
-            batch.push_back({blob_off_at(it.layer, it.expert), it.bytes, stage});
-            spans[j] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + j * stage_stride_, it.bytes};
+            batch.push_back(make_read_blob(it.layer, it.expert, stage));
+            spans[j] = {const_cast<uint8_t*>(slot_ptr(it.slot)), src_base + j * stage_stride_, it.bytes};
         }
         reads_.start(batch);
         if (!reads_.wait(rerr)) {
             basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
             break;
         }
-        const cudaError_t ce = core::copy_spans_sm(spans, (int) n, copy_stream_);
+        const cudaError_t ce = copy_stage_spans(stage_dev_, spans, (int) n, copy_stream_);
         if (ce != cudaSuccess || cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
             (void) cudaGetLastError();
             basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
@@ -246,12 +306,15 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         }
         const int32_t old_e = owner_[(size_t) vslot];
         uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
-        blobs_.push_back({blob_off_at(layer, e), bytes, stage});
-        // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
-        // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
+        blobs_.push_back(make_read_blob(layer, e, stage));
+        // Apply the same admission margin, Belady Shield, and RLS >= 1.10x hysteresis as promote().
+        const double admit_ratio = 1.0 + (double) std::max(0.0f, s_.admit_hysteresis);
+        const bool rls_blocked = old_e >= 0 && rls_ &&
+                                 (rls_->is_protected(layer, old_e) ||
+                                  (rls_active() && !rls_->allows_admit(layer, e, old_e, admit_ratio)));
         if ((s_.admit_uses > 0 && !lk.again[i]) ||
             (old_e >= 0 && s_.admit_margin > 0 && !looks_.empty() &&
-             looks_[base + e] < looks_[base + old_e] + s_.admit_margin)) {
+             looks_[base + e] < looks_[base + old_e] + s_.admit_margin) || rls_blocked) {
             lk.host[i] = stage;
             lk.reading[i] = true;
             // CPU dispatch waits on this blob, including when a GPU read precedes it.
@@ -287,12 +350,13 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
     }
     SpanCopy spans[kStageSlots];
     const int n = (int) direct_pending_.size();
+    const uint8_t* src_base = stage_dev_ ? stage_dev_ : stage_buf_;
     for (int i = 0; i < n; ++i) {
         const DirectPending& p = direct_pending_[(size_t) i];
-        spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), stage_dev_ + (size_t) p.stage_slot * stage_stride_,
+        spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), src_base + (size_t) p.stage_slot * stage_stride_,
                     p.bytes};
     }
-    if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); ce != cudaSuccess) {
+    if (const cudaError_t ce = copy_stage_spans(stage_dev_, spans, n, main); ce != cudaSuccess) {
         err = std::string("direct VRAM copy failed: ") + cudaGetErrorString(ce);
         drain_direct_pending();
         return false;

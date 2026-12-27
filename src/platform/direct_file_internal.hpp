@@ -15,6 +15,7 @@ struct Pending {
     void* buffer;
     uint32_t length;
     uint64_t tag;
+    int file_idx = 0;
 };
 
 inline bool valid_workers(int workers, std::string& err) {
@@ -29,7 +30,7 @@ inline bool valid_aligned_io(uint64_t offset, const void* buffer, uint64_t lengt
 }
 
 inline bool valid_request(const ReadRequest& r) {
-    return valid_aligned_io(r.offset, r.buffer, r.length);
+    return valid_aligned_io(r.offset, r.buffer, r.length) && r.file_idx >= 0;
 }
 
 inline void update_size(std::atomic<uint64_t>& sz, uint64_t end_off) {

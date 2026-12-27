@@ -4,6 +4,7 @@
 // On Arm64 every probe says no (cpu_avx2_ok and cpu_avx512_ok read CPUID, which answers zero), so no kernel here is
 // ever reached: the "supported" and "fits" questions answer false, and a kernel that is called anyway stops the engine
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
+#include "basalt/kernels/certified_q8_vhead.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -104,6 +105,13 @@ void nvfp4_split_f32_256_down(const uint8_t*, int, int, const float* const*, int
 void nvfp4_split_f32_256_expert(const uint8_t*, int, int, const SwiGlu&, const float* const*, int, float* const*, bool) { absent("nvfp4_split_f32_256_expert"); }
 void nvfp4_blk_f32_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_blk_f32_256_gu_rows"); }
 void nvfp4_blk_f32_256_down_rows(const uint8_t*, size_t, int, float, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_blk_f32_256_down_rows"); }
+void mtp_swiglu_experts_f32_avx2(ExpertPool*, const void* const*, const void* const*, const void* const*, const float*, const float*, float*, int, int, int, int, int) { absent("mtp_swiglu_experts_f32_avx2"); }
+void mtp_matvec_f32_avx2(ExpertPool*, const void*, int, const float*, float*, int, int) { absent("mtp_matvec_f32_avx2"); }
+void certified_q8_quantize_tail_cpu(ExpertPool*, const uint16_t*, int, int, int8_t*, uint16_t*, float*, uint16_t*, bool&) { absent("certified_q8_quantize_tail_cpu"); }
+void certified_q8_hot_bf16_gemm_cpu(ExpertPool*, const float*, const uint16_t*, int, int, int, float*, int, bool, const uint64_t*) { absent("certified_q8_hot_bf16_gemm_cpu"); }
+void certified_q8_tail_q8_gemm_cpu(ExpertPool*, const float*, const int8_t*, const uint16_t*, const void*, bool, int, int, int, int, float*, float*, bool, const uint64_t*) { absent("certified_q8_tail_q8_gemm_cpu"); }
+void certified_q8_rescore_rows_bf16_cpu(ExpertPool*, const float*, const uint16_t*, const int32_t*, int, int, int, float*, bool) { absent("certified_q8_rescore_rows_bf16_cpu"); }
+void certified_q8_score_draft_logits_1d_cpu(ExpertPool*, const float*, const uint16_t*, const int32_t*, int, int, float*, bool, float) { absent("certified_q8_score_draft_logits_1d_cpu"); }
 void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*, int,
                        int) {
     absent("mxfp4_512_gu_rows");

@@ -32,6 +32,17 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         n_draft_ = std::min(width - 1, max_window() - 1);
         return {};
     }
+    if (m_.o.cpu_mtp && m_.cpu_mtp) {
+        if (Result s = settle(pos); !s.ok()) return s;
+        if (max_window() < 2 || pos < 1 || m_.o.max_context - pos <= 1) return {};
+        kernels::cpu::ExpertPool* pool = m_.tier ? m_.tier->pool() : nullptr;
+        m_.cpu_mtp->ensure_host_head(4096, pool);
+        CpuMtpDrafter* d = ensure_cpu_mtp();
+        if (!d) return {};
+        const int want = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), m_.o.max_context - pos - 1);
+        n_draft_ = d->draft_chain(anchor, pos, want, cpu_draft_ids_, cpu_draft_conf_);
+        return {};
+    }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (Result s = settle(pos); !s.ok()) return s;
     if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
@@ -160,6 +171,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
                    int count) {
     if (count <= 0) return {};
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+    if (m_.o.cpu_mtp && m_.cpu_mtp) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);
     if (!block_ || 2 * m_.w.dflash.block > m_.rows) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     std::vector<Session*> ss((size_t) count);
@@ -280,6 +292,13 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
             cudaMemcpyAsync(conf, st_.dconf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
             cudaStreamSynchronize(st_.stream) != cudaSuccess)
             return fail(m_.o.arch + ": the block drafter failed");
+        return {};
+    }
+    if (m_.o.cpu_mtp && m_.cpu_mtp) {
+        n = std::min(n_draft_, max_n);
+        if (n <= 0) { n = 0; return {}; }
+        std::copy_n(cpu_draft_ids_, n, ids);
+        std::copy_n(cpu_draft_conf_, n, conf);
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};

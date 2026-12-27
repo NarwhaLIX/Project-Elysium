@@ -1,0 +1,81 @@
+// include/basalt/core/rls_cache_policy.hpp - RLS_ExactC_v05 online multi-decay scorer, default-ON
+// multiplicative admission hysteresis, and zero-IO per-layer Belady Shield (header free of CUDA).
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace basalt::core {
+
+/// Per-layer online multi-decay RLS cache scorer (`RLS_ExactC_v05`), multiplicative admission hysteresis,
+/// and per-layer token-clock Belady Shield (`layer_step_clock[l]`, 1 tick/token per layer).
+class RlsCachePolicy {
+public:
+    static constexpr double kGammaFast = 0.80;
+    static constexpr double kGammaSlow = 0.995;
+    static constexpr double kGammaWeight = 0.94;
+    static constexpr double kEwmaGamma = 0.94;
+    static constexpr double kForgetLambda = 0.99;
+    static constexpr double kThetaMin = 0.02;
+    static constexpr double kThetaMax = 4.0;
+    static constexpr double kDiagFloor = 1e-5;
+    static constexpr double kTraceCap = 30.0;
+    static constexpr double kDefaultAdmitRatio = 1.10;
+    static constexpr double kDefaultPromoteRatio = 2.0;
+
+    RlsCachePolicy() = default;
+    RlsCachePolicy(int n_layers, int n_expert, double ewma_gamma = kEwmaGamma);
+
+    void init(int n_layers, int n_expert, double ewma_gamma = kEwmaGamma);
+    void reset();
+    void reset_layer(int layer);
+
+    /// Exact `RLS_ExactC_v05` per-layer update: forgetting applied ONCE per layer-step, active unique experts
+    /// (up to 32, y=1.0) + 4 deterministic negatives `(step * 13 + neg * 29) % E` (y=0.0), symmetric PSD
+    /// Joseph-form covariance update, then bias-corrected feature EWMA and score refresh.
+    void update_layer(int layer, const int32_t* experts, const float* weights, int n);
+
+    /// Advances layer `layer`'s independent token clock (never a global step clock).
+    void advance_layer_clock(int layer, int64_t ticks = 1);
+    int64_t layer_clock(int layer) const;
+
+    /// Shields `experts[0..n_experts)` in `layer` against eviction for `ttl_steps` ticks of `layer_clock(layer)`.
+    void set_belady_shield(int layer, const int32_t* experts, int n_experts, int64_t ttl_steps);
+    bool is_protected(int layer, int expert) const;
+    int64_t protect_until(int layer, int expert) const;
+
+    /// Multiplicative admission hysteresis: empty slots (`victim < 0`) and cold layers (`step == 0`) admit;
+    /// Belady-shielded victims never evict; otherwise requires `score(incoming) > score(victim) * ratio`.
+    bool allows_admit(int layer, int incoming, int victim, double ratio = kDefaultAdmitRatio) const;
+
+    double score(int layer, int expert) const;
+    int64_t step(int layer) const;
+    const double* theta(int layer) const;
+    const double* cov_p(int layer) const;
+    int n_layers() const { return n_layers_; }
+    int n_expert() const { return n_expert_; }
+    bool empty() const { return n_layers_ <= 0 || n_expert_ <= 0; }
+
+private:
+    bool valid_layer(int l) const { return l >= 0 && l < n_layers_; }
+    bool valid_pair(int l, int e) const { return valid_layer(l) && e >= 0 && e < n_expert_; }
+
+    int n_layers_ = 0;
+    int n_expert_ = 0;
+    double ewma_gamma_ = kEwmaGamma;
+    std::vector<double> ff_;
+    std::vector<double> fs_;
+    std::vector<double> fw_;
+    std::vector<double> score_;
+    std::vector<int64_t> protect_until_;
+    std::vector<double> cf_;
+    std::vector<double> cs_;
+    std::vector<double> cw_;
+    std::vector<double> scale_;
+    std::vector<int64_t> step_;
+    std::vector<int64_t> layer_clock_;
+    std::vector<double> theta_;
+    std::vector<double> cov_p_;
+};
+
+}  // namespace basalt::core

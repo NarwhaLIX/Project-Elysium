@@ -3,6 +3,8 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -20,7 +22,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    return file_.data() + blob_off_at(layer, e);
+    return file_.data() ? file_.data() + blob_off_at(layer, e) : nullptr;
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -136,6 +138,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+    if (rls_) rls_->reset();
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -186,6 +189,15 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
+    }
+    const int rls_ticks = std::max(1, window_tokens_.load(std::memory_order_relaxed));
+    if (rls_active()) {
+        if (RlsCachePolicy* rp = ensure_rls()) {
+            rp->advance_layer_clock(layer, rls_ticks);
+            if (k > 0) rp->update_layer(layer, ids, nullptr, k);
+        }
+    } else if (rls_) {
+        rls_->advance_layer_clock(layer, rls_ticks);
     }
     if (!ema_main_.empty()) {
         const uint32_t obs = ++ema_obs_[(size_t) layer];
@@ -488,8 +500,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+        blobs_.push_back(make_read_blob(layer, e, ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]));
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -514,7 +525,15 @@ bool ExpertTier::await_reads(std::string& err) {
 
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
                                  const int* row, float* rows, std::string& err) {
-    bool dispatched[kMaxK] = {};
+    bool dispatched[kMaxK] = {}, gu_done = false;
+    int n_reading = 0, single_i = -1;
+    for (int i = 0; i < lk.k; ++i) if (lk.reading[i]) { ++n_reading; single_i = i; }
+    const kernels::cpu::NativeFmt& lf = fmt_[(size_t) layer];
+    const int single_nt = (n_reading == 1 && start) ? (start[single_i + 1] - start[single_i]) : 1;
+    const bool causal_single = n_reading == 1 && single_nt > 0 && single_nt <= 8 &&
+                               lf.gu_type == kernels::cpu::kNativeTypeNvfp4Split && kernels::cpu::cpu_avx2_ok() &&
+                               kernels::cpu::nvfp4_256_fits(s_.n_embd, s_.n_ff);
+    std::vector<float> gu_mid;
     Lookup sub = lk;
     for (;;) {
         const FileReads::ReadState* first_pending = nullptr;
@@ -527,86 +546,46 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
                 case FileReads::State::Pending:
                     if (!first_pending) first_pending = &state;
                     break;
-                case FileReads::State::Ready:
-                    sub.reading[i] = true;
-                    any_ready = true;
+                case FileReads::State::GuReady:
+                    if (causal_single && !gu_done && i == single_i && lk.host[i] != nullptr) {
+                        gu_mid.resize((size_t) single_nt * (size_t) s_.n_ff);
+                        const float* xp[8]{}; float* hp[8]{};
+                        for (int j = 0; j < single_nt; ++j) {
+                            xp[j] = x + (size_t) (start ? tok[start[i] + j] : 0) * (size_t) s_.n_embd;
+                            hp[j] = gu_mid.data() + (size_t) j * (size_t) s_.n_ff;
+                        }
+                        kernels::cpu::nvfp4_split_f32_256_gu_swiglu(lk.host[i], s_.n_embd, s_.n_ff,
+                            {lf.swiglu_limit, lf.gate_softcap, lf.up_softcap, lf.gelu}, xp, single_nt, hp, s_.lossy_cpu_act_quant);
+                        gu_done = true;
+                    }
+                    if (!first_pending) first_pending = &state;
                     break;
-                case FileReads::State::Failed:
-                    (void) await_reads(err);
-                    return false;
+                case FileReads::State::Ready: sub.reading[i] = true; any_ready = true; break;
+                case FileReads::State::Failed: (void) await_reads(err); return false;
             }
         }
         if (!any_ready) {
             if (!first_pending) break;
-            if (!reads_.wait_one(*first_pending, err)) {
-                (void) await_reads(err);
-                return false;
-            }
+            const auto want = (causal_single && !gu_done) ? FileReads::State::GuReady : FileReads::State::Ready;
+            if (reads_.wait_phase(*first_pending, want, err) == FileReads::State::Failed) { (void) await_reads(err); return false; }
             continue;
         }
-        for (int i = 0; i < lk.k; ++i)
-            if (sub.reading[i]) dispatched[i] = true;
+        if (gu_done && single_i >= 0 && sub.reading[single_i]) {
+            const float* hp[8]{}; float* op[8]{};
+            for (int j = 0; j < single_nt; ++j) {
+                hp[j] = gu_mid.data() + (size_t) j * (size_t) s_.n_ff;
+                op[j] = rows + (size_t) (start ? row[start[single_i] + j] : single_i) * (size_t) s_.n_embd;
+            }
+            kernels::cpu::nvfp4_split_f32_256_down(lk.host[single_i], s_.n_embd, s_.n_ff, hp, single_nt, op, s_.lossy_cpu_act_quant);
+            dispatched[single_i] = true;
+            continue;
+        }
+        for (int i = 0; i < lk.k; ++i) if (sub.reading[i]) dispatched[i] = true;
         if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
         else start_cpu(layer, x, sub, rows, /*reading=*/true);
         finish_cpu();
     }
     return await_reads(err);
-}
-
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
-    int32_t slot = -1;
-    best = ~0ull;
-    uint16_t best_looks = 0;
-    uint64_t best_cap = ~0ull;
-    bool best_empty = false;
-    const size_t base = (size_t) layer * n_expert_;
-    auto scan = [&](int64_t lo, int64_t n) {
-        for (int64_t s = lo; s < lo + n; ++s) {
-            if (busy_[(size_t) s]) continue;
-            const uint64_t cap = slot_cap(layer, (int32_t) s);
-            if (need_bytes > 0 && cap < need_bytes) continue;
-            const int32_t o = owner_[(size_t) s];
-            const bool empty = o < 0;
-            const uint64_t st = empty ? 0 : stamp_[base + o];
-            if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
-                if (!empty && st == tick_) continue;
-                const uint16_t lk = empty ? 0 : looks_[base + o];
-                bool take = false;
-                if (slot < 0) take = true;
-                else if (empty != best_empty) take = empty;
-                else if (empty) take = cap < best_cap;
-                else if (lk != best_looks) take = lk < best_looks;
-                else if (lk == 0 && cap != best_cap) take = cap < best_cap;
-                else if (st != best) take = st < best;
-                else take = cap < best_cap;
-                if (take) {
-                    best = st;
-                    best_looks = lk;
-                    best_cap = cap;
-                    best_empty = empty;
-                    slot = (int32_t) s;
-                }
-                continue;
-            }
-            bool take = false;
-            if (slot < 0) take = true;
-            else if (empty != best_empty) take = empty;
-            else if (empty) take = cap < best_cap;
-            else if (st != best) take = st < best;
-            else take = cap < best_cap;
-            if (take) {
-                best = st;
-                best_cap = cap;
-                best_empty = empty;
-                slot = (int32_t) s;
-            }
-        }
-    };
-    if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
-        scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
-    if (slot < 0 && !looks_.empty()) best = tick_;
-    return slot;
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
@@ -621,6 +600,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const bool home = homes_.main > 0 && slot < base_slots();
     if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
+    if (o >= 0 && rls_ && rls_->is_protected(layer, o)) return -1;
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
@@ -802,11 +782,18 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // On admit_uses == 0 tiers, narrow/medium windows (T <= 3: conv/prose) warm permanent VRAM slots first and use
     // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
-    const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
+    const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4 || rls_active();
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    int max_m_e = (use || start) ? 0 : 1;
+    if (use || start)
+        for (int i = 0; i < lk.k; ++i)
+            if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i])
+                max_m_e = std::max(max_m_e, use ? use[i].nt : start[i + 1] - start[i]);
+    int left = core::policy::coupled_imc_all_cpu_gate(coupled_imc_alpha_, max_m_e, coupled_imc_m_star_)
+                   ? 0
+                   : core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
@@ -817,6 +804,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    const double admit_ratio = 1.0 + (double) std::max(0.0f, s_.admit_hysteresis);
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {
@@ -829,7 +817,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             // Only protect warm slots (lv > 0): untouched slots after prompt/clear_looks() must warm immediately.
             if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
         }
-        return true;
+        return rls_allows_slot(layer, lk.experts[i], /*homes_too=*/false, admit_ratio);
     };
     // Pick eligible RAM misses to fetch over PCIe. Prioritize experts shared by more tokens (one PCIe transfer serves
     // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
@@ -958,6 +946,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
             if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
         }
+        const double pr = std::max<double>(1.0 + (double) std::max(0.0f, s_.admit_hysteresis), s_.promote_ratio);
+        if (!rls_allows_slot(layer, lk.experts[i], /*homes_too=*/true, pr)) continue;
         claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
     }
 }

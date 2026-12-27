@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/dense/cpu_mtp_drafter.hpp"
 
 namespace basalt::models::qwen35 {
 
@@ -244,7 +245,22 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
         for (int l = 0; l < g.n_layers; ++l)
             if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: safetensors routed experts must be NVFP4_SPLIT"; return false; }
-        if (want_mtp && (!st_exp_->layer_meta(g.n_layers) || st_exp_->layer_meta(g.n_layers)->kind != core::ExpertLayoutKind::Nvfp4Split6)) { basalt::log::warn("basalt qwen35", "safetensors: MTP experts are non-NVFP4; disabling MTP drafter"); want_mtp = false; }
+        if (want_mtp) {
+            const auto* mm = st_exp_->layer_meta(g.n_layers);
+            const bool bf_mtp = mm && (mm->kind == core::ExpertLayoutKind::Bf16Split3 || mm->kind == core::ExpertLayoutKind::Bf16Fused2);
+            const bool force_off = req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0 || req.expert_cache > 0 || req.resident_budget > 0;
+            if (bf_mtp || force_off) {
+                std::string cerr;
+                if (auto cw = dense::CpuMtpWeights::open_safetensors(*st_file_.safetensors(), st_exp_.get(), cerr, (int) dense::mtp_head_rows(44, g.n_vocab, g.n_vocab), &g.rope)) {
+                    o.cpu_mtp = true; o.cpu_mtp_weights = std::move(cw); o.drafter = dense::Drafter::None; want_mtp = false;
+                    basalt::log::info("basalt qwen35", "safetensors: enabled zero-VRAM host-DDR5 CPU MTP-1L drafter");
+                } else {
+                    basalt::log::warn("basalt qwen35", "safetensors: CPU MTP unavailable (%s); disabling MTP drafter", cerr.c_str()); want_mtp = false;
+                }
+            } else if (!mm || mm->kind != core::ExpertLayoutKind::Nvfp4Split6) {
+                basalt::log::warn("basalt qwen35", "safetensors: MTP experts are non-NVFP4; disabling MTP drafter"); want_mtp = false;
+            }
+        }
     }
     if (o.drafter == dense::Drafter::Mtp && !want_mtp) o.drafter = dense::Drafter::None;
     dense::BlockDrafter bd_meta;

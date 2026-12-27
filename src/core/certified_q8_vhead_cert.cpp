@@ -3,6 +3,7 @@
 // (logits_scaling > 1.0, e.g. 6.0), exact nucleus/CDF certification, P1-10 <=2048 chunking, mask64 <=512 bypass.
 #include "basalt/kernels/certified_q8_vhead.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "../kernels/cuda/gumbel_fgs.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -117,14 +118,42 @@ struct CertifiedQ8LmHead::Impl {
     uint16_t *w_scale_dev = nullptr, *err_l2_fp16_dev = nullptr;
     float *err_l2_f32_dev = nullptr, *d_eps = nullptr, *d_rescore = nullptr;
     int32_t* d_row_ids = nullptr;
+    bool host_mode = false;
+    kernels::cpu::ExpertPool* pool = nullptr;
+    const uint16_t* w_bf16_host = nullptr;
+    std::vector<int8_t> w_q8_h;
+    std::vector<uint16_t> w_scale_h, err_l2_f16_h;
+    std::vector<float> err_l2_f32_h;
     mutable std::mutex mu;
 
     void clear() {
-        const core::OnDevice on(dev >= 0 ? dev : 0);
-        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        cf(w_q8_dev); cf(w_scale_dev); cf(err_l2_fp16_dev); cf(err_l2_f32_dev);
-        cf(d_eps); cf(d_row_ids); cf(d_rescore);
-        w_bf16_dev = nullptr; eps_cap_m = 0; dev = -1; cfg = {};
+        if (dev >= 0) {
+            const core::OnDevice on(dev);
+            auto cf = [](auto*& p) {
+                if (p) {
+                    cudaFree(p);
+                    p = nullptr;
+                }
+            };
+            cf(w_q8_dev);
+            cf(w_scale_dev);
+            cf(err_l2_fp16_dev);
+            cf(err_l2_f32_dev);
+            cf(d_eps);
+            cf(d_row_ids);
+            cf(d_rescore);
+        }
+        w_bf16_dev = nullptr;
+        w_bf16_host = nullptr;
+        pool = nullptr;
+        host_mode = false;
+        eps_cap_m = 0;
+        dev = -1;
+        cfg = {};
+        w_q8_h.clear();
+        w_scale_h.clear();
+        err_l2_f16_h.clear();
+        err_l2_f32_h.clear();
     }
     ~Impl() { clear(); }
 
@@ -138,8 +167,15 @@ struct CertifiedQ8LmHead::Impl {
         }
         return true;
     }
-    bool rescore_ids_row(const float* x_m_dev, const std::vector<int32_t>& ids, std::vector<float>& out, int& n_chunks, cudaStream_t s) const {
+    bool rescore_ids_row(const float* x_m_dev, const std::vector<int32_t>& ids, std::vector<float>& out,
+                         int& n_chunks, cudaStream_t s) const {
         out.resize(ids.size());
+        if (host_mode) {
+            kernels::cpu::certified_q8_rescore_rows_bf16_cpu(
+                pool, x_m_dev, w_bf16_host, ids.data(), 1, (int) ids.size(), cfg.H, out.data(), cfg.match_bf16_output);
+            ++n_chunks;
+            return true;
+        }
         for (size_t off = 0; off < ids.size(); off += kRescoreChunk) {
             const int n = (int) std::min<size_t>(kRescoreChunk, ids.size() - off);
             if (cudaMemcpyAsync(d_row_ids, ids.data() + off, (size_t) n * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
@@ -155,7 +191,7 @@ CertifiedQ8LmHead::~CertifiedQ8LmHead() = default;
 CertifiedQ8LmHead::CertifiedQ8LmHead(CertifiedQ8LmHead&&) noexcept = default;
 CertifiedQ8LmHead& CertifiedQ8LmHead::operator=(CertifiedQ8LmHead&&) noexcept = default;
 const kernels::CertifiedQ8HeadConfig& CertifiedQ8LmHead::config() const { return impl_->cfg; }
-bool CertifiedQ8LmHead::ready() const { return impl_ && impl_->w_bf16_dev && impl_->cfg.V > 0; }
+bool CertifiedQ8LmHead::ready() const { return impl_ && (impl_->host_mode ? impl_->w_bf16_host != nullptr : impl_->w_bf16_dev != nullptr) && impl_->cfg.V > 0; }
 bool CertifiedQ8LmHead::build(const uint16_t* w_bf16_dev, int V, int H, int v_hot, float logits_scaling, bool match_bf16_output, std::string& err, void* stream) {
     impl_->clear();
     if (!w_bf16_dev || V <= 0 || H <= 0) { err = "CertifiedQ8LmHead: invalid weight pointer or dimensions"; return false; }
@@ -184,20 +220,67 @@ bool CertifiedQ8LmHead::build(const uint16_t* w_bf16_dev, int V, int H, int v_ho
     return true;
 }
 bool CertifiedQ8LmHead::score_draft_logits_1d(const float* x_f32_dev, const int32_t* tok_ids_dev, int n_tok, float* out_dev, void* stream) const {
-    if (!ready() || !x_f32_dev || !tok_ids_dev || !out_dev || n_tok <= 0) return false;
+    if (!ready() || impl_->host_mode || !x_f32_dev || !tok_ids_dev || !out_dev || n_tok <= 0) return false;
     kernels::certified_q8_score_draft_logits_1d(x_f32_dev, impl_->w_bf16_dev, tok_ids_dev, n_tok, impl_->cfg.H, out_dev, impl_->cfg.match_bf16_output, impl_->cfg.logits_scaling, stream);
     return true;
+}
+bool CertifiedQ8LmHead::build_host(const uint16_t* w_bf16_host, int V, int H, int v_hot, float logits_scaling,
+                                   bool match_bf16_output, kernels::cpu::ExpertPool* pool, std::string& err) {
+    impl_->clear();
+    if (!kernels::cpu::cpu_avx2_ok()) {
+        err = "CertifiedQ8LmHead: host CPU lacks required AVX2/FMA/F16C support";
+        return false;
+    }
+    if (!w_bf16_host || V <= 0 || H <= 0) {
+        err = "CertifiedQ8LmHead: invalid host weight pointer or dimensions";
+        return false;
+    }
+    const int vh = std::clamp(v_hot, 0, V);
+    const int vt = V - vh;
+    const int nb = (H + 63) / 64;
+    impl_->host_mode = true;
+    impl_->pool = pool;
+    impl_->w_bf16_host = w_bf16_host;
+    impl_->cfg = {V, H, vh, nb, logits_scaling > 0.0f ? logits_scaling : 1.0f, match_bf16_output, false};
+    if (vt == 0) return true;
+    impl_->w_q8_h.resize((size_t) vt * (size_t) H);
+    impl_->w_scale_h.resize((size_t) vt * (size_t) nb);
+    impl_->err_l2_f32_h.resize((size_t) vt * (size_t) nb);
+    impl_->err_l2_f16_h.resize((size_t) vt * (size_t) nb);
+    kernels::cpu::certified_q8_quantize_tail_cpu(
+        pool, w_bf16_host + (size_t) vh * (size_t) H, vt, H, impl_->w_q8_h.data(), impl_->w_scale_h.data(),
+        impl_->err_l2_f32_h.data(), impl_->err_l2_f16_h.data(), impl_->cfg.err_l2_fp32);
+    if (!impl_->cfg.err_l2_fp32) impl_->err_l2_f32_h.clear();
+    else impl_->err_l2_f16_h.clear();
+    return true;
+}
+
+bool CertifiedQ8LmHead::score_draft_logits_1d_host(const float* x_f32_host, const int32_t* tok_ids_host, int n_tok,
+                                                   float* out_host) const {
+    if (!ready() || !impl_->host_mode || !x_f32_host || !tok_ids_host || !out_host || n_tok <= 0) return false;
+    kernels::cpu::certified_q8_score_draft_logits_1d_cpu(
+        impl_->pool, x_f32_host, impl_->w_bf16_host, tok_ids_host, n_tok, impl_->cfg.H, out_host,
+        impl_->cfg.match_bf16_output, impl_->cfg.logits_scaling);
+    return true;
+}
+
+bool CertifiedQ8LmHead::certify_and_sample_host(const float* x_f32_host, int M, const kernels::SamplerParams& sp,
+                                                int32_t* picks_host, float* logits_host, const uint64_t* mask64_host,
+                                                int mask64_popcount, CertifiedQ8Stats* stats) const {
+    if (!impl_ || !impl_->host_mode) return false;
+    return certify_and_sample(x_f32_host, M, sp, picks_host, logits_host, mask64_host, mask64_popcount, nullptr, stats);
 }
 
 bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const kernels::SamplerParams& sp,
                                            int32_t* picks_dev, float* logits_dev, const uint64_t* mask64_dev,
                                            int mask64_popcount, void* stream, CertifiedQ8Stats* stats) const {
-    if (!ready() || !x_f32_dev || !picks_dev || !logits_dev || M <= 0 || !sampler_supported(sp)) return false;
+    if (!ready() || !x_f32_dev || !picks_dev || (!impl_->host_mode && !logits_dev) || M <= 0 || !sampler_supported(sp)) return false;
     std::lock_guard<std::mutex> lock(impl_->mu);
     const auto& c = impl_->cfg;
     const int V = c.V, VH = c.V_hot, VT = V - VH;
+    const bool host = impl_->host_mode;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (!impl_->ensure_scratch(M, VT, s)) return false;
+    if (!host && !impl_->ensure_scratch(M, VT, s)) return false;
 
     CertifiedQ8Stats local_st{};
     local_st.used_fp32_err = c.err_l2_fp32;
@@ -208,7 +291,8 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
         local_st.skipped_q8_gemm = true;
         const size_t nw = (size_t) ((V + 63) / 64);
         std::vector<uint64_t> h_mask(nw, 0ULL);
-        if (cudaMemcpyAsync(h_mask.data(), mask64_dev, nw * 8, cudaMemcpyDeviceToHost, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) return false;
+        if (host) std::memcpy(h_mask.data(), mask64_dev, nw * 8);
+        else if (cudaMemcpyAsync(h_mask.data(), mask64_dev, nw * 8, cudaMemcpyDeviceToHost, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) return false;
         std::vector<int32_t> allowed_ids; allowed_ids.reserve((size_t) mask64_popcount);
         for (size_t w = 0; w < nw; ++w)
             for (uint64_t bits = h_mask[w]; bits; bits &= bits - 1ULL) {
@@ -227,26 +311,51 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
                 row_full[(size_t) allowed_ids[i]] = val;
                 if (std::isfinite(val)) cand.push_back({val, allowed_ids[i]});
             }
-            if (cudaMemcpyAsync(logits_dev + (size_t) m * V, row_full.data(), (size_t) V * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+            if (host) { if (logits_dev) std::memcpy(logits_dev + (size_t) m * V, row_full.data(), (size_t) V * 4); }
+            else if (cudaMemcpyAsync(logits_dev + (size_t) m * V, row_full.data(), (size_t) V * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
             picks_host[(size_t) m] = sample_pairs(cand, 0, sp, sp.counter + (uint64_t) m);
         }
-        if (cudaMemcpyAsync(picks_dev, picks_host.data(), (size_t) M * 4, cudaMemcpyHostToDevice, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) return false;
+        if (host) std::memcpy(picks_dev, picks_host.data(), (size_t) M * 4);
+        else if (cudaMemcpyAsync(picks_dev, picks_host.data(), (size_t) M * 4, cudaMemcpyHostToDevice, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) return false;
         if (stats) *stats = local_st;
         return true;
     }
 
-    // 1. Run GPU FP32 V_hot + Block-64 INT8 V_tail + Cauchy-Schwarz eps certificate.
-    if (VH > 0)
-        kernels::certified_q8_hot_bf16_gemm_f32(x_f32_dev, impl_->w_bf16_dev, M, VH, c.H, logits_dev, V, c.match_bf16_output, mask64_dev, s);
-    if (VT > 0) {
-        const void* ep = c.err_l2_fp32 ? (const void*) impl_->err_l2_f32_dev : (const void*) impl_->err_l2_fp16_dev;
-        kernels::certified_q8_tail_q8_gemm_f32(x_f32_dev, impl_->w_q8_dev, impl_->w_scale_dev, ep, c.err_l2_fp32, M, VH, VT, c.H, logits_dev, impl_->d_eps, c.match_bf16_output, mask64_dev, s);
-    }
-
+    // 1. Run GPU or Host-CPU FP32 V_hot + Block-64 INT8 V_tail + Cauchy-Schwarz eps certificate.
     std::vector<float> h_logits((size_t) M * (size_t) V), h_eps((size_t) M * (size_t) std::max(VT, 1), 0.0f);
-    if (cudaMemcpyAsync(h_logits.data(), logits_dev, (size_t) M * (size_t) V * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        (VT > 0 && cudaMemcpyAsync(h_eps.data(), impl_->d_eps, (size_t) M * (size_t) VT * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) ||
-        cudaStreamSynchronize(s) != cudaSuccess) return false;
+    if (host) {
+        if (VH > 0) {
+            kernels::cpu::certified_q8_hot_bf16_gemm_cpu(
+                impl_->pool, x_f32_dev, impl_->w_bf16_host, M, VH, c.H, h_logits.data(), V,
+                c.match_bf16_output, mask64_dev);
+        }
+        if (VT > 0) {
+            const void* ep = c.err_l2_fp32 ? static_cast<const void*>(impl_->err_l2_f32_h.data())
+                                           : static_cast<const void*>(impl_->err_l2_f16_h.data());
+            kernels::cpu::certified_q8_tail_q8_gemm_cpu(
+                impl_->pool, x_f32_dev, impl_->w_q8_h.data(), impl_->w_scale_h.data(), ep, c.err_l2_fp32,
+                M, VH, VT, c.H, h_logits.data(), h_eps.data(), c.match_bf16_output, mask64_dev);
+        }
+    } else {
+        if (VH > 0) {
+            kernels::certified_q8_hot_bf16_gemm_f32(
+                x_f32_dev, impl_->w_bf16_dev, M, VH, c.H, logits_dev, V, c.match_bf16_output, mask64_dev, s);
+        }
+        if (VT > 0) {
+            const void* ep = c.err_l2_fp32 ? static_cast<const void*>(impl_->err_l2_f32_dev)
+                                           : static_cast<const void*>(impl_->err_l2_fp16_dev);
+            kernels::certified_q8_tail_q8_gemm_f32(
+                x_f32_dev, impl_->w_q8_dev, impl_->w_scale_dev, ep, c.err_l2_fp32, M, VH, VT, c.H,
+                logits_dev, impl_->d_eps, c.match_bf16_output, mask64_dev, s);
+        }
+        if (cudaMemcpyAsync(h_logits.data(), logits_dev, (size_t) M * (size_t) V * 4, cudaMemcpyDeviceToHost, s) !=
+                cudaSuccess ||
+            (VT > 0 && cudaMemcpyAsync(h_eps.data(), impl_->d_eps, (size_t) M * (size_t) VT * 4,
+                                       cudaMemcpyDeviceToHost, s) != cudaSuccess) ||
+            cudaStreamSynchronize(s) != cudaSuccess) {
+            return false;
+        }
+    }
 
     std::vector<float> lb((size_t) V), ub((size_t) V);
     std::vector<uint8_t> exact_flag((size_t) V, 0);
@@ -549,8 +658,13 @@ bool CertifiedQ8LmHead::certify_and_sample(const float* x_f32_dev, int M, const 
         }
     }
 
-    if (cudaMemcpyAsync(picks_dev, picks_host.data(), (size_t) M * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-        cudaStreamSynchronize(s) != cudaSuccess) return false;
+    if (host) {
+        std::memcpy(picks_dev, picks_host.data(), (size_t) M * 4);
+        if (logits_dev) std::memcpy(logits_dev, h_logits.data(), h_logits.size() * 4);
+    } else if (cudaMemcpyAsync(picks_dev, picks_host.data(), (size_t) M * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+               cudaStreamSynchronize(s) != cudaSuccess) {
+        return false;
+    }
     local_st.z_ratio = max_z_ratio;
     if (stats) *stats = local_st;
     return true;

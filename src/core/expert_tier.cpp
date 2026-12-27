@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -693,14 +694,23 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (a.allocation_pinned()) committed_vmm += a.capacity();
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
-    if ((homes_.file > 0 || lazy_ram_preload_) && (cover_ > 0 || direct_vram_ssd_) && !s_.safetensors_source && s_.fd >= 0) {
-        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
-        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
-        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
-        // user's to choose, and the reads stay cached and concurrent.
-        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
-        if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if ((homes_.file > 0 || lazy_ram_preload_) && (cover_ > 0 || direct_vram_ssd_)) {
+        if (s_.safetensors_source != nullptr) {
+            const auto& shards = s_.safetensors_source->shard_paths();
+            if (!shards.empty() && !reads_.open_shards(shards, err, /*mapped_elsewhere=*/false)) return false;
+        } else if (s_.fd >= 0) {
+            // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
+            // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
+            // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
+            // user's to choose, and the reads stay cached and concurrent.
+            const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+            if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        }
+        if (reads_.is_open() && !direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        if (direct_vram_ssd_ && stage_buf_ != nullptr && !bind_direct_staging()) {
+            err = s_.name + ": cannot register direct staging ring";
+            return false;
+        }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
@@ -740,7 +750,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (direct_vram_ssd_)
         basalt::log::info(s_.area.c_str(), "VRAM direct file tier: %d staging slots (%.0f MiB, %s)",
                           kStageSlots, (double) stage_bytes_ / 1048576.0,
-                          stage_mapped_ > 0 ? "host VMM" : "mapped host");
+                          stage_dev_ != nullptr ? "mapped host" : "pinned H2D");
     bool uniform = true;
     for (int l = 0; l < n_layers_; ++l) uniform = uniform && base_n(l) == per_layer_;
     if (!uniform) {

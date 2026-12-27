@@ -2,6 +2,9 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/dense/cpu_mtp_drafter.hpp"
+#include "basalt/spec/leaf_shedding.hpp"
 #include "internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -52,7 +55,7 @@ public:
     bool init(std::string& err);
 
     int max_window() const override {
-        return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
+        return block_ || drafter_ || (m_.o.cpu_mtp && m_.cpu_mtp) ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
@@ -172,6 +175,14 @@ private:
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
     Result commit_rows(int n, int T);
+    CpuMtpDrafter* ensure_cpu_mtp() {
+        if (!cpu_mtp_ && m_.o.cpu_mtp && m_.cpu_mtp) {
+            cpu_mtp_ = std::make_unique<CpuMtpDrafter>(m_.cpu_mtp, m_.tier ? m_.tier->pool() : nullptr);
+            st_.cpu_mtp = cpu_mtp_.get();
+        }
+        return cpu_mtp_.get();
+    }
+    void record_cpu_mtp(int n);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -212,6 +223,15 @@ private:
     std::vector<int32_t> tree_hist_;
     std::vector<int> lp_scratch_;
     std::vector<std::unique_ptr<void, DevFree>> owned_;
+    std::unique_ptr<CpuMtpDrafter> cpu_mtp_;
+    std::vector<uint16_t> cpu_mtp_bf16_;
+    int64_t cpu_mtp_pos_ = -1;
+    int cpu_mtp_n_ = 0;
+    int32_t cpu_mtp_tok_[kWindow]{};
+    int32_t cpu_draft_ids_[kWindow]{};
+    float cpu_draft_conf_[kWindow]{};
+    spec::LeafShedState shed_state_{};
+    spec::SpecQuarantineRing quarantine_{};
 };
 
 }  // namespace basalt::dense

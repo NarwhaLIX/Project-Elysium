@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 86f9f09585678d72826ae90879afc8eeb3530c919c3e4814fd9a3c930a4bbfc3
+// table sha256 5516643e2e3b8380235cfa125385aab9356c0ec78fc7566fcd149b1dea7efbce
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -92,8 +92,10 @@ BASALT_FLAG(lossy_fp4_prefill, "--lossy-fp4-prefill", Switch, false, false, 0xc,
 BASALT_FLAG(lossy_fp8_prefill, "--lossy-fp8-prefill", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lossy_gdn_tc, "--lossy-gdn-tc", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(max_itl_ms, "--max-itl-ms", F64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x7ff, 0, "", "", "basalt")
+BASALT_FLAG(min_expert_slots, "--min-expert-slots", Int, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")

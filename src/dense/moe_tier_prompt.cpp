@@ -7,6 +7,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/layer_outer_prefill.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
+#include "basalt/dense/cpu_mtp_drafter.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/log.hpp"
@@ -292,7 +293,8 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
     ts.active_stage = &stg;
 
     const cudaStream_t s = st.stream;
-    const bool last_read = st.mtp_kc != nullptr;
+    const bool want_cpu_mtp = m.o.cpu_mtp && m.cpu_mtp != nullptr && st.cpu_mtp != nullptr && !m.cpu_mtp->out_norm.empty();
+    const bool last_read = st.mtp_kc != nullptr || want_cpu_mtp;
     std::vector<int32_t> pos3;
     auto fill_pos3 = [&](int64_t p, int n) {
         pos3.resize((size_t) n * 3);
@@ -347,14 +349,32 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
         return ck_cu(cudaMemcpyAsync(out_dev, residual(m.cs), (size_t) n * row_bytes, cudaMemcpyDeviceToDevice, s), "layer_outer out", e) &&
                cuda_ok("layer_outer layer", e);
     };
-    if (st.mtp_kc != nullptr) {
+    if (st.mtp_kc != nullptr || want_cpu_mtp) {
         cb.finish_chunk = [&](int c0, int n, const uint8_t* src_dev, std::string& e) -> bool {
-            fill_pos3(r.pos + c0, n);
-            if (!ck_cu(cudaMemcpyAsync(m.cs.tok, r.tokens + c0, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s), "layer_outer mtp tok", e) ||
-                !ck_cu(cudaMemcpyAsync(residual(m.cs), src_dev, (size_t) n * row_bytes, cudaMemcpyDeviceToDevice, s), "layer_outer mtp resid", e))
-                return false;
-            kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, m.cs.tok, n, H, m.cs.cat, s);
-            return chunk_finish(m, st, n, r.pos + c0, e, pos3.data());
+            if (st.mtp_kc != nullptr) {
+                fill_pos3(r.pos + c0, n);
+                if (!ck_cu(cudaMemcpyAsync(m.cs.tok, r.tokens + c0, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s),
+                           "layer_outer mtp tok", e) ||
+                    !ck_cu(cudaMemcpyAsync(residual(m.cs), src_dev, (size_t) n * row_bytes, cudaMemcpyDeviceToDevice, s),
+                           "layer_outer mtp resid", e))
+                    return false;
+                kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, m.cs.tok, n, H, m.cs.cat, s);
+                if (!chunk_finish(m, st, n, r.pos + c0, e, pos3.data())) return false;
+            }
+            if (want_cpu_mtp) {
+                const int skip = std::max(0, (r.n_tokens - st.cpu_mtp->kv().window_cap()) - c0);
+                if (skip < n) {
+                    const int take = n - skip;
+                    std::vector<uint16_t> h_bf16((size_t) take * (size_t) H);
+                    if (!ck_cu(cudaMemcpyAsync(h_bf16.data(), src_dev + (size_t) skip * row_bytes,
+                                               (size_t) take * row_bytes, cudaMemcpyDeviceToHost, s), "layer_outer cpu_mtp", e) ||
+                        !ck_cu(cudaStreamSynchronize(s), "layer_outer cpu_mtp sync", e)) return false;
+                    for (int j = 0; j < take; ++j)
+                        st.cpu_mtp->record_bf16_hidden(r.pos + c0 + skip + j, r.tokens[c0 + skip + j],
+                                                       h_bf16.data() + (size_t) j * (size_t) H);
+                }
+            }
+            return true;
         };
     }
     cb.progress = r.progress; cb.stop = r.stop;

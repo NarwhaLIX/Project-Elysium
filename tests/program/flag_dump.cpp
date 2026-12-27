@@ -95,6 +95,7 @@ void dump_common(const CommonOptions& o) {
     put("rope.attn_factor", o.rope.attn_factor); put("rope.beta_fast", o.rope.beta_fast); put("rope.beta_slow", o.rope.beta_slow);
     put("route.tail_skip", o.route.tail_skip); put("route.prior", o.route.prior);
     put("preload_mode", o.preload_mode); put("lossy_cpu_act_quant", o.lossy_cpu_act_quant);
+    put("min_expert_slots", o.min_expert_slots); put("max_itl_ms", o.max_itl_ms);
     std::printf("lossy=[%zu]\n", o.lossy.size());
     for (size_t i = 0; i < o.lossy.size(); ++i)
         std::printf("lossy.%zu=\"%s\" \"%s\"\n", i, o.lossy[i].flag.c_str(), o.lossy[i].effect.c_str());

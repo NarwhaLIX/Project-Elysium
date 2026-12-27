@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -20,6 +21,7 @@ struct ReadRequest {
     void* buffer = nullptr;
     uint32_t length = 0;
     uint64_t tag = 0;
+    int file_idx = 0;
 };
 
 struct Completion {
@@ -47,6 +49,13 @@ public:
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// Opens multiple read-only shard files sharing one completion port / io_uring ring (indexed by `ReadRequest::file_idx`).
+    bool open_shards(const std::vector<std::string>& paths, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// Registers a host staging buffer for zero-copy fixed-buffer reads (Linux io_uring; no-op on Windows).
+    bool register_staging_buffer(void* ptr, size_t bytes, std::string& err);
+    void unregister_staging_buffer();
+    /// Preferred single-request read chunk size (device MDTS on Linux, 1 MiB on Windows).
+    uint32_t max_read_bytes() const;
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

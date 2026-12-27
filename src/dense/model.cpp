@@ -248,7 +248,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
                             uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
-    const bool mtp = o.drafter == Drafter::Mtp;
+    const bool mtp = o.drafter == Drafter::Mtp && !o.cpu_mtp;
     // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
     const uint64_t slots = o.kv_pool ? 1 : (uint64_t) std::max(o.sessions, 1);
     uint64_t layers = 0;
@@ -339,9 +339,10 @@ bool Model::ready_products(std::string& err) {
         }
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
-    if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
+    const bool gpu_mtp = o.drafter == Drafter::Mtp && !o.cpu_mtp;
+    if (gpu_mtp) all.push_back(&w.mtp.layer);
     std::vector<const Linear*> ls = {&w.head};
-    if (o.drafter == Drafter::Mtp) ls.push_back(&w.mtp.fc);
+    if (gpu_mtp) ls.push_back(&w.mtp.fc);
     if (o.drafter == Drafter::Block) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);
         for (const BlockDrafter::Layer& D : w.dflash.layers)
@@ -407,7 +408,7 @@ bool Model::ensure_chunk_sized(int want_chunk, std::string& err) {
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);
     b.bounds = pre_arena.take<int32_t>(2);
-    if (o.drafter == Drafter::Mtp) {
+    if (o.drafter == Drafter::Mtp && !o.cpu_mtp) {
         b.cat = pre_arena.take<float>(T * H);
         b.hn = pre_arena.take<float>((T + 1) * H);
     }
@@ -523,7 +524,7 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
     int n_attn = 0;
     for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
         n_attn += g.kinds[(size_t) il] == Mixer::Attention;
-    return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
+    return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp && !o.cpu_mtp ? cell_bytes(g, 0) : 0);
 }
 
 uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
@@ -573,12 +574,12 @@ std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
                                    kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
         else per.insert(per.end(), {kv_row * 2, kv_row * 2});
     }
-    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp && !o.cpu_mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
     return per;
 }
 
 core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const BlockDrafter& bd, uint64_t gran) {
-    const bool head = o.layer_begin == 0, mtp = head && o.drafter == Drafter::Mtp;
+    const bool head = o.layer_begin == 0, mtp = head && o.drafter == Drafter::Mtp && !o.cpu_mtp;
     // the first session's own region (make_session: with the pool its arena is a fixed region of it) and a position's cells
     // side by side, each cache at a 16-byte offset
     const uint64_t own = session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, o.layer_begin, o.layer_end) +
@@ -639,6 +640,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->w = w;
     m->o = o;
     m->tier = o.expert_tier;
+    m->cpu_mtp = o.cpu_mtp_weights;
     m->rows = window_rows(o.sessions);
     m->batch.set_slots(o.sessions);
     if (const std::string e = g.check(); !e.empty()) {

@@ -224,6 +224,12 @@ vram-segment-mib.help_in = "vram-elastic"
 vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
+min-expert-slots.flag = {value = "N", type = "int", min = 0, default = 0}
+min-expert-slots.help = "--serve: defer new batch admissions (BWAIT) while active GPU expert slots are\nbelow N (default {default} = off)"
+min-expert-slots.doc = {type = "integer", default = "0 (off)", text = "Defer new batch admissions (`BWAIT`) while active GPU expert slots across cards are below N. `0` turns the guard off."}
+max-itl-ms.flag = {value = "MS", type = "f64", default = 0.0}
+max-itl-ms.help = "--serve: defer new batch admissions (BWAIT) when calibrated next-round\ninter-token latency exceeds MS milliseconds (default {default} = off)"
+max-itl-ms.doc = {type = "milliseconds", default = "0 (off)", text = "Defer new batch admissions (`BWAIT`) when the calibrated next-round decode latency prediction exceeds MS milliseconds. `0` turns the guard off."}
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp"]}
 prompt-cache-every.help = "--serve: also checkpoint a long message every N tokens, its deepest\nfour (default {default}: off)"
 prompt-cache-every.doc = {type = "tokens", default = "`0` (off)", text = "Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole."}

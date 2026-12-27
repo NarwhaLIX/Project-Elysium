@@ -41,6 +41,8 @@ struct LayerExpertsMeta {
     ExpertLayoutKind kind = ExpertLayoutKind::None;
     uint64_t blob_bytes = 0;
     uint64_t tail_offset = 0;
+    StDtype dtype = StDtype::BF16;
+    bool transposed_3d = false;
     bool is_mtp = false;
 };
 
@@ -56,6 +58,10 @@ public:
     int hidden() const { return hidden_; }
     int ff() const { return ff_; }
     bool has_mtp_experts() const { return has_mtp_experts_; }
+    const std::vector<std::string>& shard_paths() const {
+        static const std::vector<std::string> kEmpty;
+        return dir_ ? dir_->shard_paths() : kEmpty;
+    }
 
     /// Actual expert count E_l for layer `layer` (layer == n_layers() selects MTP layer).
     int layer_expert_count(int layer) const;

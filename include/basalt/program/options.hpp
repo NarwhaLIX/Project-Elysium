@@ -247,6 +247,8 @@ struct CommonOptions {
     bool lossy_gdn_tc = false;         ///< --lossy-gdn-tc (default off: pure-FP32 GDN prefill)
     PreloadMode preload_mode = PreloadMode::Auto; ///< --preload-mode auto|on|off
     bool lossy_cpu_act_quant = false;  ///< --lossy-cpu-act-quant f32|q8 (default false: lossless FP32)
+    int min_expert_slots = model::flag_default::min_expert_slots; ///< --min-expert-slots: defer batch admission while GPU expert slots < N (0 = off)
+    double max_itl_ms = model::flag_default::max_itl_ms;          ///< --max-itl-ms: defer batch admission when predicted ITL > MS ms (0 = off)
 };
 
 }  // namespace basalt::program

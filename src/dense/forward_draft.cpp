@@ -153,6 +153,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
 
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,
                std::string& err, const int32_t* pos3) {
+    if (m.o.cpu_mtp || !m.w.mtp.present) return true;
     const Geometry& g = m.g;
     const Mtp& d = m.w.mtp;
     ChunkScratch& b = m.cs;
@@ -228,6 +229,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
 
 bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out,
                 float* lp_row, std::string& err, const int32_t* pos3, cudaStream_t stream) {
+    if (m.o.cpu_mtp || !m.w.mtp.present) return true;
     if (n <= 0 || n > kWindow) {
         err = "drafter: invalid row count";
         return false;
@@ -263,6 +265,7 @@ int stage_mtp_attn(Model& m, const BatchSeg* segs, int S, int ntl, cudaStream_t 
 }  // namespace
 
 bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string& err) {
+    if (m.o.cpu_mtp || !m.w.mtp.present) return true;
     const Geometry& g = m.g;
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
@@ -321,6 +324,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
 }
 
 bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err) {
+    if (m.o.cpu_mtp || !m.w.mtp.present) return true;
     const Geometry& g = m.g;
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
@@ -372,6 +376,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
 
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
               std::string& err, const int32_t* pos3, cudaStream_t stream) {
+    if (m.o.cpu_mtp || !m.w.mtp.present) return true;
     const cudaStream_t s = stream ? stream : st.stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     mtp_upload(m, st, 1, c0, pos3, s);

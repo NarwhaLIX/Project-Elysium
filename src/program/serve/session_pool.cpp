@@ -1,5 +1,6 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
+#include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -373,6 +374,19 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
+    if (batch_running() && !o.reproducible && (o.min_expert_slots > 0 || o.max_itl_ms > 0.0)) {
+        const auto cards = sessions_[0]->experts_by_card();
+        int64_t active_slots = 0;
+        for (const auto& c : cards) active_slots += c.slots;
+        int running_rows = 0;
+        for (const BSlot& sl : bs) running_rows += (sl.active && !sl.swapped) ? 1 : 0;
+        const double pred_itl = dcost.ready() ? dcost.predict(running_rows + 1) : 0.0;
+        std::string why;
+        if (admission_guard_refuse(active_slots, !cards.empty(), pred_itl, {o.min_expert_slots, o.max_itl_ms}, &why)) {
+            basalt::log::info("basalt serve", "admission guard: deferring slot %d (%s)", b, why.c_str());
+            return {basalt::model::Status::Refused, std::move(why)};
+        }
+    }
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
     if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
     if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);

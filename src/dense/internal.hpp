@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/spec/leaf_shedding.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -23,6 +24,7 @@ class CudaEncoder;
 
 namespace basalt::dense {
 
+class CpuMtpDrafter;
 struct MoeTierScratch;
 struct MoeTierScratchDeleter {
     void operator()(MoeTierScratch* p) const;
@@ -246,6 +248,10 @@ public:
     void* cublas_dec = nullptr;                  // dedicated decode cublasHandle_t (BF16 inputs -> FP32 accumulate)
     void* cublas_pre = nullptr;                  // dedicated prefill cublasHandle_t (BF16 inputs -> FP32 accumulate)
     std::shared_ptr<core::ExpertTier> tier;
+    std::shared_ptr<CpuMtpWeights> cpu_mtp;
+    spec::LeafShedState* active_shed = nullptr;
+    spec::SpecQuarantineRing* active_quarantine = nullptr;
+    SessionState* active_st = nullptr;
     std::unique_ptr<MoeTierScratch, MoeTierScratchDeleter> tier_scratch;
     int moe_tile_rows = kMoeTile;
     uint64_t last_prefill_expert_io_bytes = 0;
@@ -316,6 +322,9 @@ struct SessionState {
     int32_t acc_path_len = 0;                    // host SpecLA accepted tree path length (0 = identity 0..n-1)
     int32_t acc_path_host[kWindow] = {};
     uint32_t head_skip_mask = 0;                 // Terminal-Gk-safe lm_head skip bitmask for active window
+    uint32_t verify_active_mask = ~0u;           // W6-02b surviving verify node mask (bit 0 always 1)
+    int verify_shed_count = 0;                   // W6-02b count of SSD-only shed leaves in current window
+    CpuMtpDrafter* cpu_mtp = nullptr;            // non-owning pointer to session's zero-VRAM CPU MTP drafter
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token

@@ -319,7 +319,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
         int tree_acc = -1;
-        if (T > 1) dr.tree_accepted = &tree_acc;
+        if (T > 1 && !teacher) dr.tree_accepted = &tree_acc;
         if (g_diag_logits && T == 1) {
             diag_rows.resize((size_t) g_n_vocab);
             dr.logits = diag_rows.data();

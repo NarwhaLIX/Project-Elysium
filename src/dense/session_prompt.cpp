@@ -41,6 +41,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     m_.last_prefill_expert_io_bytes = 0;
     m_.last_prefill_spilled = false;
     const int lo_tau = m_.lo_opts.tau > 0 ? m_.lo_opts.tau : core::kLayerOuterTau;
+    if (m_.o.cpu_mtp && m_.cpu_mtp) (void) ensure_cpu_mtp();
     if (m_.tier && !m_.tier->all_on_main() && !m_.split && !m_.prompt_split &&
         !m_.lo_opts.force_chunk_outer && r.n_tokens > lo_tau) {
         std::string err;
@@ -58,7 +59,21 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
         std::string err;
         if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
+        const bool rec_cpu = m_.o.cpu_mtp && m_.cpu_mtp && !m_.cpu_mtp->out_norm.empty() && cpu_mtp_;
+        const int cpu_skip = rec_cpu ? std::max(0, (r.n_tokens - cpu_mtp_->kv().window_cap()) - at) : n;
+        std::vector<uint16_t> cpu_bf16;
+        if (rec_cpu && cpu_skip < n) {
+            cpu_bf16.resize((size_t) (n - cpu_skip) * (size_t) g_.n_embd);
+            if (cudaMemcpyAsync(cpu_bf16.data(),
+                                reinterpret_cast<const uint16_t*>(m_.cs.x) + (size_t) cpu_skip * (size_t) g_.n_embd,
+                                cpu_bf16.size() * 2, cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess)
+                return fail(m_.o.arch + ": cpu_mtp prompt hidden copy failed");
+        }
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (rec_cpu && cpu_skip < n)
+            for (int j = 0; j < n - cpu_skip; ++j)
+                cpu_mtp_->record_bf16_hidden(p + cpu_skip + j, r.tokens[at + cpu_skip + j],
+                                             cpu_bf16.data() + (size_t) j * (size_t) g_.n_embd);
         at += n;
         if (r.progress) r.progress(at);
         if (at < r.n_tokens && r.stop && r.stop()) break;

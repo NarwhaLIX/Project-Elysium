@@ -81,6 +81,7 @@ namespace {
 struct Req {
     OVERLAPPED ov;
     uint64_t tag;
+    HANDLE file;
 };
 
 /// The completion key of a posted packet that carries no request. A `wake` is turned into a WAKE_TAG completion
@@ -105,6 +106,7 @@ thread_local DirectThreadEvent tls_sync_event;
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
+    std::vector<HANDLE> extra_files;
     bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
     bool writable = false;
     HANDLE port = nullptr;
@@ -145,7 +147,8 @@ struct DirectFile::Impl {
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
         r->tag = p.tag;
-        if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
+        r->file = p.file_idx == 0 ? file : extra_files[(size_t) (p.file_idx - 1)];
+        if (!ReadFile(r->file, p.buffer, p.length, nullptr, &r->ov)) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
@@ -166,6 +169,7 @@ struct DirectFile::Impl {
     /// reads nobody wants any more; a cancelled read still produces a packet.
     void drain() {
         if (file != INVALID_HANDLE_VALUE) CancelIoEx(file, nullptr);
+        for (HANDLE h : extra_files) CancelIoEx(h, nullptr);
         if (port == nullptr) return;
         for (;;) {
             {
@@ -220,23 +224,23 @@ DirectFile::~DirectFile() {
 }
 
 bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+    return open_shards({path}, err, workers, mapped_elsewhere);
+}
+bool DirectFile::open_shards(const std::vector<std::string>& paths, std::string& err, int workers, bool mapped_elsewhere) {
     close();
     if (!valid_workers(workers, err)) return false;
-    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
-    // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
-    // at a time, and its cached reads still run side by side.
-    // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
-    impl_->no_buffering = buffering != 0;
+    if (paths.empty()) { err = "DirectFile: no shard paths"; return false; }
+    // NO_BUFFERING: the cache manager never holds these pages; left out for mapped_elsewhere (NTFS serializes
+    // unbuffered reads on mapped files). RANDOM_ACCESS: no read-ahead. OVERLAPPED: async through the port below.
+    const DWORD flags = (mapped_elsewhere ? 0u : FILE_FLAG_NO_BUFFERING) | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    impl_->no_buffering = !mapped_elsewhere;
     impl_->writable = false;
-    impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (impl_->file == INVALID_HANDLE_VALUE) {
-        impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
-        return false;
+    for (const std::string& p : paths) {
+        HANDLE h = CreateFileW(to_wide_path(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { err = "DirectFile: cannot open " + p + " (" + os_error_text((uint32_t) GetLastError()) + ")"; close(); return false; }
+        if (impl_->file == INVALID_HANDLE_VALUE) impl_->file = h; else impl_->extra_files.push_back(h);
     }
-    return finish_open(path, err, workers);
+    return finish_open(paths[0], err, workers);
 }
 
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
@@ -314,7 +318,9 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     // first wait for as long as it does not block, so with a limit a thread that waited here and now spins on something else
     // keeps every other one's finished reads from it.
     impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, MAXDWORD);
-    if (impl_->port == nullptr) {
+    bool port_ok = impl_->port != nullptr;
+    for (HANDLE h : impl_->extra_files) port_ok = port_ok && CreateIoCompletionPort(h, impl_->port, 0, 0) != nullptr;
+    if (!port_ok) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
         close();
         return false;
@@ -336,6 +342,8 @@ void DirectFile::close() {
     impl_->drain();       // ... and every read already in flight has finished writing
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
+    for (HANDLE h : impl_->extra_files) CloseHandle(h);
+    impl_->extra_files.clear();
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->no_buffering = false;
@@ -350,6 +358,9 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
+bool DirectFile::register_staging_buffer(void*, size_t, std::string&) { return true; }
+void DirectFile::unregister_staging_buffer() {}
+uint32_t DirectFile::max_read_bytes() const { return 1u << 20; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};
@@ -361,13 +372,13 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
     if (reqs == nullptr) { err = "DirectFile: unaligned request"; return 0; }
     size_t accepted = 0;
-    while (accepted < count && valid_request(reqs[accepted])) ++accepted;
-    if (accepted < count) err = "DirectFile: unaligned request";
+    while (accepted < count && valid_request(reqs[accepted]) && (size_t) reqs[accepted].file_idx <= impl_->extra_files.size()) ++accepted;
+    if (accepted < count) err = valid_request(reqs[accepted]) ? "DirectFile: invalid file index" : "DirectFile: unaligned request";
     if (accepted == 0) return 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         for (size_t i = 0; i < accepted; ++i)
-            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, reqs[i].file_idx});
     }
     if (accepted == 1) impl_->cv.notify_one();
     else impl_->cv.notify_all();
@@ -529,7 +540,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 // The packet carries an NTSTATUS; asking for the finished request's result turns it into the
                 // system error code the message can name.
                 DWORD b = 0;
-                c.os_error = GetOverlappedResult(impl_->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
+                c.os_error = GetOverlappedResult(r->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
             }
             if (n < max) out[n++] = c;
             else impl_->immediate.push_back(c);

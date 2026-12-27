@@ -89,6 +89,16 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     const uint32_t skip_mask = (!use_tree && !check_tree && r.logits == nullptr && can_skip_head(m_))
                                    ? effective_skip_mask(r.head_skip_mask(), T, true) : 0u;
     st_.head_skip_mask = skip_mask;
+    st_.verify_active_mask = (T >= 32) ? ~0u : ((1u << T) - 1u); st_.verify_shed_count = 0;
+    struct ShedScope { Model& m; ~ShedScope() { m.active_shed = nullptr; m.active_quarantine = nullptr; m.active_st = nullptr; } } shed_scope{m_};
+    if (m_.tier && m_.tier->file_homes() > 0 && T > 1 && !use_tree && !r.logits && r.tree_accepted != nullptr) {
+        uint32_t fg_mask = r.forced_grammar_mask;
+        if (r.slot_type)
+            for (int t = 0; t < T && t < 32; ++t)
+                if (r.slot_type[t] == model::DecodeRequest::kSlotForcedGrammar) fg_mask |= (1u << t);
+        shed_state_.init_chain(T, nullptr, fg_mask);
+        m_.active_shed = &shed_state_; m_.active_quarantine = &quarantine_; m_.active_st = &st_;
+    }
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr, skip_mask)) return fail(err);
     draw(T, r.tokens);
     if (r.lm_head_skips && skip_mask) for (uint32_t sm = skip_mask; sm; sm &= sm - 1u) ++(*r.lm_head_skips);
@@ -102,6 +112,12 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
+    bool cpu_mtp_copied = false;
+    if (!use_tree && m_.o.cpu_mtp && m_.cpu_mtp && !m_.cpu_mtp->out_norm.empty()) {
+        cpu_mtp_bf16_.resize((size_t) T * (size_t) g_.n_embd);
+        cpu_mtp_copied = cudaMemcpyAsync(cpu_mtp_bf16_.data(), m_.ws.x, cpu_mtp_bf16_.size() * 2,
+                                         cudaMemcpyDeviceToHost, st_.stream) == cudaSuccess;
+    }
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (use_tree) {
@@ -185,6 +201,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         }
         pend_pos_ = r.pos;
         pend_T_ = L;
+        cpu_mtp_n_ = 0;
         for (int k = 0; k < L; ++k) output_row_[k] = path[k];
         if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
                                           (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
@@ -195,10 +212,23 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         if (r.next_token) *r.next_token = out_tok[L - 1];
         return {};
     }
+    int out_T = T;
+    if (st_.verify_shed_count > 0 && T > 1 && r.tree_accepted != nullptr) {
+        int32_t acc[kWindow]{};
+        const int keep = spec::parent_preserved_accept(r.tokens, h_picks_, T, st_.verify_active_mask, acc);
+        if (keep > 0 && keep <= T) { std::copy_n(acc, keep, h_picks_); out_T = keep; *r.tree_accepted = keep - 1; }
+    }
+    if (cpu_mtp_copied) {
+        for (int t = 0; t < out_T; ++t) cpu_mtp_tok_[t] = r.tokens[t];
+        cpu_mtp_pos_ = r.pos;
+        cpu_mtp_n_ = out_T;
+    } else {
+        cpu_mtp_n_ = 0;
+    }
     pend_pos_ = r.pos;
-    pend_T_ = T;
-    if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
-    if (r.next_token) *r.next_token = h_picks_[T - 1];
+    pend_T_ = out_T;
+    if (r.row_tokens) std::copy(h_picks_, h_picks_ + out_T, r.row_tokens);
+    if (r.next_token) *r.next_token = h_picks_[out_T - 1];
     return {};
 }
 
@@ -321,6 +351,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
     } else {
         cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     }
+    if (!batch_use_tree_ && m_.o.cpu_mtp && m_.cpu_mtp && !m_.cpu_mtp->out_norm.empty()) {
+        cpu_mtp_bf16_.resize(T * H);
+        if (cudaMemcpyAsync(cpu_mtp_bf16_.data(), b.x + row * H, T * H * 2, cudaMemcpyDeviceToHost, v.stream) == cudaSuccess) {
+            for (size_t t = 0; t < T; ++t) cpu_mtp_tok_[t] = r.tokens[t];
+            cpu_mtp_pos_ = r.pos;
+            cpu_mtp_n_ = r.n_tokens;
+        } else { cpu_mtp_n_ = 0; }
+    } else { cpu_mtp_n_ = 0; }
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -473,7 +511,7 @@ std::string Session::info_words() const {
     const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
     return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
            " host_vision_bytes=" + std::to_string(host_vision) +
-           " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
+           " " + program::spill_words({}) + (block_ ? " drafter=block" : (drafter_ || m_.o.cpu_mtp) ? " drafter=mtp" : "");
 }
 
 // The last window's accepted rows go into the recurrent state once the next call says where it starts.
@@ -489,6 +527,16 @@ bool Session::join_commit() {
     return true;
 }
 
+void Session::record_cpu_mtp(int n) {
+    if (n <= 0 || !m_.o.cpu_mtp || !m_.cpu_mtp || cpu_mtp_pos_ != pend_pos_ || cpu_mtp_n_ < n) return;
+    if (CpuMtpDrafter* d = ensure_cpu_mtp()) {
+        d->crop_to(pend_pos_);
+        for (int j = 0; j < n; ++j)
+            d->record_bf16_hidden(pend_pos_ + j, cpu_mtp_tok_[j], cpu_mtp_bf16_.data() + (size_t) j * g_.n_embd);
+    }
+    cpu_mtp_n_ = 0;
+}
+
 // The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
 // scratch, where the next window of any session writes its own.
 Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
@@ -498,6 +546,10 @@ Result Session::decode_kept(model::ModelSession* const* sessions, const int* kep
         if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
         if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
         if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
+        std::vector<spec::SpecQuarantineRing::Entry> promoted;
+        if (s->quarantine_.commit(kept[i], promoted) > 0 && s->m_.tier)
+            for (const auto& pe : promoted) s->m_.tier->set_belady_shield(pe.layer, &pe.expert, 1, 8);
+        s->record_cpu_mtp(kept[i]);
         s->committed_ = kept[i];
     }
     return {};
@@ -517,6 +569,9 @@ Result Session::settle(int64_t pos, bool defer) {
         st_.alt_ready = false;
         st_.state_written = false;
         st_.acc_path_len = 0;
+        if (cpu_mtp_) cpu_mtp_->reset();
+        cpu_mtp_n_ = 0;
+        quarantine_.clear();
         if (m_.n_gdn &&
             cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
             return fail("clearing the recurrent state failed");
@@ -546,8 +601,13 @@ Result Session::settle(int64_t pos, bool defer) {
     committed_ = -1;
     if (committed >= 0 ? n != committed : n < 0 || n > T)
         return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
-    if (committed < 0)
+    if (committed < 0) {
         if (Result r = commit_rows((int) n, T); !r.ok()) return r;
+        std::vector<spec::SpecQuarantineRing::Entry> promoted;
+        if (quarantine_.commit((int) n, promoted) > 0 && m_.tier)
+            for (const auto& pe : promoted) m_.tier->set_belady_shield(pe.layer, &pe.expert, 1, 8);
+        record_cpu_mtp((int) n);
+    }
     wide_ = n >= std::max(2, m_.w.dflash.block - 2);
     if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     if (block_ && n > 0) {   // the kept rows become the block drafter's context

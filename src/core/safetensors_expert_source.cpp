@@ -222,6 +222,10 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
                                                             : (2ull * (uint64_t) hidden_ * (uint64_t) ff_ * 2ull);
         meta.n_experts = el;
         meta.kind = ExpertLayoutKind::Bf16Fused2;
+        meta.dtype = r_fgu->dtype != StDtype::Unknown ? r_fgu->dtype : StDtype::BF16;
+        const bool fgu_t = r_fgu->shape.size() == 3 && r_fgu->shape[1] == (uint64_t) hidden_ && r_fgu->shape[2] == 2ull * (uint64_t) ff_;
+        const bool fdn_t = r_fdn->shape.size() == 3 && r_fdn->shape[1] == (uint64_t) ff_ && r_fdn->shape[2] == (uint64_t) hidden_;
+        meta.transposed_3d = (hidden_ != 2 * ff_) ? fgu_t : fdn_t;
         meta.tail_offset = dn_b + gu_b;
         meta.blob_bytes = (meta.tail_offset + 15ull) & ~15ull;
         list.resize((size_t) el);
@@ -255,15 +259,16 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
                                   (dir.find_raw(e0_base + "gate_proj.weight_scale_2") != nullptr ||
                                    dir.find_raw(e0_base + "gate_proj.weight_global_scale") != nullptr);
     const bool is_nvfp4 = (g0->dtype == StDtype::U8) || (dir.metadata_only() && has_nvfp4_scales);
-    if (!is_nvfp4 && !dir.metadata_only() && g0->dtype != StDtype::BF16) {
+    if (!is_nvfp4 && !dir.metadata_only() && g0->dtype != StDtype::BF16 && g0->dtype != StDtype::F16 && g0->dtype != StDtype::F32) {
         err = "safetensors_expert_source: unsupported expert dtype at " + prefix;
         return false;
     }
     const uint64_t pc = (uint64_t) hidden_ * (uint64_t) ff_ / 2ull;
     const uint64_t ps = (uint64_t) hidden_ * (uint64_t) ff_ / 16ull;
-    const uint64_t bf_mat = (uint64_t) hidden_ * (uint64_t) ff_ * 2ull;
+    const uint64_t bf_mat = (uint64_t) hidden_ * (uint64_t) ff_ * (g0->dtype == StDtype::F32 ? 4ull : 2ull);
 
     meta.kind = is_nvfp4 ? ExpertLayoutKind::Nvfp4Split6 : ExpertLayoutKind::Bf16Split3;
+    meta.dtype = g0->dtype != StDtype::Unknown ? g0->dtype : (is_nvfp4 ? StDtype::U8 : StDtype::BF16);
     if (is_nvfp4) {
         meta.tail_offset = kernels::moe::tail_offset(kernels::moe::kTypeNvfp4Split, hidden_, ff_);
         meta.blob_bytes = kernels::moe::blob_bytes(kernels::moe::kTypeNvfp4Split, hidden_, ff_);
