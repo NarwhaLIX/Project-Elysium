@@ -14,6 +14,40 @@
 
 ---
 
+## What We Changed
+
+Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Snapshot: `main @ d7d6638` (Stages E0–E2b).
+
+> **Load Hugging Face `.safetensors` directly — zero conversion.**  
+> Point `Project Elysium` straight at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) and serve. No offline `.basalt` repack, no waiting, no second copy on disk. Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`.
+
+- **Exact-by-default Blackwell math**
+  - **Ozaki-FP4 (`S=3`)** (`qwen35moe`): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`.
+  - **Pure-FP32 GDN prefill** (`qwen35*`, transitive `qwen4exp`): replaces BF16/TF32 tensor-core GDN recurrence with exact IEEE-`expf` FP32 `L^-1` WY-64 kernels.
+  - **Lossless FP32 AVX2 NVFP4 CPU kernels** (`ExpertTier` NVFP4 paths): constexpr LUTs, zero EVEX, FP32 activations by default (`--lossy-cpu-act-quant q8` opt-in).
+- **Lossless speculative decoding & exact sampling**
+  - **Single-pass `TreeWY-SpecLA` GDN commit** (`qwen35*`): reads and writes the recurrent GDN state `S` **once** along any accepted tree path (up to 32 tokens) using IEEE `expf` only — CUDA-graph capturable.
+  - **Position-keyed FP64 `Gumbel-FGS`** (all `--serve` models): cancellation-safe `-log(-log1p(-om_u))` Gumbel-Max keyed on `(seed, seq_pos, vocab_id)` so non-greedy tokens match across AR, draft window length, and batch size.
+  - **Unitary grammar `forced_mask` & `DualFormSAM` pinning** (all `--serve` models): flags popcount-1 non-EOS grammar-forced draft tokens and freezes prompt suffix indexes (`freeze_prompt()`) so multi-turn agent loops keep context unevictable.
+- **3-tier MoE offloading (VRAM + RAM + NVMe)**
+  - **`Layer-Outer` prefill** (`qwen35moe`): flips prefill to stream each layer once over a canonical `τ=256` chunk grid (VRAM ping-pong tape, spilling to pinned RAM past `512 MiB`).
+  - **Zero-remap `ComputeBufferAlias`**: lends idle `ExpertTier` cache tail memory (including `homes_.main > 0` via D2H/H2D backup) as temporary scratch without VMM unmap/remap.
+  - **`RLS_ExactC_v05` + Belady Shield** (all 8 `ExpertTier` models): replaces static LRU with per-layer multi-decay online RLS scoring (`0.80` / `0.995`, Joseph-form PSD), `1.10×` admission hysteresis, and a token-clock Belady Shield (`ttl=8`).
+  - **`kBusShareMin=0.0f` AllCPU gate** (all 8 `ExpertTier` models): removes the forced 15% PCIe bus-share floor so bandwidth-starved hosts can route cold misses straight to CPU.
+  - **Coalesced `Loader` & serve guards**: merges spans within `256 KiB` gaps up to `32 MiB`, eagerly preloads RAM with `≥ 2 GiB` headroom (`--preload-mode auto`), and defers admissions (`BWAIT`) under `--min-expert-slots` / `--max-itl-ms`.
+- **Causal NVMe / `io_uring` & SSD leaf shedding**
+  - **Multi-shard `DirectFile` + `io_uring` fixed buffers**: one shared completion ring across safetensors shards, Linux fixed staging buffers, MDTS read sizing (`1 MiB` on Windows), and portable CUDA host registration.
+  - **Causal `FileReads` (`GuReady -> Ready`)** (`qwen35moe` NVFP4): overlaps `GU` + SwiGLU AVX2 compute while `DN` finishes streaming from NVMe on single-miss reads.
+  - **`W6-02b` SSD leaf shedding + `SpecQuarantineRing`** (`qwen35moe`): peels draft leaves hitting only the SSD tier (never root, forced-grammar ancestors, or VRAM/RAM/peer) and quarantines dropped `tok1+` experts into the Belady Shield (`64`-entry ring).
+- **Zero-VRAM host-DDR5 `CpuMtpDrafter`** (`qwen35moe` native BF16 MTP)
+  Runs 1-layer MTP entirely on host DDR5 via `ExpertPool` (**0 B VRAM**), keeps a 3-way K/V-only cache across prefill/grafts, and pairs with a lazy AVX2 host `CertifiedQ8LmHead` (`v_hot = 4096`).
+- **Mechanical purity guardrails**
+  Ratcheted CI linters block new `--use_fast_math`, `__expf`, `ELYSIUM_*` env vars, non-`lossy-` flags, and 18 dead-end symbols. Every `--lossy-*` flag defaults **off** and flips `/health` `lossless_certified` to `false` when enabled.
+
+*Scope note: only `src/models/qwen35/` was modified among the 10 model directories; the other 9 remain upstream `.basalt` adapters inheriting shared `ExpertTier`, FP32 GDN (`qwen4exp`), and `--serve` improvements. Exact symbol status, unwired helpers, and planned Stage E3 Windows items: [architecture-and-moats.md](docs/elysium/architecture-and-moats.md).*
+
+---
+
 ## Benchmarks vs. Stock Basalt (`8799025`)
 
 All slots are intentionally empty (`—`) pending cold, reproducible 1v1 runs against unmodified Stock Basalt (`8799025`) on identical `.basalt` packs and pinned flags (`/health` `lossless_certified == true`). Full protocol and fairness gates: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
@@ -79,39 +113,6 @@ Same protocol run twice sequentially: **C-pre** (post-E2b vs. Stock `8799025`) a
 | **S1** | `nvidia/Qwen3.5-122B-A10B-NVFP4` | 9 | — | — | — | `0×` conversion, `Layer-Outer`, `CpuMtpDrafter` (`0 B` VRAM) |
 
 *`S2` (`Qwen3-235B-A22B`) and `S3` (`Qwen3-Coder-480B-A35B`) are deferred until `qwen3moe` adapters land.*
-
----
-
-## What We Changed (Architecture)
-
-Built on top of Basalt `v0.11.0` (`8799025`). Current snapshot: `main @ d7d6638` (Stages E0–E2b).
-
-- **Zero-conversion HF `.safetensors` loading** (`qwen35moe`, `qwen35`)
-  Opens sharded Hugging Face `.safetensors` checkpoints directly — no offline `.basalt` conversion. Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`.
-- **Exact-by-default Blackwell math**
-  - **Ozaki-FP4 (`S=3`)** (`qwen35moe`): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`.
-  - **Pure-FP32 GDN prefill** (`qwen35*`, transitive `qwen4exp`): replaces BF16/TF32 tensor-core GDN recurrence with exact IEEE-`expf` FP32 `L^-1` WY-64 kernels.
-  - **Lossless FP32 AVX2 NVFP4 CPU kernels** (`ExpertTier` NVFP4 paths): constexpr LUTs, zero EVEX, FP32 activations by default (`--lossy-cpu-act-quant q8` opt-in).
-- **Lossless speculative decoding & exact sampling**
-  - **Single-pass `TreeWY-SpecLA` GDN commit** (`qwen35*`): reads and writes the recurrent GDN state `S` **once** along any accepted tree path (up to 32 tokens) using IEEE `expf` only — CUDA-graph capturable.
-  - **Position-keyed FP64 `Gumbel-FGS`** (all `--serve` models): cancellation-safe `-log(-log1p(-om_u))` Gumbel-Max keyed on `(seed, seq_pos, vocab_id)` so non-greedy tokens match across AR, draft window length, and batch size.
-  - **Unitary grammar `forced_mask` & `DualFormSAM` pinning** (all `--serve` models): flags popcount-1 non-EOS grammar-forced draft tokens and freezes prompt suffix indexes (`freeze_prompt()`) so multi-turn agent loops keep context unevictable.
-- **3-tier MoE offloading (VRAM + RAM + NVMe)**
-  - **`Layer-Outer` prefill** (`qwen35moe`): flips prefill to stream each layer once over a canonical `τ=256` chunk grid (VRAM ping-pong tape, spilling to pinned RAM past `512 MiB`).
-  - **Zero-remap `ComputeBufferAlias`**: lends idle `ExpertTier` cache tail memory (including `homes_.main > 0` via D2H/H2D backup) as temporary scratch without VMM unmap/remap.
-  - **`RLS_ExactC_v05` + Belady Shield** (all 8 `ExpertTier` models): replaces static LRU with per-layer multi-decay online RLS scoring (`0.80` / `0.995`, Joseph-form PSD), `1.10×` admission hysteresis, and a token-clock Belady Shield (`ttl=8`).
-  - **`kBusShareMin=0.0f` AllCPU gate** (all 8 `ExpertTier` models): removes the forced 15% PCIe bus-share floor so bandwidth-starved hosts can route cold misses straight to CPU.
-  - **Coalesced `Loader` & serve guards**: merges spans within `256 KiB` gaps up to `32 MiB`, eagerly preloads RAM with `≥ 2 GiB` headroom (`--preload-mode auto`), and defers admissions (`BWAIT`) under `--min-expert-slots` / `--max-itl-ms`.
-- **Causal NVMe / `io_uring` & SSD leaf shedding**
-  - **Multi-shard `DirectFile` + `io_uring` fixed buffers**: one shared completion ring across safetensors shards, Linux fixed staging buffers, MDTS read sizing (`1 MiB` on Windows), and portable CUDA host registration.
-  - **Causal `FileReads` (`GuReady -> Ready`)** (`qwen35moe` NVFP4): overlaps `GU` + SwiGLU AVX2 compute while `DN` finishes streaming from NVMe on single-miss reads.
-  - **`W6-02b` SSD leaf shedding + `SpecQuarantineRing`** (`qwen35moe`): peels draft leaves hitting only the SSD tier (never root, forced-grammar ancestors, or VRAM/RAM/peer) and quarantines dropped `tok1+` experts into the Belady Shield (`64`-entry ring).
-- **Zero-VRAM host-DDR5 `CpuMtpDrafter`** (`qwen35moe` native BF16 MTP)
-  Runs 1-layer MTP entirely on host DDR5 via `ExpertPool` (**0 B VRAM**), keeps a 3-way K/V-only cache across prefill/grafts, and pairs with a lazy AVX2 host `CertifiedQ8LmHead` (`v_hot = 4096`).
-- **Mechanical purity guardrails**
-  Ratcheted CI linters block new `--use_fast_math`, `__expf`, `ELYSIUM_*` env vars, non-`lossy-` flags, and 18 dead-end symbols. Every `--lossy-*` flag defaults **off** and flips `/health` `lossless_certified` to `false` when enabled.
-
-*Scope note: only `src/models/qwen35/` was modified among the 10 model directories; the other 9 remain upstream `.basalt` adapters inheriting shared `ExpertTier`, FP32 GDN (`qwen4exp`), and `--serve` improvements. Exact symbol status, unwired helpers, and planned Stage E3 Windows items: [architecture-and-moats.md](docs/elysium/architecture-and-moats.md).*
 
 ---
 
