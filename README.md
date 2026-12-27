@@ -8,7 +8,6 @@
 
 <p align="center">
   <strong>Lossless-first Blackwell LLM inference engine</strong> built on MIT-licensed <strong>Basalt</strong>.<br>
-  Direct HF <code>.safetensors</code> loading, exact-by-default math, 3-tier VRAM/RAM/NVMe MoE offloading, and zero-VRAM CPU MTP.<br>
   Linux &amp; Windows x64 (<code>sm_120</code>), DGX/RTX Spark Arm64 (<code>sm_121</code>). OpenAI &amp; Anthropic APIs.
 </p>
 
@@ -18,8 +17,10 @@
 
 Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Snapshot: `main @ d7d6638` (Stages E0–E2b).
 
-> **Load Hugging Face `.safetensors` directly — zero conversion.**  
-> Point `Project Elysium` straight at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) and serve. No offline `.basalt` repack, no waiting, no second copy on disk. Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`.
+> [!IMPORTANT]
+> **Load Hugging Face `.safetensors` directly — zero conversion.**
+>
+> **Point Project Elysium straight at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) and serve.** No offline `.basalt` repack, no waiting, no second copy on disk. Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`.
 
 - **Exact-by-default Blackwell math**
   - **Ozaki-FP4 (`S=3`)** (`qwen35moe`): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`.
