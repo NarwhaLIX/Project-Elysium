@@ -182,8 +182,7 @@ Paired over the 100 chunks, 95% chunk-bootstrap interval:
 - k8v5 against k8v4 *(paired dKLD/top-1 omitted pending verified runs)*.
 
 The allocation deltas match the format exactly: at 4,096 cells the QSA layers take 5,505,024 B more than k8v4's pools and
-6,291,456 B less than int8's, i.e. 112 B and 128 B a cell over 12 layers and 4,096 cells *(tail latency delta omitted pending verified runs)*.
-while the mean is indistinguishable, and the maximum is below int8's (19.86 against 20.06). Verify-window width does not
+6,291,456 B less than int8's, i.e. 112 B and 128 B a cell over 12 layers and 4,096 cells *(tail/mean/max latency figures omitted pending verified runs)*. Verify-window width does not
 change the output: T 1 and T 5 against T 3 are 5,100 of 5,100 rows bitwise equal, and two runs of one format with the
 tiers pinned are row-for-row identical.
 

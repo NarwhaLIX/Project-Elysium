@@ -61,8 +61,7 @@ A decode row's arithmetic does not depend on how many rows share its window.
 - **`--kv fp8` against BF16:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - Needles in a 253,410-token prompt are found with both formats.
 - Pin the tier when comparing formats: this model declares no `quality_flags` for the gate, so pass `--expert-cache N` (and the
-  same count) to both runs. Without it the freer VRAM of fp8 moves experts onto the card and the two runs are not comparable: an
-  unpinned pair reads 0.2085 against 0.2030, the opposite sign to the pinned one.
+  same count) to both runs. Without it the freer VRAM of fp8 moves experts onto the card and the two runs are not comparable *(unpinned KLD figures omitted pending verified runs)*.
 
 ## Experts and placement
 

@@ -136,7 +136,6 @@ modes it runs.
   cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
-  0.2805 against 0.2794); the same text with the tier frozen.
 - **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
 
 ## Long prompts
