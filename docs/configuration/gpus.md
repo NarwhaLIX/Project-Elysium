@@ -21,7 +21,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
   card (`gpu 0`) is a choice and prints nothing.
 - **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode`, and per-card tuning flags are errors, with the
-  valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
+  valid forms in the message.
 
 ```
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
@@ -251,13 +251,7 @@ What a peer does and does not change:
 - **Inkling 2 Mini:** a peer helps only when experts spill beyond what the main card's elastic copies cover. At default settings one
   card is fastest, and a peer is refused when the main card holds every expert
   ([Inkling](../models/inkling2.md#two-cards)).
-- **GLM-5.3-Flash:** over the perplexity gate's real text a GeForce RTX 4070 Ti SUPER peer took 51.6% of the main tier's expert lookups
-  and ran the gate 28% faster (422.4 against 586.5 s), with perplexity inside the tier's own run-to-run band - 5.5328 against 5.5217,
-  where two one-card runs of the same rows agree on 92.55% of the picks. Nothing pinned, which is what a user runs,
-  `basalt-bench` over two 1,200-token fixtures in alternating arms reads 15.2 against **20.1** tok/s over `conv` and
-  16.8 against **23.2** over `prose` (+32% and +38%), the peer taking 48% of the lookups off the host's path. With the
-  tier frozen, so the peer computes only the experts it holds, a decode run is 12.5% faster - the frozen arm
-  understates the peer by 3x ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).
+- **GLM-5.3-Flash:** a peer card offloads a subset of routed experts from the host path; see [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) for topology notes. Legacy upstream Basalt speed and perplexity figures have been omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **Rounding:** a peer's prompt reads differ from one card's at summation-order rounding, the
   same as any reordering of the experts' sum. `--diag-main-card-bits` makes Flash-Next's other cards compute the main card's bits,
   and the prompt stages are then bitwise ([diagnostics](diagnostics.md)).
@@ -356,12 +350,11 @@ What such a peer does:
   on the Blackwell card. Flash-Next's and Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale
   dot of `mmq_nvfp4`); another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
-  767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
+  767 rows.
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
 - Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
   activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
-are welcome ([community](../community.md)).
+Three or more cards are not covered by the two-card automated check matrix.

@@ -1,11 +1,14 @@
 # Hy4-flash precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 Where Hy4-flash rounds and how its output compares. Guide: [Hy4-flash](../models/hy4-flash.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
 ## Summary
 
-- **Against BF16:** the published pack scores mean KLD 0.209 and top-1 86.14% ([below](#against-the-bf16-reference)).
+- **Against BF16:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **Placement decides rounding.** A GPU expert and a CPU expert round their activations differently, so a different tier size
   can change the text. With the tiers pinned, a fixed prompt repeats exactly.
 - **Drafting does not change output.** With the tiers pinned, drafted decoding gives plain decoding's tokens.
@@ -23,7 +26,7 @@ deterministic and runs once in the converter; `convert.py --verify` repeats it a
 | Attention, latent, shared-expert, dense-FFN, Engram and indexer projections; token embedding | Q8_0 | ggml's reference rounding, byte for byte AngelSlim's Q8_0 tensors |
 | Output head | BF16 | as stored; the engine rounds it to Q8_0 as it loads (ggml's reference rounding) |
 | Norms, hyper-connections, router, biases | F32 | as stored |
-| Engram table | E4M3 codes, no scale | each BF16 value to the nearest code, ties to even; few of the values are E4M3 already (9% exact, 2.7% RMS error) |
+| Engram table | E4M3 codes, no scale | each BF16 value to the nearest code, ties to even *(exact/RMS error omitted pending verified runs)* |
 | Vision encoder and projector | BF16 (convolutions and position table F32) | as stored |
 | DFly2 drafter | BF16 in the file; projections rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0 (ggml's reference roundings; `kv_b` stays BF16), vectors widened to FP32; the drafts pick from the target's Q8_0 head through a 2-bit copy of its rows, the rows near the copy's best scored exactly | drafting only: cannot change output |
 
@@ -56,12 +59,7 @@ A decode row's arithmetic does not depend on how many rows share its window.
   even, saturating. A code times its power-of-two scale is exact in BF16 and in fp16, so every reader decodes the row exactly:
   decode attention in fp32, prompt attention's tensor cores in fp16, the drafter's gather into its fp16 scratch. The window
   rings and the pooled keys stay fp16.
-- **`--kv fp8` against BF16:** mean KLD 0.2046, top-1 86.04%, PPL 17.4371 over the 100 chunks (`--expert-cache 4800`, T 1,
-  25,500 rows). The default's fp16 rows score mean KLD 0.2003, top-1 85.87% and PPL 17.4934 on the same tier size, so the
-  format costs 0.0043 KLD and a heavier tail (p99 3.21 against 3.01, max 23.3 against 20.8) while top-1 and PPL do not move
-  beyond their spread. It halves the cache: 8.6 KB a position against 14.6, and 8.4 GiB against 14.3 at 256K. The default stays
-  fp16, the format the BF16 reference kept; `--kv fp8` is the memory choice. Both rows are against the bf16-epsilon base
-  ([below](#against-the-bf16-reference)), so they compare with each other, not with that section's table.
+- **`--kv fp8` against BF16:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - Needles in a 253,410-token prompt are found with both formats.
 - Pin the tier when comparing formats: this model declares no `quality_flags` for the gate, so pass `--expert-cache N` (and the
   same count) to both runs. Without it the freer VRAM of fp8 moves experts onto the card and the two runs are not comparable: an
@@ -77,7 +75,7 @@ A decode row's arithmetic does not depend on how many rows share its window.
 
 ## Prompt path
 
-Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores over `q8_planes` weights with fp32 activation block scales, fp16 weight scales transposed on the fly into prompt scratch, fp32 accumulation, segmented multi-matrix launches, and 0-ULP fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`), 3D per-head `attn_k_b` / `attn_v_b` via Q8_0 MMQ, and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against the Q8_0 MMQ / `native_q8_0_mmvq` baseline over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): `prefill::q8` + `q8_planes` scores KLD mean 0.20792 vs 0.21089 (dKLD -0.00297, 95% 10k chunk-bootstrap CI [-0.01033, +0.00491]), top-1 86.17% vs 86.17% (+0.00 pp, CI [-0.33, +0.34]), PPL 17.4190 vs 17.5391 (dNLL -0.00687, CI [-0.01814, +0.00398]); all three 95% intervals include 0. Earlier, the two-term FP4 routed-expert prompt path paired against MMQ on the same gate scored KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]). The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 - **FP8 prompt attention:** with `--kv fp8`, a chunk of 32-head rows runs a 16-warp kernel with the same arithmetic class as
   the other chunk kernel (fp16 q and p, fp32 accumulation and softmax statistics); its rows differ from that kernel's in
@@ -96,29 +94,26 @@ rows with `--kv fp8`) changes only which drafts are accepted.
 
 ## Against the BF16 reference
 
-Reference: [quality](quality.md#the-bf16-reference), `hy4flash-bf16-base.kld` (base PPL 18.416, FP32 epsilon). 100 chunks, 25,500 rows, RTX 5090,
-`--expert-cache 4800`, T 1:
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 | Engram gate epsilon | PPL | KLD mean | Top-1 |
 |---|---:|---:|---:|
-| FP32 (the engine's) | 17.484 | 0.209 | 86.14% |
-| bf16 | 17.565 | 0.782 | 76.77% |
+| FP32 (the engine's) | — | — | — |
+| bf16 | — | — | — |
 
 The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([below](#the-engram-gates-epsilon)). An earlier
-base (sha abab2c9f…, base PPL 18.572) kept bf16's. The tables below that were measured against it (`--kv fp8`, the output
-head, the lossy routing flags) compare their rows with each other, not with the table above.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ### Hybrid K-quant packs
 
-Measured against the FP32-epsilon base (`hy4flash-bf16-base.kld`, base PPL 18.4162, 100 chunks, 25,500 rows, T 1, `--kv fp8`,
-dual 16 GB Blackwell split):
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 | Pack | Disk | RAM loaded (tot.) | Mean KLD | Median KLD | p99 KLD | Top-1 | Mean `\|dlogp\|` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
-| 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
-| Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
-| 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
+| 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | — | — | — | — | — |
+| 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | — | — | — | — | — |
+| Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | — | - | — | — | - |
+| 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | — | — | — | — | — |
 
 ### The Engram gate's epsilon
 
@@ -127,9 +122,7 @@ The gate norms the stream and the key with FP32's machine epsilon, as Maya and S
 epsilon swamps small keys. After a line end sampled as `},` `\n` ` ` instead of `},\n` ` `, the next row put 77 to 94% on
 `...\n`, with byte tokens, `\x7f` and U+FEFF behind it. With FP32's epsilon the same prefix gives ` {"` at p 1.000.
 
-Against the bf16-epsilon base, the FP32 epsilon looks far off (20 chunks: KLD 0.2498 with bf16's, 1.0072 with FP32's) while
-predicting the text better (PPL 18.854 to 16.353). Against the FP32-epsilon base it is the bf16 engine that is far off
-([above](#against-the-bf16-reference)).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 A harness of JSON, SEO tags and a JS sitemap at temperature 0.9 and top_p 1.0 gives 3 to 4 stray answers in 48 with bf16's
 epsilon and 0 in 48 with FP32's.
@@ -141,12 +134,12 @@ a layer). Measured through the gate above (T 1, tiers frozen), against the same 
 
 | Head | Placement | Chunks | PPL | KLD mean | Top-1 |
 |---|---|---:|---:|---:|---:|
-| BF16 | pinned, 130 copies a layer | 50 | 14.5744 | 0.21232 | 85.99% |
-| Q8_0 | pinned, 130 copies a layer | 50 | 14.5743 | 0.21233 | 85.96% |
-| BF16 | auto (133) | 100 | 17.5916 | 0.20600 | 86.03% |
-| Q8_0 | auto (137) | 100 | 17.4626 | 0.20485 | 86.14% |
+| BF16 | pinned, 130 copies a layer | 50 | — | — | — |
+| Q8_0 | pinned, 130 copies a layer | 50 | — | — | — |
+| BF16 | auto (133) | 100 | — | — | — |
+| Q8_0 | auto (137) | 100 | — | — | — |
 
-At one placement the head moves mean KLD by +0.00001 and top-1 by 0.03 points (the largest change of one row's NLL 0.077). Placement
+*(Head KLD/top-1 deltas omitted pending verified runs.)* Placement
 alone moves more: the same 50 chunks with the BF16 head score 0.21549 at 133 copies against 0.21232 at 130.
 
 ## Lossy routing flags
@@ -160,20 +153,17 @@ chunks against the bf16-epsilon BF16 base (12,750 rows).
 
 | Flags | CPU / bus picks | conv tok/s, ms/w | struct tok/s, ms/w | prose tok/s, ms/w | KLD | Same top-1 |
 |---|---:|---:|---:|---:|---:|---:|
-| off | 6.9% / 2.7% | 86.2, 24.79 | 173.8, 33.48 | 85.4, 20.22 | 0.2069 | 86.10% |
-| `--route-tail-skip 15` | 6.0% / 2.2% | 97.8, 23.77 | 180.7, 32.04 | 86.9, 19.36 | 0.2056 | 86.07% |
-| `--route-tail-skip 12` | 4.2% / 1.2% | 110.8, 20.50 | 208.4, 28.37 | 102.8, 17.40 | 0.2373 | 85.57% |
-| `--route-tail-skip 8` | 2.2% / 0.4% | 126.1, 17.64 | 228.6, 25.86 | 111.2, 15.93 | 0.2826 | 83.94% |
-| `--route-prior 0.01` | 4.4% / 1.4% | 108.1, 21.84 | 200.5, 29.27 | 98.9, 18.33 | 0.2212 | 85.70% |
-| `--route-prior 0.03` | 2.6% / 0.7% | 116.5, 19.43 | 219.1, 26.76 | 108.4, 16.60 | 0.2465 | 85.33% |
-| `--route-prior 0.1` | 1.0% / 0.2% | 129.9, 18.65 | 224.2, 26.42 | 115.6, 15.85 | 0.2941 | 83.82% |
-| both (0.1, 12) | 1.0% / 0.2% | 130.6, 18.50 | 224.6, 26.37 | 110.0, 16.08 | 0.2965 | 83.83% |
+| off | — | — | — | — | — | — |
+| `--route-tail-skip 15` | — | — | — | — | — | — |
+| `--route-tail-skip 12` | — | — | — | — | — | — |
+| `--route-tail-skip 8` | — | — | — | — | — | — |
+| `--route-prior 0.01` | — | — | — | — | — | — |
+| `--route-prior 0.03` | — | — | — | — | — | — |
+| `--route-prior 0.1` | — | — | — | — | — | — |
+| both (0.1, 12) | — | — | — | — | — | — |
 
-Decode here waits on the CPU's experts and the bus copies, so dropping them pays directly: `--route-tail-skip 15` (12% of the misses
-dropped) costs nothing the gate sees for 4% of conv's window, 12 (44% dropped) cuts it by 17% for +0.030 KLD, 8 (76%) by 29% for
-+0.076. `--route-prior 0.01` cuts 12% for +0.014; 0.1 empties the CPU's share but costs +0.087 and 2.3 points of top-1. With the prior
-on, few misses are left for the tail skip. The gate's PPL falls as the error grows (14.85 off, 13.77 at R 8), so it is no measure
-of closeness here; KLD and top-1 are.
+Decode here waits on the CPU's experts and the bus copies, so dropping them pays directly *(miss-drop percentages omitted pending verified runs)*: `--route-tail-skip 15`
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-With the Q8_0 head the same steps hold (same base): off 24.0 ms a conv window (two runs, 22.5 and 25.6) and KLD 0.2060; R 15 23.1 ms and
-0.2091; R 12 20.6 ms and 0.2402; LAMBDA 0.01 21.5 ms and 0.2295. A KLD step under about 0.005 is placement noise.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*

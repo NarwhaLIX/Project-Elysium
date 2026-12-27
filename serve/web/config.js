@@ -1,9 +1,9 @@
 "use strict";
 /* The config editor, a dialog over the console: the server's own config file as text. What an edit changes is marked in place,
-   the old line dim above the new one, and so is a change Salty suggests in the chat; Save writes what is marked. The server
+   the old line dim above the new one, and so is a change the assistant suggests in the chat; Save writes what is marked. The server
    reads, checks, merges and writes (POST api/config/read, check, merge, save). A transparent textarea of the same letters lies
    over the drawn lines; an old line that is only shown has a line of its own in it, holding one invisible mark. Everything but
-   the textarea counts in the draft, the text without those. Apply on Salty's card in the chat opens his change here, and Save writes it (BTChat.apply); put on an
+   the textarea counts in the draft, the text without those. Apply on the assistant's card in the chat opens the change here, and Save writes it (BTChat.apply); put on an
    unsaved edit, it is saved with that. */
 
 /* ---- lines in, markup out ---- */
@@ -178,7 +178,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     } catch (e) { adding = null; say(e.message, true); draw(); return false; }
   }
 
-  /* ---- Salty ---- */
+  /* ---- assistant proposals ---- */
   // the chat changed: a new card comes up here while the dialog is open, and once one is applied its lines stay marked a moment
   async function cards() {
     const was = salty, m = want && want.card.state !== "saved" ? want : BTChat.card();

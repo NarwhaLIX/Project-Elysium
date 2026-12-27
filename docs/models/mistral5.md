@@ -1,5 +1,8 @@
 # Mistral 5 Nano
 
+> [!NOTE]
+> **Elysium Support (`mistral5` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/mistral5/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) and shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
 under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
 terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
@@ -7,10 +10,10 @@ terms): 95B parameters, about 7B active a token, text and images. Runs with the 
 
 ## Pack
 
-The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+Build the pack locally with `tools/convert/convert.py`:
 
 ```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+# Build a local .basalt pack with tools/convert/convert.py
 ```
 
 Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
@@ -187,8 +190,8 @@ rate that falls with the length.
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
 bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
-peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+both cards on PCIe 5.0 x8 *(throughput delta omitted pending verified Project Elysium runs)*, and a run with the
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
@@ -227,26 +230,12 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
-two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
-Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-| Cards | Drafter | Conversation | Structured output | Prose |
-| --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 269 | 269 | 271 |
-| 5090 | MTP (`--spec 4`, the default) | 401 | 1,770 | 372 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 255 | 255 | 252 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 366 | 1,222 | 367 |
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
 
-Prompt read, tok/s (the same tool and flags, the default drafter, `-p 16384` and `-p 65536`):
-
-| Cards | 16K tokens | 64K tokens |
-| --- | ---: | ---: |
-| 5090 | 14,565 | 15,986 |
-| 5090 + 5060 Ti | 13,730 | 15,894 |
-
-The 5090 alone is the faster choice on this PC, whose RAM holds every expert: the smaller second card slows decode and the 16K
-read. Drafted conversation rows move by about 5% between two runs.
-
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
-16K prompt at 5,627 tok/s.

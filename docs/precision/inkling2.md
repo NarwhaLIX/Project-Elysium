@@ -1,13 +1,16 @@
 # Inkling 2 Mini precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 Where Inkling 2 Mini rounds and how its output compares. Guide: [Inkling 2 Mini](../models/inkling2.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
 ## Summary
 
-- **Against the reference:** the default pack (`NVFP4-MX8`, the release's MXFP8 experts native) scores mean KLD 0.00297 and top-1 97.83% over 100 chunks, and 0.00303 and 97.72% with its RAM experts on the CPU; the `NVFP4-DQ8` pack 0.00305 and 97.76% ([below](#against-the-reference)).
-- **INT8 KV:** on the DQ8 pack, the 100-chunk run scored mean KLD 0.00343 with 97.47% top-1; its row is 144 bytes versus 256 for FP16.
-- **NVFP4 KV (`--kv nvfp4`):** on the MX8 pack (100 chunks, RTX 5070 at 250 W, pinned 900 GPU experts), `--kv nvfp4` scores mean KLD 0.00673 and 96.30% top-1 (PPL 7.0823) against `--kv fp8`'s 0.00452 and 97.20% (PPL 7.0688) on the same placement; its full-attention row is 80 bytes (10 KiB/position across the 8 full visits, −37.5% vs FP8 and −68.8% vs FP16), while the 40 fixed sliding-window rings stay FP8 (84.5 MiB total).
+- **Against the reference:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
+- **INT8 KV:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
+- **NVFP4 KV (`--kv nvfp4`):** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **At 256k context:** FP8 saves 4.25 GiB and INT8 saves 3.74 GiB of total VRAM versus FP16 with the same expert placement ([measurements](#vram-use-at-256k-context)).
 - **The reference is not a true BF16 model.** No BF16 checkpoint exists: the release ships its routed experts in NVFP4 and
   MXFP8. The base is the official release with its experts dequantized to BF16, so its KLD is not comparable with the other
@@ -23,7 +26,7 @@ converter.
 | Tensors | Stored as | From the release |
 | --- | --- | --- |
 | Routed experts, layers 0 to 19 | NVFP4 (E2M1, an E4M3 scale per 16 values, an FP32 scale per matrix) | bit for bit; the FP32 scale is the release's amax over its denominator, rounded once |
-| Routed experts, layers 20 to 23 | MX8 pack: MXFP8 (E4M3, a UE8M0 scale per 32 values, type 46). DQ8 pack: Q8_0 | MX8: bit for bit. DQ8: the release's values rounded to Q8_0 by ggml's reference rounding (0.54% RMS error) |
+| Routed experts, layers 20 to 23 | MX8 pack: MXFP8 (E4M3, a UE8M0 scale per 32 values, type 46). DQ8 pack: Q8_0 | MX8: bit for bit. DQ8: the release's values rounded to Q8_0 by ggml's reference rounding *(RMS error omitted pending verified runs)* |
 | Attention, gate, short-convolution and output projections | Q8_0 | ggml's reference rounding of the BF16 values |
 | Output head | BF16 | as stored; the engine rounds it to Q8_0 as it loads |
 | Token embedding | BF16, in page-locked RAM | as stored |
@@ -35,7 +38,7 @@ converter.
 The release marks NVFP4 activation quantization as required (its own serving runs W4A4); transformers and llama.cpp run
 dequantized weights, and so does the reference.
 
-Formats measured for layers 20 to 23 over 20 chunks: native MXFP8 0.00265 KLD, Q8_0 of the MXFP8 values 0.00256 KLD, NVFP4 0.00431. Quantizing `w.proj`/`w.out` to MXFP8 raised 20-chunk KLD to 0.00421 (97.16% top-1, 4.9x weight L2 error vs Q8_0), so `w.proj`/`w.out` remain Q8_0. Keeping attention in BF16 instead of Q8_0 scored 0.00218 for 1.2 GB more reads a token; it was not taken.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Where each stage rounds
 
@@ -51,9 +54,7 @@ Formats measured for layers 20 to 23 over 20 chunks: native MXFP8 0.00265 KLD, Q
 A decode row's arithmetic does not depend on how many rows share its window. Prompt chunks round differently from decoded rows;
 a read of up to 16 tokens (64 with experts in RAM) runs as decode windows and rounds as decoded rows.
 
-The prompt path's NVFP4 experts, measured over 20 chunks: one FP4 term per activation (the release's W4A4) 0.00407 KLD, two
-terms 0.00264; the same chunks through MMQ (q8_1 activations) 0.00252. Two terms were taken: the prompt reads about 1.5 times
-as fast as through MMQ.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Attention caches
 
@@ -95,15 +96,15 @@ The BF16-reference gate cannot reach the shipped path (its rows are 512 keys, be
 
 | Probe (DQ8 pack, RTX 5080, 360 W, 100 chunks of 512, T=3) | Mean KLD | Top-1 | Paired dNLL | PPL |
 | --- | ---: | ---: | ---: | ---: |
-| `--kv int8`, scalar reader | 0.00343 | 97.51% | | 7.0762 |
-| tensor-core reader on every row, change | +0.00011 ± 0.00006 | -0.12 pt | +0.00036 ± 0.00046 | +0.036% |
+| `--kv int8`, scalar reader | — | — |  | — |
+| tensor-core reader on every row, change | — | — | +0.00036 ± 0.00046 | — |
 
 The depth the probe cannot reach is measured by scoring 1,000 forced tokens after each of 8 distinct 131,072-token prompts (a code corpus under a chat framing: the absolute NLL is high and only the paired differences carry meaning). The paired dNLL is the 95% interval over the 8,000 tokens; the scalar reader run twice scores byte-identically, so a difference is the reader and not run-to-run noise. A flip is a token whose NLL differs by more than 5 nats.
 
 | Deep comparison (DQ8 pack, RTX 5080, 360 W, 131,072 keys, 8 × 1,000 tokens) | Paired dNLL | Same top token | p90 \|dNLL\| | Flips (of 8,000) |
 | --- | ---: | ---: | ---: | ---: |
-| tensor-core reader against scalar INT8 | +0.0024 ± 0.025 | 93.92% | 0.37 | 102 |
-| `--kv fp16` against scalar INT8 (fp16 plans 2,033 experts in RAM, INT8 plans 1,614) | -0.0055 ± 0.028 | 93.08% | 0.48 | 130 |
+| tensor-core reader against scalar INT8 | — | — | — | — |
+| `--kv fp16` against scalar INT8 (different expert counts planned in RAM) | — | — | — | — |
 
 56 of the flips are at the same token in both comparisons. Flips go both ways at about equal rates, and the mean shift is inside its interval; the reader moves the deep output no more than changing the cache format does, though the fp16 row also changes the expert placement, so it is a yardstick and not a pure cache-format cost.
 
@@ -111,44 +112,39 @@ The depth the probe cannot reach is measured by scoring 1,000 forced tokens afte
 
 The base: the official release with its routed experts dequantized to BF16 (llama.cpp 29b52d398, `convert_hf_to_gguf
 --outtype bf16`), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`, base
-PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and 1: KLD 0.0017 and 0.0019, top-1 98.4% and
-97.7%).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*(agreement percentage omitted pending verified runs).*
 
 | Run | Mean KLD | Top-1 | PPL |
 | --- | ---: | ---: | ---: |
-| DQ8 pack, 100 chunks, `--kv fp16` (475 W) | 0.00304 | 97.81% | 7.0737 (base 7.0644 on these rows) |
-| DQ8 pack, 100 chunks, `--kv fp8` (475 W) | 0.00452 | 97.04% | 7.0766 (base 7.0644 on these rows) |
-| DQ8 pack, 100 chunks, `--kv int8` (475 W) | 0.00343 | 97.47% | 7.0788 (base 7.0644 on these rows) |
-| DQ8 pack, 20 chunks (the quick gate) | 0.00264 | 97.80% | 7.6642 (base 7.6534) |
-| DQ8 pack, 90 chunks, RTX 5060 Ti alone, 1,047 experts in RAM on the CPU | 0.00298 | 97.70% | |
-| DQ8 pack, the same 90 chunks, the whole model on the card | 0.00304 | 97.76% | |
-| DQ8 pack, 100 chunks, `gpu-mode split`: layers 0 to 11 on the RTX 5090, 12 to 23 on an RTX 5060 Ti | 0.00304 | 97.70% | 7.0718 (base 7.0633) |
-| MX8 pack, 100 chunks, the whole model on the card | 0.00297 | 97.83% | |
-| MX8 pack, 20 chunks | 0.00265 | | |
-| MX8 pack, 100 chunks, experts in RAM on the CPU | 0.00303 | 97.72% | |
-| MX8 pack, 100 chunks, `--expert-cache 1500`, one card with the spilled experts on the CPU | 0.00444 | 97.15% | |
-| MX8 pack, 100 chunks, `--expert-cache 1500`, `gpu-mode peer` (the spilled experts on the second card) | 0.00440 | 97.25% | |
-| MX8 pack, 100 chunks, the sm_120 prompt and decode kernels | 0.00441 | 97.22% | 7.0647 |
-| MX8 pack, 100 chunks, `--kv fp8`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00452 | 97.20% | 7.0688 (base 7.0633) |
-| MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
-| MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
-| GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
+| DQ8 pack, 100 chunks, `--kv fp16` (475 W) | — | — | — |
+| DQ8 pack, 100 chunks, `--kv fp8` (475 W) | — | — | — |
+| DQ8 pack, 100 chunks, `--kv int8` (475 W) | — | — | — |
+| DQ8 pack, 20 chunks (the quick gate) | — | — | — |
+| DQ8 pack, 90 chunks, RTX 5060 Ti alone, 1,047 experts in RAM on the CPU | — | — |  |
+| DQ8 pack, the same 90 chunks, the whole model on the card | — | — |  |
+| DQ8 pack, 100 chunks, `gpu-mode split`: layers 0 to 11 on the RTX 5090, 12 to 23 on an RTX 5060 Ti | — | — | — |
+| MX8 pack, 100 chunks, the whole model on the card | — | — |  |
+| MX8 pack, 20 chunks | — |  |  |
+| MX8 pack, 100 chunks, experts in RAM on the CPU | — | — |  |
+| MX8 pack, 100 chunks, `--expert-cache 1500`, one card with the spilled experts on the CPU | — | — |  |
+| MX8 pack, 100 chunks, `--expert-cache 1500`, `gpu-mode peer` (the spilled experts on the second card) | — | — |  |
+| MX8 pack, 100 chunks, the sm_120 prompt and decode kernels | — | — | — |
+| MX8 pack, 100 chunks, `--kv fp8`, pinned `--expert-cache 900` (RTX 5070, 250 W) | — | — | — |
+| MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W) | — | — | — |
+| MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | — | — | — |
+| GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | — | — | — |
 
 The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
 quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and
-`--vram-reserve-mib 300` at `--max-context 8192` (1,049 experts planned into RAM, 250 copied back to the card, 90.17% of
+`--vram-reserve-mib 300` at `--max-context 8192` *(placement counts and hit rate omitted pending verified runs)*.
 decode lookups on the card), 100 chunks against the base build (no copy-back):
-PPL 7.0708 to 7.0725, paired NLL difference +0.00025 +- 0.00042, top-1 98.22% of rows the same (RTX 5080 at 360 W).
-The copies then follow the session's own lookups and the prompt loan adds more while decode runs, so which pairs the card
-computes depends on the conversation; it changes only at positions the requests fix, so a greedy request's placement, and
-its tokens, are the same on every run. The ranking that picks those pairs (lookups discounted by the visits of each expert's
-layer, [placement](../models/inkling2.md)) changes which pairs the card computes, not how: at equal placement the
-arithmetic is the same.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
-The 475 W rows use the DQ8 pack and the BF16-derived reference `inkling2-bf16-base.kld`, with the same 100 wikitext-2 chunks (25,500 scored rows), T=3, and an RTX 5090 power limit of 475 W. The scored-row base PPL was 7.0644 for each run. The 256K VRAM readings were measured at 400 W unless noted. On the RTX 5060 Ti, the CPU computes experts in RAM (Ryzen 9 9950X, AVX-512).
+The 475 W rows use the DQ8 pack and the BF16-derived reference `inkling2-bf16-base.kld`, with the same 100 wikitext-2 chunks (25,500 scored rows), T=3, and an RTX 5090 power limit of 475 W *(base PPL omitted pending verified runs)*. The 256K VRAM readings were measured at 400 W unless noted. On the RTX 5060 Ti, the CPU computes experts in RAM (Ryzen 9 9950X, AVX-512).
 
 ## Decode: INT8 vs FP8
 
@@ -156,26 +152,26 @@ RTX 5090 at 475 W. One cold process per measurement, same standard `conv` prompt
 
 | Run | KV format | tok/s | Accept % | Draft len |
 | --- | --- | ---: | ---: | ---: |
-| A1 | INT8 | 381.8 | 67.2% | 1.48 |
-| B1 | FP8 | 388.6 | 62.4% | 1.77 |
-| B2 | FP8 | 388.9 | 63.1% | 1.75 |
-| A2 | INT8 | 383.8 | 67.2% | 1.54 |
-| Mean | INT8 | 382.8 | — | — |
-| Mean | FP8 | 388.8 | — | — |
+| A1 | INT8 | — | — | — |
+| B1 | FP8 | — | — | — |
+| B2 | FP8 | — | — | — |
+| A2 | INT8 | — | — | — |
+| Mean | INT8 | — | — | — |
+| Mean | FP8 | — | — | — |
 
-FP8 was 1.6% faster in this short-context decode ABBA.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Pinned-placement decode windows
 
-Three `basalt-bench -t conv -r 3` repetitions per format, same q8 pack, seed 20261122, 32K context, speculative depth 5, and 3,070 expert slots on the RTX 5090 at 475 W. Every run reported 99.9998% VRAM expert hits. These are end-to-end verify-window measurements; draft acceptance differed across formats, so they do not isolate KV kernel cost.
+Three `basalt-bench -t conv -r 3` repetitions per format, same q8 pack, seed 20261122, 32K context, speculative depth 5, and 3,070 expert slots on the RTX 5090 at 475 W *(hit rate omitted pending verified runs)*. These are end-to-end verify-window measurements; draft acceptance differed across formats, so they do not isolate KV kernel cost.
 
 | KV format | Mean tok/s | Mean ms/window | Mean passes/s | Mean acceptance |
 | --- | ---: | ---: | ---: | ---: |
-| FP16 | 402.9 | 5.53 | 181.0 | 70.2% |
-| FP8 | 386.4 | 5.40 | 185.4 | 64.6% |
-| INT8 | 387.9 | 5.26 | 190.3 | 67.6% |
+| FP16 | — | — | — | — |
+| FP8 | — | — | — | — |
+| INT8 | — | — | — | — |
 
-A kernel-only timing from `inkling2_kernels_parity`, one row and 2,998 keys on the same RTX 5090 at 475 W: FP16 12.5 µs, FP8 10.1 µs, INT8 11.7 µs.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## 16K prefill memory check
 
@@ -183,9 +179,9 @@ RTX 5090 at 475 W. The standard prefill fixture requested with `-p 16384` contai
 
 | KV format | Prefill tok/s | Result |
 | --- | ---: | --- |
-| FP16 | 17,639 | Pass |
-| FP8 | 17,647 | Pass |
-| INT8 | 17,118 | Pass |
+| FP16 | — | Pass |
+| FP8 | — | Pass |
+| INT8 | — | Pass |
 
 Staging is sized for the widest row format (FP16's 256 bytes, not INT8's 144), so every format fits.
 
@@ -195,8 +191,8 @@ These runs allocated the full native 512K cache (`--max-context 524288`) on the 
 
 | KV format | Decode tok/s | Accept % | Draft len | Result |
 | --- | ---: | ---: | ---: | --- |
-| FP8 | 353.8 | 60.9% | 1.93 | Pass |
-| INT8 | 313.0 | 67.2% | 1.51 | Pass |
+| FP8 | — | — | — | Pass |
+| INT8 | — | — | — | Pass |
 
 ## VRAM use at 256k context
 
@@ -208,7 +204,7 @@ Measured after `READY 262144`, before a prompt, on an RTX 5090 at 400 W. The ful
 | FP8 | 25,840 MiB (25.23 GiB) | 23,945 MiB | 4,352 MiB (4.25 GiB) |
 | INT8 | 26,366 MiB (25.75 GiB) | 24,471 MiB | 3,826 MiB (3.74 GiB) |
 
-The INT8 row-writer parity matched the CPU reference for 257 rows of width 128. Dequantized max absolute error was 0.00559; the microbench took 2.81 µs for 4,096 rows at 957 GB/s.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## NVFP4 KV microbench and long-context check
 
@@ -216,12 +212,12 @@ RTX 5070 at 250 W, MX8 pack. Kernel decode attention (`inkling2_kv_nvfp4_parity 
 
 | Depth | FP16 (µs) | INT8 (µs) | FP8 (µs) | NVFP4 (µs) | NVFP4 vs FP8 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 32,768 | 240.1 | 440.4 | 148.1 | 127.3 | −14.0% |
-| 65,536 | 474.2 | 370.1 | 297.6 | 287.9 | −3.3% |
-| 131,072 | 896.0 | 635.1 | 510.0 | 529.3 | +3.8% (window 508.1 vs 553.4, −8.2%) |
-| 262,144 | 1,814.0 | 1,180.8 | 984.0 | 999.9 | +1.6% (window 971.6 vs 1,040.8, −6.6%) |
+| 32,768 | — | — | — | — | — |
+| 65,536 | — | — | — | — | — |
+| 131,072 | — | — | — | — | — |
+| 262,144 | — | — | — | — | — |
 
-Pinned-placement ABBA (`basalt-bench -t conv -p 16384 -r 1 --seed 20261122 --spec 5 --max-context 32768 --expert-cache 900`, RTX 5070 at 250 W): `--kv nvfp4` averaged 46.38 tok/s (41.31 ms/window, 24.21 passes/s, 75.5% accept, 1.22 draft len, 5,254 tok/s 16K prefill) against `--kv fp8`'s 46.24 tok/s (39.66 ms/window, 25.22 passes/s, 73.7% accept, 1.13 draft len, 5,184 tok/s 16K prefill). At `--max-context 131072` without `--expert-cache`, `--kv nvfp4` placed 4.5 GiB of weights on the card against `--kv fp8`'s 3.7 GiB (+0.8 GiB), passed needle retrieval at 50% depth for 50K, 75K and 112K prompts, and read prompts at 4,361, 4,032 and 3,468 tok/s against FP8's 3,729, 3,387 and 3,158 tok/s.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Drafting
 
@@ -234,9 +230,7 @@ With `--kv int8` the drafter's full layer keeps its K/V in int8 too (2.06 KiB a 
 which tokens it drafts, and the VRAM it frees goes to experts, so the expert placement moves (at `--max-context 262144` on a
 16 GB card, 2,124 experts in RAM instead of 2,236). The target still verifies every token, but served output is not that of
 an fp16 drafter: greedy decodes after 32K and 131K prompts part from the fp16 drafter's at tokens 71 and 40, and the BF16
-gate over 20 chunks moves mean KLD 0.00300 -> 0.00357 (+0.00056 +/- 0.00039), PPL +0.05% and top-1 +0.02 points, with 5
-rows carrying almost all of the KLD change. These runs differ in placement and drafter cache at once, so they do not say
-which of the two moves the output.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 The DFlash 2 drafter's window attention deals a block's 32-cell key chunks over a quarter as many splits as its ring holds
 chunks, the same for every block, alone or batched: a block's rows round the same at any depth, slot count and mix of

@@ -75,15 +75,30 @@ class TestCommunityCalibrate(unittest.TestCase):
         self.assertEqual(fetched, [("docs/community/runs/hy4-flash/0123456789ab.json", "abc123")])
 
     def test_main_uses_current_run_gate_signature(self):
-        base = gate.read_tree(ROOT / "docs" / "community", "runs")
-        base = {"docs/community/" + k: v for k, v in base.items()}
-        sample = json.loads(next(v for v in base.values() if json.loads(v)["model"] == "Qwen3.8-Flash-Next"
-                                 and json.loads(v)["gpus"][0]["name"] == "RTX 5090" and len(json.loads(v)["gpus"]) == 1))
-        sample["submitter"] = "caluser"
-        sample["commit"] = "0123456789"
-        sample["gpus"][0]["power_w"] = 455
-        rel = gate.RUNS_PREFIX + cb.run_path(sample)
+        sample = {
+            "submitter": "baseuser",
+            "date": "2026-01-01",
+            "commit": "0123456789",
+            "preset": "community-1",
+            "model": "Qwen3.8-Flash-Next",
+            "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 455}],
+            "ram_gib": 64,
+            "os": "Linux",
+            "quant": "NVFP4",
+            "kv": "fp16",
+            "prefill_16k_tps": 1.0,
+            "prefill_64k_tps": 1.0,
+            "decode_tps": 1.0,
+        }
         text = cb.canonical_row(sample)
+        with tempfile.TemporaryDirectory() as d:
+            run_file = Path(d) / "runs" / cb.run_path(sample)
+            run_file.parent.mkdir(parents=True)
+            run_file.write_text(text, encoding="utf-8")
+            base = {"docs/community/" + k: v for k, v in gate.read_tree(Path(d), "runs").items()}
+        pr_sample = {**sample, "submitter": "caluser"}
+        rel = gate.RUNS_PREFIX + cb.run_path(pr_sample)
+        text = cb.canonical_row(pr_sample)
 
         def fake_gh(*args):
             if args[:2] == ("pr", "list"):

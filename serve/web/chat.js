@@ -59,11 +59,11 @@ function chatFrames(onData) {
     }
   };
 }
-/* ---- Salty: a short system prompt and four tools the model calls, none of which writes anything. live_state is built here from the console's
+/* ---- Console assistant: a short system prompt and four tools the model calls, none of which writes anything. live_state is built here from the console's
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
    /api/docs/read; suggest_config has the server work out a config change (/api/salty/propose), drawn as a card in the answer:
-   its Apply opens the change in the config editor (config.js), and only the person's Save there changes the file (/api/salty/save). With Salty off a request carries no system message and no tools. ---- */
+   its Apply opens the change in the config editor (config.js), and only the person's Save there changes the file (/api/salty/save). With the assistant off a request carries no system message and no tools. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -150,7 +150,7 @@ function chatSnapshot(v) {
   const n = (x, d = 0) => x.toFixed(d), gib = mib => `${(mib / 1024).toFixed(1)}`;
   const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
   const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
-  if (ver) L.push(`Basalt: ${ver}`);
+  if (ver) L.push(`Project Elysium: ${ver}`);
   const gpus = Array.isArray(v.gpus) ? v.gpus : [];
   const gp = gpus.map(g => {
     const nm = `${chatOk(g && g.index) ? `GPU ${g.index} ` : ""}${chatTxt(g && g.name) || "GPU"}`;
@@ -201,7 +201,7 @@ function chatSnapshot(v) {
   return L.filter(Boolean).join("\n");
 }
 const SALTY_PROMPT = [
-  "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "You are the assistant built into Project Elysium's web console. Project Elysium is a local LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card; Apply there opens it in the config editor, and only Save in the editor writes it. You cannot, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
@@ -212,7 +212,7 @@ const SALTY_PROMPT = [
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
-  { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
+  { type: "function", function: { name: "search_docs", description: "Search Project Elysium's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
   { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card, whose Apply opens it in the config editor to save; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
     target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },
@@ -221,7 +221,7 @@ const SALTY_TOOLS = [
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
-// what the request offers: nothing with Salty off
+// what the request offers: nothing with assistant tools off
 const chatTools = on => on ? SALTY_TOOLS : undefined;
 // the conversation as sent. Off: user and assistant text only, so no tool call or result is ever orphaned. On: the one system
 // message, then every turn in OpenAI format; a call without all its results (a stopped round) is sent as plain text.
@@ -483,7 +483,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     // the answer is the body of the last round that called no tools; with tools, everything before it folds into one Working block
     const ans = asst.length && !(S.msgs[asst[asst.length - 1]].tool_calls || []).length ? asst[asst.length - 1] : -1;
     let h = "", st = "", tail = null, work = "";
-    // a live Salty turn shows only "Working" until its answer text starts, so it never flashes Thinking first
+    // a live assistant turn shows only "Working" until its answer text starts, so it never flashes Thinking first
     if (live && streamingSalty && (ans < 0 || !chatSplit(S.msgs[ans]).body)) {
       // the row names what is happening now: a tool still waiting for its result, else Thinking
       const m = S.msgs[asst[asst.length - 1]];
@@ -578,7 +578,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
   const auth = () => key() ? { Authorization: `Bearer ${key()}` } : {};
-  // Salty needs the docs the server ships: without them its toggle is off and says why
+  // Assistant tools need the docs the server ships: without them the toggle is off and says why
   let docsErr = "";
   function probeDocs() {
     fetch("api/docs/search?q=basalt", { headers: auth() }).then(async r => {
@@ -641,8 +641,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
   const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
-  // Salty the ninja, at the drawer's foot while Salty is on and the chat is empty: a tip, the next one on a click; the first
-  // message sends him away (he fades out)
+  // Empty-state assistant tip bubble while tools are enabled and the chat is empty
   const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
   let tip = 0;
   function buddy() {
@@ -662,7 +661,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
   function chrome() {
-    buddy();                                          // Salty switched on or off: the ninja comes and goes with it
+    buddy();                                          // assistant toggle changed
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
     th.setAttribute("aria-pressed", String(S.think));
@@ -788,8 +787,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
-      + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
-      + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
+      + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Assistant tip"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 4,12 12,21 20,12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><line x1="12" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="15.5" r="1" fill="currentColor"/></svg></button></div>`
+      + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 4,12 12,21 20,12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><polygon points="12,8 8,12 12,16 16,12" fill="currentColor"/></svg><span data-i18n="chat.toolsLabel"></span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
     document.body.append(root);
     BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");

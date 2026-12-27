@@ -1,5 +1,8 @@
 # Gemma 4
 
+> [!NOTE]
+> **Elysium Support (`gemma4` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/gemma4/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) and shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B and the 12B (dense). One adapter
 runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md).
@@ -117,23 +120,18 @@ picture takes up to 280 tokens. Transparent pixels are laid over white. The enco
 (1.1 GiB) and keep no card memory at rest: the tower's 27 layers stream through two slots of a region (0.35 GiB) that a
 request's pictures borrow from the prompt path's buffers (idle while pictures are read: they are read before the chunk that
 holds them), and the buffers come back when the pictures are read. On an RTX 5090 a request with one fresh picture gives
-its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Speed
 
-An RTX 5090 at 400 W, `--kv fp8`, drafting on, one slot, vision on for the 26B A4B and the 31B, the second of two runs of
-three chat requests (thinking off: an explanation at temperature 0.6, a JSON list at 0 and an essay at 0.6) and a 16K-token
-prompt:
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-| Model | Context | Explanation | JSON | Essay | Prompt read, 16K |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 26B A4B | 262,144 | 438 tok/s | 705 | 380 | 21,882 tok/s |
-| 31B | 229,376 | 165 tok/s | 263 | 125 | 5,526 tok/s |
-| 12B | 262,144 | 259 tok/s | 485 | 223 | 10,922 tok/s |
-
-An RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X (`basalt-bench`, fp16 caches, a context sized to its fixtures): the
-26B A4B with 24 of each layer's 128 experts in RAM decodes the three fixtures at 144, 218 and 128 tok/s and reads a 16K
-prompt at 6,061 tok/s; the 12B at 76, 143 and 62 tok/s and 3,376 tok/s.
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
 
 ## Quality
 

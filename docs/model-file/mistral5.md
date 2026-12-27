@@ -7,13 +7,7 @@ The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consoli
 is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--drafter` and `--head`
 do not apply.
 
-The built pack is on Hugging Face:
-
-```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
-```
-
-To convert it yourself:
+Convert it locally from Mistral's consolidated release:
 
 ```sh
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 \

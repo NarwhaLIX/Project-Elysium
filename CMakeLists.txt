@@ -1,4 +1,4 @@
-# basalt: a local inference engine for one NVIDIA GPU.
+# Project Elysium: a lossless-first local inference engine for NVIDIA Blackwell GPUs (built on MIT-licensed Basalt).
 cmake_minimum_required(VERSION 3.24)
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.

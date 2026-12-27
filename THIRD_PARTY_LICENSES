@@ -1,4 +1,4 @@
-Basalt includes or is derived from the following projects.
+Project Elysium (built on MIT-licensed Basalt) includes or is derived from the following projects.
 
 ================================================================================
 Strata (https://github.com/Niko1221/Strata)
@@ -578,7 +578,7 @@ its code. Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Mistral 5 Nano weights are not under that license: they carry the Mistral 5 Ecosystem Open-Weight License (a modified
 MIT; LICENSE.md in the checkpoint), which requires the notice to be kept and a commercial license from Mistral for
-Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's own license is unaffected.
+Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's and Project Elysium's own licenses are unaffected.
 
 ================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in

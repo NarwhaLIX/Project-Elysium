@@ -1,11 +1,14 @@
 # Qwen3.8-Flash-Next
 
+> [!NOTE]
+> **Elysium Support (`qwen4exp` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/qwen4exp/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting pure-FP32 GDN prefill default (`prefill/gdn.cpp`) and `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) plus shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/qwen38-flash-next.md).
 
 ## Pack
 
-Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), all named `Qwen3.8-FN-` plus:
+Packs (local pack), all named `Qwen3.8-FN-` plus:
 
 - `NVFP4-DQ6_K` (default) and `NVFP4-DQ8`: NVIDIA's NVFP4 experts. `D` is the dense projections' format: Q6_K, or Q8_0 for DQ8.
   DQ8 is slower than DQ6_K and has a lower KLD ([precision](../precision/qwen38-flash-next.md#6-bit-dense-projections)).
@@ -37,8 +40,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
     in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. Room the peer has
     left holds copies of the main card's coldest experts, so the experts the elastic KV pushes off the main card are
     already on the peer ([GPUs](../configuration/gpus.md#peer-mode)). A peer faster
-    than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
-    0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+    *(KLD/top-1 comparison omitted pending verified Project Elysium runs; see [wikitext KLD](../precision/quality.md#wikitext-kld)).*
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most. The split elastic KV and its swaps are measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured.
   - `tensor` is refused.

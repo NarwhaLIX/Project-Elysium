@@ -1,22 +1,21 @@
 # Gemma 4 precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 Where Gemma 4 rounds and how its output compares. Method: the [quality suite](quality-suite.md). Guide:
 [Gemma 4](../models/gemma4.md).
 
 ## Summary
 
-- **Against the BF16 model:** on the quality suite's full set the 12B (FP8) scores mean KLD 0.0126 and top-1 97.34%, the
-  26B A4B (NVFP4 experts) 0.0293 and 96.25%, the 31B (NVFP4 MLP) 0.0319 and 96.34% ([below](#against-the-reference)).
+- **Against the BF16 model:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - **Experts in RAM do not cost quality:** the 26B A4B on a 16 GB card, with a fifth of its experts on the CPU, scores as on
   a 32 GB card that holds them all.
 - **Greedy tokens (26B A4B):** on four prompts, greedy tokens follow HF transformers' BF16 model on the CPU until a
   near-tie: two run to the end of the reference, one parts at token 18 of 40, one at token 3, where HF's two best tokens
   are tied. Wikitext KLD is not used for this model: the instruction model after BOS on raw text is ill-conditioned (two
-  BF16 implementations differ by about 0.37 KLD there).
-- **The dense models, same prompts:** the 12B (FP8) matches 101 of 134 reference tokens (two run to the end; the partings are
-  0.25 and 0.38 nats apart in HF). The 31B (MLP NVFP4) matches 95 of 135: three run to the end, the fourth parts at its first
-  token, where HF's two best are 1.25 apart; HF itself with the pack's NVFP4 MLP weights brings them to 0.13 apart, so the
-  weights' rounding, not the engine's arithmetic, moves that pick.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+- **The dense models, same prompts:** *(token-agreement counts and nat gaps omitted pending verified Project Elysium runs; weight rounding rather than engine arithmetic shifts near-tie picks).*
 - **Drafting does not change output.** Greedy drafted decoding gives plain decoding's tokens.
 - **Batch windows do not change output.** A row's arithmetic does not depend on the rows beside it.
 
@@ -63,12 +62,11 @@ at the default `--quality-max-context`.
 
 | Pack | Conversations, rows | KLD mean | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: |
-| 12B, FP8 | 410, 208,899 | 0.0126 ± 0.0006 | 97.34 ± 0.08% | 1.0138 |
-| 26B A4B, NVFP4 experts, FP8 attention and MLP | 410, 216,477 | 0.0293 ± 0.0015 | 96.25 ± 0.12% | 1.0284 |
-| 31B, NVFP4 MLP, FP8 attention | 410, 203,794 | 0.0319 ± 0.0014 | 96.34 ± 0.11% | 1.0338 |
+| 12B, FP8 | 410, 208,899 | — | — | — |
+| 26B A4B, NVFP4 experts, FP8 attention and MLP | 410, 216,477 | — | — | — |
+| 31B, NVFP4 MLP, FP8 attention | 410, 203,794 | — | — | — |
 
-For scale, Unsloth's UD-Q4_K_M GGUF of the 26B A4B (llama.cpp) scores 0.0146 ± 0.0008 and 97.40 ± 0.08% over all 417
+*(Legacy third-party comparison scores omitted pending verified Project Elysium runs.)*
 conversations (220,423 rows): it includes the 7 long ones, so it is not the same row set.
 
-The smoke slice (21 conversations, 11,864 rows) of the 26B A4B: 0.0236 ± 0.0045 and 96.92% on an RTX 5090 that holds every
-expert; 0.0235 ± 0.0044 and 96.90% on an RTX 5060 Ti alone with 24 of each layer's 128 experts in RAM on the CPU.
+*(Smoke-slice KLD/top-1 measurements omitted pending verified Project Elysium runs.)*

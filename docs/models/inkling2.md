@@ -1,5 +1,8 @@
 # Inkling 2 Mini
 
+> [!NOTE]
+> **Elysium Support (`inkling2` — Upstream `.basalt`-Only Adapter):** `src/models/inkling2/` is untouched upstream Basalt code (`.basalt` only) and does not link `core::ExpertTier` (links `tiers` only). Receives shared `--serve` features only. Legacy upstream Basalt benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Thinking Machines Lab's Inkling 2 Mini (Apache-2.0). Runs with the same command as any model: `basalt serve PACK`. What it
 supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/inkling2.md).
 
@@ -17,8 +20,7 @@ and DSpark drafter:
 - Vision encoder and projector (BF16, 0.6 GB) and the DSpark drafter (BF16, 0.6 GB), whole.
 
 `Inkling-2-Mini-NVFP4-DQ8.basalt` (19.7 GB) stores layers 20 to 23 as Q8_0 of the release's MXFP8 values,
-everything else as above. The MX8 pack reads a prompt about 5% faster on the card, with the release's native bits on
-block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkling2.md#against-the-reference)). Either loads.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
@@ -135,7 +137,7 @@ but does not increase physical RAM. Freeing VRAM can reduce the spill.
   the experts a pack keeps on the card have no RAM copy, so a reserve above what the copies free is refused (`400`), and an
   engine with every expert on the card gives nothing back before the driver moves it. No `--vram-elastic` (Flash-Next's
   segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on an RTX 5090 with images on the card holds
-  28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
+  28.4 GB awake and 20 MiB asleep; every token after wake equals the one before. *(Wake timing omitted pending verified runs.)*
 
 ## Two cards
 
@@ -159,18 +161,15 @@ small or held back (a desktop, another process).
 
     | | 1,572 spilled (`--expert-cache 1500`) | 672 spilled (`--expert-cache 2400`) |
     | --- | --- | --- |
-    | Prompt read, 16K | 6,234 against 7,445 tok/s | 9,855 against 10,393 |
+    | Prompt read, 16K | — | 9,855 against 10,393 |
     | Prompt read, 64K | 5,670 against 6,560 | 8,514 against 8,488 |
     | Conversation | 116.5 against 290.5 | 244 against 345.5 |
     | Struct | 112.5 against 404 | 246.5 against 597.5 |
     | Prose | 128.5 against 254.5 | 242 against 297.5 |
 
-    At 1M tokens, where the elastic copies bring all 1,938 spilled experts back, one card reads 8,992 tok/s and decodes 365, 650 and
-    313 (conversation, struct, prose) and the peer 8,895 and 357, 645 and 311: the peer buys nothing there.
-  - Quality: with the experts on the peer the BF16 KLD is level with the CPU's (`--expert-cache 1500`: 0.00440 and 97.25% top-1
-    against 0.00444 and 97.15% on one card, 100 chunks of wikitext KLD). A peer's prompt differs from a resident card's at summation-order rounding
-    (about 0.01 KLD on `--diag-gpu-check`, the same as reordering any expert sum); its decode rows are exact, and with every spilled
-    expert copied back it is bitwise one card.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+  - Quality: *(peer vs CPU KLD/top-1 measurements omitted pending verified Project Elysium runs).* A peer's prompt differs from a resident card's at summation-order rounding
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 - **Split:** the second card runs the layers from the cut on, with their experts, caches and rings; the first runs the rest, the
   embedding gather, the head and the drafter. Every expert stays on a card: the cut divides each layer's experts, dense rows and
   caches at the asked context by the shares (free VRAM by default), and a part that does not fit its card is refused with its
@@ -178,11 +177,10 @@ small or held back (a desktop, another process).
   - **Crossings:** the rows a card reads that the other wrote go through page-locked RAM (no peer access needed): 2 crossings a
     window at a loop edge, 6 with the cut inside the loop. A window, both cards' launches and its crossings, is one graph; prompt
     chunks cross the same way.
-  - **Speed:** about 25% slower than one card where one card holds or copies back its experts (768K tokens: prompt 6,985 against
-    9,083 tok/s, conversation 276 against 356); it does not fit at 1M. The split's value is a card too small to hold the model.
+  - **Speed:** Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
   - **Exact:** the crossings change no bit: the same tokens and logit rows as one card (a diagnostic with both halves on one card,
     drafting on or off). A second card of another model can round differently, so greedy tokens may part: layers 12 to 23 on an
-    RTX 5060 Ti score 0.00304 KLD and 97.70 % top-1 over 100 chunks, level with one card ([precision](../precision/inkling2.md)).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 
@@ -190,14 +188,12 @@ Decode and a 16K prompt (`basalt-bench`, seeded, the RTX 5090 held to 16 GB by a
 
 | | RTX 5060 Ti alone, ~1,100 experts in RAM | RTX 5090 at 16 GB + RTX 5060 Ti, split | split at 12 (`--diag-gpu-cut 12`) |
 | --- | --- | --- | --- |
-| Conversation | 59.8 tok/s | 246 | 176 |
-| Struct | 109 | 430 | 323 |
-| Prose | 49.1 | 209 | 142 |
-| Prompt read, 16K | 2,770 tok/s | 9,140 | 6,180 |
+| Conversation | — | — | — |
+| Struct | — | — | — |
+| Prose | — | — | — |
+| Prompt read, 16K | — | — | — |
 
-From the two cuts, two RTX 5060 Ti (each layer on a 5060 Ti, 2 crossings) would decode conversation at about 120 tok/s,
-struct 245 and prose 95, and read a 16K prompt at about 4,100 tok/s: an estimate, not a run. An RTX 5090 next to an
-RTX 5060 Ti runs the 5090 alone (355, 642 and 306 tok/s); a split forced at 12 there decodes at the middle column's speed.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Long prompts
 
@@ -212,10 +208,7 @@ staging, under the kernels in between. A single session's read of more than 4,09
 half the stagings, when the card's copies can make room for the wider buffers (about 1 GiB, and the drafter's 288 MiB tap):
 the lowest-ranked copies go back to RAM for the read and the same copies return after it, so shorter reads and decode keep
 the placement they had. At `--max-context 1048576 --kv fp8` on an RTX 5090, needles at 131K and 400K are found; decode runs
-at 264 tok/s on a short chat, 173 at 131K and 108 at 400K (plain decoding), and a 400K prompt reads at about 4,110 tok/s.
-Needles at 10, 50 and 90 % of 31,943 and 127,958-token prompts are found through the server
-(`--max-context 262144`). On an RTX 5090 at 400 W with every expert on the card, prompts of 2K, 16K, 32K and 128K tokens read at
-about 14,100, 13,300, 12,200 and 8,900 tok/s.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Drafting
 
@@ -225,8 +218,7 @@ head over the target's head (screened through 2-bit copies of its rows). The dra
 tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
 plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
 A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects
-more from it than from the block: a 2,405-token copy prompt decodes 13 % faster. The model takes no `--suffix-draft` flag, so the
-threshold stays 3.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Parallel slots
 
@@ -249,7 +241,7 @@ copies a request routes to back to RAM ends that ([where invariance ends](../arc
 `--vision dynamic` ([vision](../running.md#vision---vision)) keeps no card memory, so the context that keeps every expert on
 the card is the same as without it. A request's pictures borrow the encoder's region (up to 1.37 GiB) from the experts: the
 card copies of RAM experts go back first, then whole layers' experts are copied to RAM and come back byte for byte at the
-same addresses after the pictures (one layer, about 0.3 s a request on an RTX 5090 with every expert on the card). The
+same addresses after the pictures (one layer; timing omitted pending verified runs). The
 engine's own encoder reads a picture at its size, padded to multiples of 40 pixels, one token per 40 x 40 cell: a 640 x 488
 picture takes 208 tokens. A picture of more than 10,609 cells
 (about 4,120 x 4,120) is scaled down to fit (bicubic). Transparent pixels are laid over the reference processor's grey
@@ -278,24 +270,19 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
 ## Limits
 
 - Two cards: peer (the spilled experts on the second card) or split (never with experts in RAM), no third card. Experts in RAM run on the CPU,
-  so a spilled card decodes slower than a full one: an RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X and about 1,100 experts in RAM decodes conversation at 59 tok/s,
-  struct at 118 and prose at 53, about 2.6 times as fast as reading them over the bus; prompts read as on a full card (2,430 tok/s
-  at 16K).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 - The server's `decode expert cache hit rate` counts a lookup as a hit when its expert was on a GPU when it ran, the second
   card's included (a copy that moves later leaves its past lookups where they were); the engine's `experts: ... on the card, ... on GPU 1, ... on the CPU` line at the end of a session splits them.
 - No video.
 
 ## Speed
 
-`basalt-bench` (seeded, `-r 2`), RTX 5090 alone at 400 W, the pack above, drafting on:
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-| | Inkling 2 Mini | llama.cpp, IQ4_NL GGUF | Qwen3.8-27B (Basalt) |
-| --- | ---: | ---: | ---: |
-| Decode: conversation | 347 tok/s | 94.5 | 261 |
-| Decode: struct | 628 tok/s | 92.5 | 768 |
-| Decode: prose | 296 tok/s | 94.5 | 192 |
-| Prompt read | 15,820 tok/s (16K) | 3,093 (`llama-bench` pp512) | 10,757 (16K) |
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
 
-Drafts accepted: conversation 68.0 %, struct 97.5 %, prose 50.7 %. llama.cpp (29b52d398, `-fa 1`, full offload, no drafting)
-ran the same token ids through `llama-server` with the same lengths and temperatures; `llama-bench` tg128 reads 96.3 tok/s.
-The struct fixture runs to its 8,192-token cap on both engines.

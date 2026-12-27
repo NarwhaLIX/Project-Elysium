@@ -1,7 +1,7 @@
 # The web console
 
 The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
-this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
+this page covers the rest: the top bar, the chat, the console assistant, the Benchmark, the Share card, pricing and totals and the Requests
 page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
 ([its own port](running.md#the-page-on-its-own-port---web-port)).
 
@@ -21,8 +21,7 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
-The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
-benchmark run as the way to help without money. It never opens by itself.
+The footer displays the running token and request totals (below).
 
 ## The chat
 
@@ -33,22 +32,17 @@ fresh.
 
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
   thinking folds into a Thinking row above the answer.
-- **Salty on or off:** the console's assistant (below). Off, a request carries no system message and no tools, only the
+- **Assistant on or off:** the built-in read-only inspection assistant (below). Off, a request carries no system message and no tools, only the
   conversation's user and assistant text.
 - **The context meter:** `~used / context`, a rough estimate from the characters of the conversation, the draft and, with
-  Salty on, his prompt and tools.
+  the assistant on, its prompt and tools.
 - **Several models loaded:** the header is a menu of them. The chat talks to the one picked while it stays loaded, else the
   first one loaded and awake; an asleep model wakes for the request, and a model parked in RAM is not offered.
 - Each reply ends with its tokens, decode rate and time to first token.
 
-## Salty
+## The Console Assistant
 
-Salty is the assistant built into the console: a little basalt wizard, a hexagonal stone with lava in its cracks, a
-rune-banded hat and a crystal staff, who reads the running server and these docs before he answers.
-His greeting calls him a Hexpert: a wizard's expert in hexes, and in hexagons, the shape basalt columns cool into. Ask him why a model is slow, which settings fit your cards, which KV type buys a longer context, or what a flag does.
-
-He runs on the loaded model itself, so he is as good as that model is at calling tools. He has four, and none of them
-writes anything:
+The web console includes an optional built-in assistant that queries the running server and searches `docs/` before answering. It runs on the loaded model itself and exposes four read-only/proposal tools (none of which writes files directly):
 
 - **`live_state`:** the server as the console sees it now. The version and commit; each GPU with its VRAM used and how much
   of it is experts and KV cache; every configured model with its status (loaded, asleep, parked in RAM, unloaded, failed), its
@@ -62,27 +56,19 @@ writes anything:
 - **`suggest_config`:** a change to one block of the config file, a model entry, `engine` or `server`, shown to you as a card
   ([below](#changing-the-config)).
 
-His prompt has him check `live_state` before he answers about this server, its model or its speed, and search the docs before
-he explains a feature or suggests a setting, never from memory. A config change comes as a card, never as JSON in the
-answer. If the tools do not show it, he says he
-does not know.
+The assistant prompt checks `live_state` before answering about the server, its model, or its speed, and searches `docs/` before explaining a feature or suggesting a setting. Config changes appear as a proposal card rather than raw JSON.
 
-What he does not do: apply a change, load or unload a model, read the console log, or see other requests' text. He suggests;
-you apply.
+It cannot apply a change, load or unload a model, read the console log, or inspect other requests' text.
 
-He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
-round the request offers no tools and asks him to answer from what he has; a call he still writes is shown as text. His tool
-calls fold into a Worked row above the answer, each with its argument and, opened, its result.
+It gets a fixed number of rounds of tool calls per question, and calls several tools in a round when possible. Tool calls fold into a Worked row above the answer, each expandable to inspect arguments and results.
 
-With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
-folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
-waits at the foot of the drawer with a tip; click him for the next one.
+With the assistant enabled, the header shows the added prompt/tool token count. It requires the `docs/` folder beside `serve/`; without it, the toggle is disabled.
 
 ### Changing the config
 
 Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card, one per
 block: the settings that change, old and new, and Apply. Its tooltip names the model, or the `engine` or `server` block, it
-is for, and Salty says it in his answer. Apply opens the change in the [config editor](#the-config-editor), marked in its place in
+is for. Apply opens the change in the [config editor](#the-config-editor), marked in its place in
 the file, and nothing is written until you press Save there.
 
 - **What Save does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
@@ -95,9 +81,8 @@ the file, and nothing is written until you press Save there.
 - **What can change:** every setting of a model or of `engine`, the models themselves (add one, from the model files beside
   yours or a path you give; rename, move to another file, remove) and the ordinary `server` settings. A value has to be of the
   setting's kind, a card has to be one the machine has, and a wrong name is answered with the closest real one.
-- **What Salty can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
-  over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. He tells you where to set those
-  yourself. An API key's value is hidden from him too.
+- **What the assistant can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
+  over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. An API key's value is hidden too.
 - **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. **Without one,
   everybody on the same private network can change these settings**, from a browser that opens the server by its address or a
   name it answers to. From a public address or through a reverse proxy the card shows the lines to paste instead. A proxy, a
@@ -116,18 +101,18 @@ things stand. The X, Escape or a click outside closes the editor, after a questi
 
 - **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
   complete as you type them. Save is off while something is wrong.
-- **Salty's changes:** Apply on his card opens the file with his lines marked, beside the chat where the window has room for both.
-  Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor his change is
-  put on that, and Save writes both.
+- **Proposed changes:** Apply on an assistant card opens the file with the proposed lines marked, beside the chat where the window has room for both.
+  Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor the change is
+  merged onto it, and Save writes both.
 - **The file changed meanwhile:** an unsaved edit is put on the new file. Where both changed the same lines, you pick which to
   keep. A save never writes over a file you have not seen.
 - **Saving:** the file from before is kept as `basalt_config.prev.json`, by the same rule as [above](#changing-the-config), and the
   server uses the new one at its next start.
-- **Who can edit:** whoever can apply Salty's changes. What Salty can't change, the flags marked `by_hand` in
+- **Who can edit:** whoever can apply assistant proposals. What the assistant can't change, the flags marked `by_hand` in
   `data/flags.toml`, changes only in a browser on the server's own machine: who may use the server, programs, files that get
   written over, debug and diagnostic flags. A browser that may not edit sees the settings without the comments. A value that
   may be a secret shows as dots, and a save keeps it.
-- **On a phone** the editor shows the file and applies Salty's changes; typing needs a wider screen.
+- **On a phone** the editor shows the file and applies proposed changes; typing needs a wider screen.
 
 The page calls `POST /api/config/read`, `check`, `merge` and `save`, all only from the server's own page.
 
@@ -147,8 +132,8 @@ order does not compare. The prefill prompt starts with a fresh nonce, so the pro
 idle server. A generation row reports decode tokens a second and, with a drafter, the acceptance and the tokens per
 verify pass; rates come from the server's `timings`, else from the wall clock, and the panel says so.
 
-It is one pass, a quick look at this machine. A number to publish comes from `basalt-bench`
-([community runs](community.md)). The result stays with the tab; Salty's `live_state` includes it.
+It is one pass, a quick look at this machine. For reproducible benchmark rows, use `bin/basalt-bench`
+([Benchmarks](elysium/benchmarks.md)). The result stays with the tab and is included in `live_state`.
 
 ## Share card
 
@@ -158,7 +143,7 @@ Share in the top bar draws a share card, a PNG to post, of two kinds:
   build. It needs a loaded model with a measured speed.
 - **Bench:** the Benchmark's results, with Run again.
 
-Switch style flips a card to Salty's look, a trading card in one of his poses. Copy image needs HTTPS or `localhost`;
+Copy image needs HTTPS or `localhost`;
 Download works anywhere. The card is always in English, whatever the console's language.
 
 ## Pricing and totals

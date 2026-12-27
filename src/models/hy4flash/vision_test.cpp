@@ -2,7 +2,7 @@
 // the processor's smart_resize, and the rotary positions of a prompt with pictures against the reference's get_rope_index.
 // Host only. The reference values come from transformers' hy_v4_vl (image_processing_pil_hy_v4_vl.smart_resize and
 // modeling_hy_v4_vl.get_rope_index, run on CPU on the same token runs; 900 is a picture's pad, 5 text) and Pillow 12.3.0
-// (Image.resize of assets/basalt-lockup-light.png converted to RGB). usage: hy4flash_vision_test [picture.png]
+// (Image.resize of tests/data/vision/alpha_fixture.png converted to RGB). usage: hy4flash_vision_test [picture.png]
 #include "models/hy4flash/vision.hpp"
 
 #include "basalt/vision/mrope_positions.hpp"
@@ -154,8 +154,8 @@ int main(int argc, char** argv) {
         check(vision::decode_image(bytes.data(), bytes.size(), pic, err) && pic.w == 930 && pic.h == 262, "the picture decodes");
         struct Pillow { int w, h; uint64_t hash; };
         const Pillow cases[] = {
-            {465, 131, 0x825c025a110a154full}, {1860, 524, 0xd748896413c7fabaull}, {640, 288, 0xdbbb9561afe16a22ull},
-            {224, 512, 0x7d55f6a23839be02ull}, {928, 256, 0x10ecca7e5fc76a0full},
+            {465, 131, 0x9776bc364720bf10ull}, {1860, 524, 0x5d5971b1f4e98791ull}, {640, 288, 0xffb06c6eb84e4f66ull},
+            {224, 512, 0x42df27e3169b7501ull}, {928, 256, 0x21f54fbd225c3b7cull},
         };
         for (const Pillow& c : cases) {
             const vision::Image r = vision::resize_bicubic_to(pic, c.w, c.h);

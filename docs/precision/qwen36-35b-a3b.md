@@ -1,5 +1,8 @@
 # Qwen3.6-35B-A3B precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 What the `qwen35moe` pack costs against the BF16 model. What each stage stores and where it rounds is in
 [compute detail](qwen35moe.md); the method is the [quality suite](quality-suite.md).
 
@@ -17,9 +20,9 @@ RTX 5090 alone.
 
 | Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | 0.0119 ± 0.0004 | 0.0002 | 0.146 | 96.85 ± 0.09% | 1.0113 |
+| NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | — | — | — | — | — |
 
-The reference and its corpus are in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2)
+The reference and its corpus are in the legacy upstream quality-v2 corpus
 (`qwen36-35b-a3b/`).
 
 ## Wikitext KLD
@@ -28,13 +31,11 @@ The reference and its corpus are in [jesdga/basalt-quality-v2](https://huggingfa
 
 | KV cache | KLD mean | KLD p99.9 | Top-1 | PPL |
 | --- | ---: | ---: | ---: | ---: |
-| fp16 | 0.01289 | 0.405 | 94.73% | 6.7335 |
-| int8 | 0.01284 | 0.350 | 94.73% | 6.7336 |
-| k8v5 | 0.01320 | 0.344 | 94.76% | 6.7332 |
-| nvfp4 | 0.01630 | 0.476 | 93.99% | 6.7538 |
+| fp16 | — | — | — | — |
+| int8 | — | — | — | — |
+| k8v5 | — | — | — | — |
+| nvfp4 | — | — | — | — |
 
-Paired over the 100 chunks, 95% chunk-bootstrap interval: k8v5 against int8 dKLD +0.00036 [+0.00016, +0.00055] and
-top-1 +0.02 [-0.13, +0.18] points (a measurable, small cost); against fp16 +0.00030 [+0.00014, +0.00048] and +0.02 points;
+*(Paired k8v5 vs int8/fp16 dKLD and top-1 omitted pending verified Project Elysium runs.)*
 against nvfp4 -0.00310 [-0.00347, -0.00275] and +0.77 [+0.54, +1.00] points (better). Two runs of one format are row-for-row
-identical, and so are T 3 windows against T 1 (5,100 of 5,100 rows bitwise equal). At 16,384 tokens prefill is 22,217 tok/s
-against int8's 28,599 and fp16's 24,815; struct decode is 1,129 tok/s against 1,181 and 1,182.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*

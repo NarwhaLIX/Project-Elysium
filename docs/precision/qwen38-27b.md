@@ -1,5 +1,8 @@
 # Qwen3.8-27B precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 What the dense stack computes in, where it rounds, and what that costs against the BF16 model.
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
@@ -74,30 +77,23 @@ Reference: [quality](quality.md#the-bf16-reference). 100 chunks, 25,500 rows, on
 
 | Pack | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
 |---|---:|---:|---:|---:|---:|
-| QUASAR, every projection NVFP4, the head FP8 rows (the published pack), `--kv fp16` | 6.8388 | 0.0262 | 0.0119 | 0.252 | 92.82% |
-| The same, `--kv int8` | 6.8260 | 0.0259 | 0.0118 | 0.252 | 92.89% |
-| The same, `--kv nvfp4` | 6.8600 | 0.0283 | 0.0134 | 0.267 | 92.69% |
-| The same, `--kv k8v5` | 6.8333 | 0.0259 | 0.0120 | 0.252 | 92.90% |
-| QUASAR with the head rounded to NVFP4 (`--head nvfp4`), `--kv fp16` | 6.8622 | 0.0312 | 0.0168 | 0.265 | 91.83% |
-| The same, `--kv int8` | 6.8498 | 0.0308 | 0.0168 | 0.267 | 91.87% |
-| NVIDIA's checkpoint: NVFP4 MLP and head, F8_E4M3 GDN and attention, `--kv fp16` | 6.7843 | 0.0239 | 0.0128 | 0.209 | 92.52% |
-| The same, `--kv int8` | 6.7814 | 0.0240 | 0.0129 | 0.203 | 92.56% |
-| Reference (a converter experiment, FP32 prompt rows): QUASAR with the head Q8_0, near its BF16 values, `--kv fp16` | 6.8335 | 0.0256 | 0.0111 | 0.257 | 93.13% |
+| QUASAR, every projection NVFP4, the head FP8 rows (the published pack), `--kv fp16` | — | — | — | — | — |
+| The same, `--kv int8` | — | — | — | — | — |
+| The same, `--kv nvfp4` | — | — | — | — | — |
+| The same, `--kv k8v5` | — | — | — | — | — |
+| QUASAR with the head rounded to NVFP4 (`--head nvfp4`), `--kv fp16` | — | — | — | — | — |
+| The same, `--kv int8` | — | — | — | — | — |
+| NVIDIA's checkpoint: NVFP4 MLP and head, F8_E4M3 GDN and attention, `--kv fp16` | — | — | — | — | — |
+| The same, `--kv int8` | — | — | — | — | — |
+| Reference (a converter experiment, FP32 prompt rows): QUASAR with the head Q8_0, near its BF16 values, `--kv fp16` | — | — | — | — | — |
 
-The head carries most of QUASAR's gap: rounding its BF16 head to NVFP4 costs KLD 0.0058 over a Q8_0 head, and FP8 rows (an
-FP32 scale per row) win back most of it at 0.55 GB more on the card. Against NVIDIA's pack, QUASAR's has the higher top-1 and
-the lower median, NVIDIA's the lower mean and p99. NVIDIA's GDN and attention projections keep 8 bits where QUASAR's take 4;
-QUASAR's weights take 2.4 GiB less on the card and decode faster ([guide](../models/qwen38-27b.md#speed)).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 The base scores 6.7411 on the same rows. Each chunk's first half is read as one 257-row prompt and the scored rows are then
 decoded against it, so every scored row sees a cache and recurrent state the prompt path wrote, W4A4 on the NVFP4 matrices at
 any chunk length (as the checkpoints and Infernix do). Decode never uses it.
 
-`--kv k8v5` is lossless against both the int8 and fp16 caches on these rows: paired over the 100 chunks, dKLD +0.00008
-[-0.00041, +0.00058] against int8 and -0.00041 [-0.00102, +0.00016] against fp16, top-1 +0.01 and +0.06 points (intervals
-contain 0). Its p99.9 is lower than both (0.67 against 0.69 and 0.74) and one row's maximum is higher (6.08 against 3.96
-and 6.67). Two runs of one format, and T 3 windows against T 1 (5,100 of 5,100 rows), are row-for-row identical. At 16,384 tokens prefill is 11,256 tok/s against int8's 14,126
-and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
+*Legacy upstream Basalt `--kv k8v5` paired KLD, top-1, and tail-latency measurements omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Two cards
 
@@ -115,8 +111,8 @@ little there (the gate on 20 chunks, `--kv int8`; llama.cpp's YaRN on unsloth's 
 
 | | PPL | KLD mean | Top-1 | llama.cpp PPL |
 | --- | ---: | ---: | ---: | ---: |
-| Off | 7.0321 | 0.0257 | 93.14% | 6.9154 |
-| `--rope-scaling yarn --rope-scale 2` | 7.0708 | 0.0274 | 92.73% | 6.9339 |
+| Off | — | — | — | — |
+| `--rope-scaling yarn --rope-scale 2` | — | — | — | — |
 
 Past the trained length, a passphrase hidden at 10%, 50% and 90% of a 380,541-token prompt (synthetic filler, `--max-context
 400000 --kv int8`, YaRN x2) was found at every depth, and at 25% and 75% of 500,573 tokens (`--max-context 524288
@@ -151,14 +147,10 @@ against the same rows with linear verification:
 
 | Verifier | Mean KLD | Top-1 | PPL / BF16 PPL |
 | --- | ---: | ---: | ---: |
-| Linear | 0.025851 | 92.890% | 1.012593 |
-| Ancestry | 0.025724 | 92.863% | 1.012512 |
+| Linear | — | — | — |
+| Ancestry | — | — | — |
 
-Paired differences, with 95% intervals from 10,000 whole-chunk bootstrap samples: KLD -0.000126
-[-0.000336, +0.000013], top-1 -0.027 percentage points [-0.102, +0.047], PPL ratio 0.999919
-[0.999686, 1.000151]. No significant quality change was detected on these rows. The reference is
-`qwen38-27b-bf16-base.kld`, SHA-256 `9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`.
-The diagnostic run adds `--diag-tree-verify` to `basalt-bench --kld 100 --kld-t 3 --kld-base BASE -- --kv int8 --spec 5`.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 These teacher-forced windows are chains; branching recurrence is also checked against a double-precision CPU reference
 at 16 and 32 nodes, with maximum relative error 2.52e-6 at the 27B geometry. This is a wikitext check, not the full chat
@@ -172,10 +164,10 @@ dequantized (`basalt --diag-serial-prompt --diag-logits`):
 
 | Prompt | Positions | Top-1 agreement | Mean KL | Max KL |
 | --- | --- | --- | --- | --- |
-| 0 | 5 | 5 of 5 | 0.0001 | 0.0001 |
-| 1 | 15 | 15 of 15 | < 0.0001 | 0.0001 |
-| 2 | 21 | 21 of 21 | < 0.0001 | 0.0002 |
-| 3 (chat) | 60 | 59 of 60 | 0.0010 | 0.013 |
+| 0 | 5 | — | — | — |
+| 1 | 15 | — | — | — |
+| 2 | 21 | — | — | — |
+| 3 (chat) | 60 | — | — | — |
 
 The prompt path's last position has the same top-1 on all four, KL at most 0.001 on the plain text and 0.11 on the chat
 prompt, where the prompt MLP reads its rows in FP4. For scale, the same reference run on the BF16

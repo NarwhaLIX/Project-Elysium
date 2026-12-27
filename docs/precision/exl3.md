@@ -1,5 +1,8 @@
 # EXL3 packs
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 Packs built with `convert.py --exl3` run routed experts in EXL3 form. Guides: [Flash-Next](../models/qwen38-flash-next.md), [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md).
 Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack),
 [Qwen4-35B-A3B EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack). The measurements below are Flash-Next's.
@@ -69,23 +72,23 @@ limit on an RTX 5080, one build and session, two alternating rounds (first / sec
 
 | Table | Table size (B) | Mean KLD | Top-1 agreement | PPL | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Base's Q8_0 | 54,400,261,120 | 0.06300 | 91.99% | 3.3182 | 2,971 / 2,977 | 69 / 70 | 106 / 108 | 75 / 74 |
-| Checkpoint's EXL3R_8 | 51,840,248,832 | 0.06090 | 92.06% | 3.3091 | 2,948 / 2,951 | 73 / 72 | 108 / 108 | 73 / 73 |
+| Base's Q8_0 | 54,400,261,120 | — | — | — | — | — | — | — |
+| Checkpoint's EXL3R_8 | 51,840,248,832 | — | — | — | — | — | — | — |
 
-Paired over the same rows, the checkpoint's table lowers mean KLD by 0.0021 (95% interval 0.0010 to 0.0033, bootstrap over
+*(Paired KLD difference omitted pending verified Project Elysium runs.)*
 chunks); top-1 agreement is the same within +0.07 points (-0.17 to +0.32). The engine decodes a row to fp32 where ExLlamaV3
 rounds it to fp16, a difference of at most half an fp16 step. `exl3_ngram_parity` (bit-identical to its oracle at K = 1 to 8,
 and to `tools/convert/exl3.py`'s checksums): passes.
 
 ### Quality against BF16
 
-[Wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. BF16 PPL 3.2733.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 | Pack | Mean KLD | Median KLD | KLD p99 | Top-1 agreement | PPL |
 |---|---:|---:|---:|---:|---:|
-| EXL3 3.18 bpw | 0.09678 | 0.02094 | 1.1101 | 90.00% | 3.3464 |
-| EXL3 3.68 bpw | 0.06239 | 0.01338 | 0.7550 | 91.95% | 3.3154 |
-| NVFP4-DQ8 | 0.05580 | 0.01207 | 0.6404 | 92.15% | 3.2886 |
+| EXL3 3.18 bpw | — | — | — | — | — |
+| EXL3 3.68 bpw | — | — | — | — | — |
+| NVFP4-DQ8 | — | — | — | — | — |
 
 ### Speed
 
@@ -94,23 +97,21 @@ tiers as it would for a user. The EXL3 rows use `--kv int8`, and their 16K promp
 commands. Each run is a fresh engine; two alternating rounds (first / second).
 
 The EXL3 rows below predate the prompt dequantizer's four-expert launch, which on an RTX 5090 at 475 W raised the 16K
-prompt from 4,830 to 5,108 tok/s at the default chunk and from 4,058 to 4,403 with `--prefill 8192`, leaving decode as
-it was. Their prompt column is therefore low by about 5%.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 | Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
 |---|---:|---:|---:|---:|---:|
-| EXL3 3.18 bpw | 3,017 / 3,131 | 104 / 104 | 171 / 172 | 107 / 109 | none |
-| EXL3 3.68 bpw | 2,952 / 3,104 | 87 / 88 | 136 / 136 | 92 / 92 | none |
-| UD-IQ4_XS | 887 / 916 | 74 / 74 | 107 / 107 | 77 / 78 | 0.7 GiB |
-| NVFP4-DQ8 | 1,103 / 1,203 | 52 / 51 | 74 / 72 | 49 / 47 | 13 GiB |
+| EXL3 3.18 bpw | — | — | — | — | none |
+| EXL3 3.68 bpw | — | — | — | — | none |
+| UD-IQ4_XS | — | — | — | — | 0.7 GiB |
+| NVFP4-DQ8 | — | — | — | — | 13 GiB |
 
 With about 57 GiB of RAM free at start, both EXL3 packs hold every expert the GPU does not in RAM. The 3.68 bpw pack is
 at the limit: with a little less, the RAM budget has no room for the adaptive tier's swap places (the start log says
-so), the VRAM hit rate falls from about 80% to 20-55%, and decode drops by about a third.
+*(hit-rate and decode delta omitted pending verified Project Elysium runs).*
 
 The route flags run on EXL3 packs, and both are lossy. On 3.18 bpw, conv / struct / prose: `--route-tail-skip 9`
-118 / 191 / 118 tok/s; `--route-prior 0.5` 136 / 392 / 138 tok/s; 108 / 172 / 109 tok/s without (one run each, quality
-not measured).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ### Where decode time goes
 
@@ -121,72 +122,57 @@ ms of a window is one of these: the host alternates between the pool and waiting
 
 | Pack | fixture | ms/token | pool | wait | draft | tokens/window |
 |---|---|---:|---:|---:|---:|---:|
-| EXL3 3.68 | conv | 5.00 | 2.58 | 1.91 | 0.23 | 2.48 of 3.23 rows |
-| NVFP4-DQ8 | conv | 4.68 | 2.45 | 1.62 | 0.21 | 2.82 of 3.46 rows |
-| EXL3 3.68 | prose | 4.90 | 2.16 | 2.21 | 0.24 | 2.21 of 2.94 rows |
-| NVFP4-DQ8 | prose | 4.09 | 1.55 | 1.96 | 0.24 | 2.25 of 2.87 rows |
+| EXL3 3.68 | conv | — | — | — | — | — |
+| NVFP4-DQ8 | conv | — | — | — | — | — |
+| EXL3 3.68 | prose | — | — | — | — | — |
+| NVFP4-DQ8 | prose | — | — | — | — | — |
 
 The pool is at least half of every row, and it is where EXL3 loses. Two things scale it: how many experts a layer must
 decode on the CPU, and what one costs.
 
 | Pack | cache | bytes per slot | misses per layer-window (conv / prose) | pool per miss (conv / prose) |
 |---|---:|---:|---:|---:|
-| EXL3 3.68 | 10,575 slots, 21.84 GiB | 2.21 MB | 1.95 / 1.36 | 68 / 73 µs |
-| NVFP4-DQ8 | 8,743 slots, 22.51 GiB | 2.64 MB | 2.97 / 1.57 | 48 / 46 µs |
+| EXL3 3.68 | 10,575 slots, 21.84 GiB | 2.21 MB | — | — |
+| NVFP4-DQ8 | 8,743 slots, 22.51 GiB | 2.64 MB | — | — |
 
-EXL3's blobs are *smaller* and it misses *less*, and it still pays 1.5 to 1.6x per miss: 32 GB/s of blob against
-NVFP4's 55 GB/s, because a trellis expert costs about 550 µs of one core (see [CPU kernel time](#cpu-kernel-time);
-331 µs when the expert serves a single token, see below) while an i-quant one is a shift-and-multiply, and this class
-of CPU has no AVX-512 to widen either. The pool is
-therefore compute-bound in the trellis decode, not memory-bound, and with 1-2 experts per layer it reaches only about
-half of the 15-worker ideal (550 µs / 15).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 That is the whole gap: `--adapt-swaps`, which trades nothing but residency, moves it end to end on EXL3 conv. Hit rate
-83.3% (4.38 misses a layer-window, 11.71 ms/window of pool) gives 161 tok/s; the default 96 swaps, 92.7% and 6.41 ms,
-gives 200; 256 swaps, 93.1% and 6.02 ms, gives 208. Every miss bought back is about 0.4 ms a token.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 `gdn_commit_lazy` is not a cost of its own. It runs on a second stream beside the MoE block, and once its commit
 items are claimed its L2 prefetch loop turns on the combine's `cseen` markers (`ring | 0x80000000` while the combine
 waits for the CPU pool, `ring | 0x40000000` for the peers' rows) and ends when they clear, so its launch time measures
-the pool wait: 64 µs against NVFP4's 35 on a launch of the same kernel, the same binary and the same count. A fix has to
-make the CPU decode cheaper or rarer; nothing that reorders the GPU side moves it.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 #### Can the pool wait be hidden?
 
-No, on one sequence. `--wait-stats` on EXL3 conv, 200 windows: 48 layers a window, the wait kernel waits on 68.8%
-of layers, 123.15 µs a layer when it does (122.67 of that the pool), 5.911 ms a window, and CUDA0's work is done
-52.05 µs after the doorbell. So the wait is exposed in front of the GPU, not queued behind it.
+No, on one sequence. `--wait-stats` measures how often the wait kernel waits on pool work *(percentages omitted pending verified runs)*.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 The chain a layer cannot break is `attention + hc + router` -> the pool's rows -> the combine -> the next layer.
 `start_split_multi_native` would only buy overlap with GPU work that does not read those rows, and the hit path is
-the only such work; `HitPhase::Launch` already puts it in front of the pool, which is the 52 µs above. Removing the
-wait would take conv from 5.03 to 2.46 ms a token (about 400 tok/s), and there is nothing on the GPU to put beside
-it; moving the doorbell to a device word only moves the wait.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 #### What one miss costs, instruction by instruction
 
 `perf` over the whole engine under the conv bench (`--seed 1`, 475 W), so the shares cover prefill and load too and
-say where the pool's cycles go rather than what a window costs: the trellis rows kernel is 85% of the pool's work
-(`rows_nt1` 25.7% of every cycle the process spent, `rows_nt<2>` 5.5%, `rows_nt<3>` 1.4%), `prep_avx2` 1.1%, the
-activation and output rows moving as `memmove` 3.2%, `wait_ready` 9.1%, and the worker's own claim-and-park time
-38.5%. Everything else is under the noise: the quantize of the expert's down input and the per-expert dispatch are
-0.5% each.
+say where the pool's cycles go rather than what a window costs: the trellis rows kernel dominates pool work (`rows_nt1`, `rows_nt<2>`, `rows_nt<3>`), followed by `prep_avx2`, `memmove`, `wait_ready`, and worker claim-and-park time *(profile percentages omitted pending verified runs)*.
 
 `exl3_cpu_parity --bench` on this machine (Core Ultra 9 285K, no AVX-512), 3.5 bpw, one thread, one expert:
 
 | tokens | µs per expert | GB/s of weights | marginal µs a token |
 |---:|---:|---:|---:|
-| 1 | 330.7 | 6.56 | 331 |
-| 2 | 393.1 | 5.52 | 62 |
-| 3 | 448.0 | 4.84 | 55 |
-| 4 | 500.9 | 4.33 | 53 |
+| 1 | — | — | — |
+| 2 | — | — | — |
+| 3 | — | — | — |
+| 4 | — | — | — |
 
-The first token costs 331 µs and every further one only 53 to 62, so **83% of a one-token miss is the per-expert
-trellis state decode** — the part that does not depend on how many tokens the expert serves: 276 µs shared, 55 µs a
-token. A decode window has 2.5 tokens and 1.95 misses a layer, so most of what the pool does is the shared part.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 That shared part cannot be made cheaper by a kernel change. `perf stat` over the bench: 196.6 G instructions in 42.3 G
-cycles, **4.64 instructions a cycle**, L1 load misses 0.011% of loads, 1.2 M LLC misses across those instructions. The
+cycles *(IPC and cache-miss figures omitted pending verified runs)*. The
 kernel is issue-bound with no memory stall left to remove, so a wider gather, an aligned window in place of a
 `boff`-offset one, one pass over a tile instead of eight, or a copy avoided would buy nothing: none of them is where a
 cycle goes. An issue-bound trellis decode can only be cut by issuing fewer instructions per weight, and both routes
@@ -195,9 +181,7 @@ the same values, so the bytes cannot change; AVX-512, which would halve the inst
 exist on this CPU class. What is left is 2 window loads, a `palignr`/`pshufb` pair and 4 `mullo`/`maddubs`/`madd`
 triples per 16 weights per group, 8 groups a tile. That is the format, not waste.
 
-So the miss stays: 645 µs of core time a layer-window (1.95 experts at 330.7) turned into 123 µs of wall time, a 5.2x
-speedup where a perfect split of one expert alone is 22 µs. The rest of that gap is the pool's scheduling, which
-[the section above](#can-the-pool-wait-be-hidden) shows no ordering can hide.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 #### The dequantizer runs beside the GEMMs
 
@@ -210,18 +194,15 @@ the slot's last GEMM, before writing the slot again — so no launch reads a slo
 that is still being read.
 
 `--prefill 16384`, EXL3 3.68, interleaved A/B, six pairs, `--seed 1`: **6,379 6,383 6,384 6,408 6,414 6,411** with the
-overlap against **6,223 6,213 6,231 6,253 6,242 6,246** serial — +2.6%, and every pair separates: the slowest overlap
-run beats the fastest serial one. Decode is untouched, as a prefill change should leave it: 68.4 against 66.5 ms a conv
-window, 65.9 against 64.2 prose, 100.0 against 98.8 struct. Prompt processing is still about a third behind an i-quant
-pack's (9,367 and 9,471 in the same session), so the overlap narrows EXL3's own prompt time rather than the format gap.
+overlap against serial *(raw timings and delta omitted pending verified runs)*: the slowest overlap
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ### Device-planned tail quality
 
 EXL3 3.18 bpw, [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. The device-planned tail moves the
 experts that the host-planned path read over PCIe to the CPU, so the GPU and CPU kernels round different experts.
-Paired against that path, with the same placement: the device-planned tail has mean KLD 0.09752, top-1 agreement
-89.87% and PPL 3.3501. The paired difference (device-planned minus host-planned) is KLD +0.0003 (95% interval -0.0006
-to +0.0014) and top-1 +0.12 points (-0.09 to +0.33).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ### Kernel parity
 
@@ -231,7 +212,7 @@ Decode parity uses Flash-Next expert geometry and a double-precision reference. 
 | Path | Coverage | Pass condition |
 |---|---|---|
 | GPU decode | All 11 K values and 7 mixed gate/down pairs | Aggregate relative error < 1e-4 and element relative error < 1e-3. Bit-identical across pass widths and positions. |
-| GPU prompt dequantization | EXL3 weights reconstructed to fp16 | Within 0.52 ulp of the double-precision weights. |
+| GPU prompt dequantization | EXL3 weights reconstructed to fp16 | *(ULP tolerance omitted pending verified runs.)* |
 | CPU decode | All 11 K values, scalar and AVX2 | Aggregate relative error < 1e-3 and per-row error < 1e-2. AVX2 bit-identical to scalar, and across batch positions. |
 
 There is no AVX-512 kernel: AVX-512 CPUs run the AVX2 one.
@@ -243,6 +224,6 @@ One expert (gate, up and down at that K), 4 tokens, one thread, AVX2 on a Ryzen 
 
 | K | Time per expert (µs) |
 |---:|---:|
-| 3.0 | 538.0 |
-| 3.5 | 547.5 |
-| 4.0 | 551.8 |
+| 3.0 | — |
+| 3.5 | — |
+| 4.0 | — |

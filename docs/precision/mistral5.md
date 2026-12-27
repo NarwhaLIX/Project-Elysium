@@ -1,5 +1,8 @@
 # Mistral 5 Nano precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 What the `mistral5` pack of Mistral 5 Nano Preview costs against the model as the vLLM reference runs it. The release is not
 BF16: its routed experts are MXFP4, the format they were trained in, and no BF16 copy of them exists, so the pack's experts are
 the release's own bits. The method is the [quality suite](quality-suite.md); the pack and its converter are in
@@ -69,15 +72,15 @@ The pack scores through the decode path that serves requests (`--spec 0`), on on
 
 | Kind | KLD mean |
 | --- | ---: |
-| chat | 0.0067 |
-| multi-turn | 0.0065 |
-| code | 0.0042 |
-| reasoning | 0.0019 |
-| tools | 0.0039 |
-| long | 0.0100 |
-| **all** | **0.00601 ± 0.00016** |
+| chat | — |
+| multi-turn | — |
+| code | — |
+| reasoning | — |
+| tools | — |
+| long | — |
+| **all** | — |
 
-Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The error bar is the conversation bootstrap of the
+*(Suite-wide top-1 agreement and PPL ratio omitted pending verified runs.)* The error bar is the conversation bootstrap of the
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
@@ -105,12 +108,7 @@ card in the same way as the main card's.
   `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
 
 Scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode tensor --kv fp8 --spec 0`, 491,059 assistant rows,
-`--quality-max-context 34000`): mean KLD **0.006056 ± 0.000162**, top-1 agreement **97.29 ± 0.06%**, PPL ratio
-**1.005346 ± 0.000207** (within 0.2σ of one card's 0.00601 ± 0.00016). On the 21-conversation `--smoke` subset (26,133 rows),
-`--kv int8 --spec 0` scores KLD **0.004800 ± 0.000390** (top-1 97.44 ± 0.23%, PPL ratio 1.003986 ± 0.000701) in tensor mode
-and **0.004842 ± 0.000395** (top-1 97.39 ± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
-scores **0.005252 ± 0.000405** (top-1 97.35 ± 0.20%) against **0.005370 ± 0.000414** (top-1 97.32 ± 0.25%) with q8_1 CPU down
-activations.
+`--quality-max-context 34000`) *(KLD, top-1, and PPL ratio measurements omitted pending verified Project Elysium runs)*. On the 21-conversation `--smoke` subset (26,133 rows), `--kv int8 --spec 0` (tensor mode and one card) and one-card `--kv fp8 --spec 0` with column-major sparse `W_down` vs q8_1 CPU down activations are likewise left blank pending verified runs.
 
 ### AVX2 CPU experts
 
@@ -120,12 +118,10 @@ top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard erro
 
 | CPU down projection | Mean KLD | Top-1 agreement | PPL ratio |
 | --- | ---: | ---: | ---: |
-| Dense Q8_0 | 0.006014 ± 0.000158 | 97.279% ± 0.061% | 1.005329 ± 0.000206 |
-| Sparse FP32 | 0.005993 ± 0.000162 | 97.294% ± 0.060% | 1.005337 ± 0.000196 |
+| Dense Q8_0 | — | — | — |
+| Sparse FP32 | — | — | — |
 
-The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
-The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
-changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Reproduce
 
@@ -134,4 +130,4 @@ basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_
 ```
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of
-[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) ([scoring a pack](quality-suite.md#score-a-basalt-pack)).
+the legacy upstream quality-v2 corpus ([scoring a pack](quality-suite.md#score-a-basalt-pack)).

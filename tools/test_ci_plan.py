@@ -479,7 +479,7 @@ def test_repo_every_cmake_referenced_path_under_src_models_is_a_file_or_folder_t
 
 
 @pytest.mark.parametrize("path", [
-    "assets/basalt-lockup-light.png",       # read by the hy4flash and inkling2 vision CPU tests
+    "tests/data/vision/alpha_fixture.png",  # read by the hy4flash and inkling2 vision CPU tests
     "tools/check_model_layering.sh",        # run by the model_layering test
 ])
 def test_repo_a_file_cmake_names_under_assets_and_tools_builds(repo_own, path):
@@ -488,7 +488,7 @@ def test_repo_a_file_cmake_names_under_assets_and_tools_builds(repo_own, path):
 
 
 def test_repo_the_lockup_image_belongs_to_the_models_whose_tests_read_it(repo_own):
-    plan = cp.classify(["assets/basalt-lockup-light.png"], repo_own)
+    plan = cp.classify(["tests/data/vision/alpha_fixture.png"], repo_own)
     assert plan.models == {"hy4flash", "inkling2"} and not plan.shared
 
 
@@ -508,7 +508,7 @@ def test_repo_python_under_tools_stays_exempt_though_cmake_names_it(repo_own):
         assert not (plan.shared or plan.models or plan.everything), path
 
 
-@pytest.mark.parametrize("path", ["docs/configuration/index.md", "docs/assets/basalt-format.png", "serve/service.py",
+@pytest.mark.parametrize("path", ["docs/configuration/index.md", "docs/configuration/basalt_config.schema.json", "serve/service.py",
                                   "pyproject.toml", "uv.lock", "README.md"])
 def test_repo_docs_and_server_files_tests_read_stay_no_build(repo_own, path):
     plan = cp.classify([path], repo_own)

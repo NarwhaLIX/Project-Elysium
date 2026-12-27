@@ -1,5 +1,8 @@
 # Quality suite
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 The quality suite is how Basalt measures the quality of a model's weights, kernels and options: mean KLD, top-1 agreement and
 the PPL ratio against a stored BF16 reference, on chat conversations, through the same decode path that serves requests. Its scripts
 are in `tools/quality_suite/`. The KLD numbers on some model pages come from [wikitext KLD](quality.md#wikitext-kld).

@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B
 
+> [!NOTE]
+> **Elysium Support (`qwen4exp` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/qwen4exp/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting pure-FP32 GDN prefill default (`prefill/gdn.cpp`) and `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) plus shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
 widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
@@ -9,8 +12,8 @@ widths. Runs on one Blackwell GPU with the same command as any model: `basalt se
 One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
 and RadixArk's DFlash 2 drafter:
 
-- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
-- For cards with room for it (a 96 GB card holds every expert): `Qwen4-35B-A3B-MXFP8.basalt` in the same repository, MXFP8 experts and Q8_0 dense projections, closer to BF16 (KLD 0.0390 against 0.0711) and slower ([precision](../precision/qwen4-35b-a3b.md#8-bit-packs-on-one-ruler)).
+- Source: supply a local `.basalt` pack built from the official checkpoint; no external prebuilt pack URL is bundled here.
+- Legacy upstream Basalt measurement omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
@@ -28,7 +31,7 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) directly from BF16 — reaching quality comparable to or better than `NVFP4` at 4.00 bpw while keeping the 6–16 GB tiers close in fidelity at a smaller VRAM footprint — and retain the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) (`v3` 5-tier lineup, [precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) directly from BF16 — reaching quality comparable to or better than `NVFP4` at 4.00 bpw while keeping the 6–16 GB tiers close in fidelity at a smaller VRAM footprint — and retain the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Built locally (`v3` 5-tier lineup, [precision](../precision/qwen4-35b-a3b.md#stq-packs)):
 
 | Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
 |---|---:|---:|---:|---|
@@ -69,7 +72,7 @@ The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/
 to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
 the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
 `--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
-answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
+*(Third-party benchmark comparison numbers for the thinking-block option are omitted pending verified Project Elysium runs.)*
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
@@ -149,12 +152,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
-13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,
-the worker assigned it layers 20–39 and read the same prompt at 24,067 tok/s. Median time to first content fell
-from 39.27 to 21.75 s across three paired runs at the same 524,288-token capacity. GPU order, expert placement,
-n-gram residency and drafting settings changed together. In a separate native decode comparison, conversation and
-structured output gained 4.0% and 15.2%, while prose lost 2.6%.
-[Both configurations, per-run measurements and reproduction steps](https://github.com/jemo19/basalt/tree/5ecca56057ccebaf23d373755b5a5ff0f76513e1)
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ### Direct n-gram row cache
 
@@ -220,53 +218,24 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 ## Speed
 
-Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,
-and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
-a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
-suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
-FP4 products.
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-Even for one greedy request, changing which experts fit in VRAM can change the text. The CPU and GPU round differently,
-so moving a selected expert can change which token wins. For [quality comparisons](../precision/quality.md), keep the
-same expert profile and `--expert-cache` size and use `--adapt-swaps 0` on a single card. With experts spilled, a wide
-batch can also run an expert on the card that would run on the CPU alone ([continuous batching](../architecture/continuous.md)).
-
-RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
-Decode, tok/s:
-
-| Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card and beside a peer) |
-| --- | ---: | ---: | ---: |
-| Conversation | 313 | 392 | 445 |
-| Structured output | 313 | 529 | 1,080 |
-| Prose | 313 | 346 | 369 |
-
-Prompt read, tok/s (one request through the server, the second of two):
-
-| Prompt | tok/s |
-| --- | ---: |
-| 16K tokens | 32,715 |
-| 32K tokens | 31,173 |
-
-Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-context 16384`), aggregate tok/s while all run:
-
-| Requests | 1 | 4 | 8 | 32 |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
 
 ### KV cache formats
 
-`--kv nvfp4` (E2M1 codes, an E4M3 scale per 16 values, Hadamard-rotated) runs on the tensor-core attention for verify and batch windows, so it takes batch windows and all 64 slots (`tools/batch_identity.py` holds at 2, 16 and 64 slots). It is opt-in: about +0.004 to +0.008 KLD against int8 on quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#kv-cache)). RTX 5090, Qwen4-35B-A3B NVFP4 pack, tok/s as int8 then NVFP4:
+`--kv nvfp4` (E2M1 codes, an E4M3 scale per 16 values, Hadamard-rotated) runs on the tensor-core attention for verify and batch windows and supports up to 64 slots (`tools/batch_identity.py`). It is opt-in (see [legacy precision notes](../precision/qwen4-35b-a3b.md#kv-cache)). Measured Project Elysium comparisons are pending ([Benchmarks](../elysium/benchmarks.md)):
 
-| Test | int8 | nvfp4 |
-| --- | ---: | ---: |
-| Conversation | 494 | 540 |
-| Structured output | 1,157 | 1,177 |
-| Prose | 407 | 403 |
-| C=1 / 4 / 16 / 32 concurrent | 918 / 2,151 / 4,311 / 5,220 | 972 / 2,207 / 4,315 / 5,291 |
-| C=64, steady / whole run | 5,222 / 4,155 | 5,198 / 4,934 |
-| Deep decode, 128K / 500K / 1M | 387 / 383 / 288 | 422 / 377 / 291 |
-| Cold prompt read, 128K / 500K / 1M | 29.6K / 23.2K / 18.1K | 31.6K / 24.9K / 19.4K |
+| Test | `int8` | `nvfp4` |
+| --- | :---: | :---: |
+| Conversation | — | — |
+| Structured output | — | — |
+| Prose | — | — |
+| Deep decode (`128K` / `500K` / `1M`) | — | — |
+| Cold prompt read (`128K` / `500K` / `1M`) | — | — |
 
-The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
-
-`--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.

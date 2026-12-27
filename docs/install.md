@@ -1,66 +1,72 @@
-# Install Basalt from a release
+# Build and Run Project Elysium from Source
 
-This walkthrough uses one Blackwell GPU and an x64 computer. For an Arm64 computer use the [Arm64 guide](arm64.md).
-Use a terminal on Linux or PowerShell on Windows. Run one command at a time and stop at the first error.
+Project Elysium currently builds from source; prebuilt upstream Basalt release downloads and third-party Hugging Face `.basalt` pack links have been removed. This walkthrough covers a single NVIDIA Blackwell GPU on Linux or Windows x64. For Arm64 (`sm_121`, DGX Spark / RTX Spark), see the [Arm64 guide](arm64.md). For full requirements and all Elysium flags, see [Building & CLI](elysium/building-and-cli.md).
 
-## 1. Check your computer
+## 1. Check prerequisites
 
-Run `nvidia-smi`. If it cannot see your card, install or update the NVIDIA driver first. Check the GPU, driver,
-CUDA 13 runtime libraries and operating system against the [platform requirements](platforms.md).
-The CUDA version in the driver report alone does not tell you whether cuBLAS is installed.
+- Run `nvidia-smi` and verify a Blackwell GPU (`sm_120` or `sm_121`) with driver branch **`580`** or newer (`data/min-driver.txt`).
+- Install **CUDA Toolkit `>= 13.0`** (including cuBLAS runtime libraries).
+- Install a C++20 compiler: **GCC `>= 13`** (Linux) or **MSVC `>= 19.44`** / Visual Studio 2022 `17.14+` (Windows).
+- Install **CMake `>= 3.24`** (`>= 3.30` for presets) and **Ninja** (or Visual Studio generator on Windows).
+- Install **[uv](https://docs.astral.sh/uv/getting-started/installation/)** for Python `>= 3.12, < 3.15` (`pyproject.toml` / `uv.lock`).
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), reopen the terminal and run `uv --version`.
-The release contains a compiled engine. You can skip the compiler and CMake steps.
+Platform details are in [Platforms](platforms.md).
 
-## 2. Extract the engine
+## 2. Configure and build
 
-Open [Releases](https://github.com/jesdga95/basalt/releases/latest) and expand **Assets**. Choose the archive
-whose name contains `windows-x64` or `linux-x64` for your system. Skip the source code downloads.
-Use **Extract All** on Windows or your archive manager on Linux. Open a terminal in the extracted folder
-where you see `bin`, `serve`, `pyproject.toml` and `uv.lock` together (v0.8.0 onward).
+From the repository root:
 
-Run `uv sync` there. This creates a private Python environment in `.venv`. Leave it in place.
-Check the installation before downloading a model.
+```sh
+# Option A: preset workflow (builds bin/ and .venv/)
+cmake --workflow --preset release
+
+# Option B: explicit Ninja build with tests enabled
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
+cmake --build build -j
+```
+
+To build only a subset of model adapters, pass `-DBASALT_MODELS=qwen35moe` (or a semicolon-separated list from `cmake/models.cmake`).
+
+> [!NOTE]
+> On `int/e2b @ 18d0aee`, unmerged Linux CI fix `6f9e967` sits on `main` — avoid `-DWERROR=ON` on Linux GCC 13 until `6f9e967` is merged (see [What We Did](elysium/what-we-did.md#unmerged-ci-fix-on-main-6f9e967)).
+
+Sync the Python runtime environment (if not created by the preset) and run `doctor`:
+
+```sh
+uv sync
+```
 
 | System | Command |
-| --- | --- |
+| :--- | :--- |
 | Windows | `.\bin\basalt.exe doctor` |
 | Linux | `./bin/basalt doctor` |
 
-Resolve any failed check first. If Windows reports a missing cuBLAS DLL, check that the CUDA 13 library folder
-is on PATH and reopen PowerShell after changing it.
+Resolve any failed check before loading a model (on Windows, ensure the CUDA 13 library directory is on `PATH`).
 
-## 3. Load one model
+## 3. Load a local model
 
-Check free disk space against the [pack size](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/main).
-In the same folder, run the download command below. It creates the `models` folder.
+Project Elysium accepts two model sources depending on the architecture (see [Adapters & Model Support Matrix](elysium/adapters-and-models.md)):
 
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
+1. **Direct Hugging Face `.safetensors` directory** (`qwen35` / `qwen35moe` only — zero offline conversion).
+2. **Local `.basalt` pack** (all `11` registered architecture IDs; build locally with `tools/convert/convert.py` — see [`.basalt` Model File](model-file.md)).
 
-Create a plain text file named `basalt_config.json` next to `pyproject.toml`. On Windows, show file extensions
-and check that the name does not end in `.txt`. Paste the following into the file and save it.
+Create `basalt_config.json` next to `pyproject.toml`:
 
 ```json
 {
   "version": 2,
-  "models": [{"model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192}],
+  "models": [{"model": "<PATH_TO_MODEL_DIR_OR_BASALT_FILE>", "alias": "local-model", "gpu": 0, "kv": "int8", "max-context": 8192}],
   "server": {"port": 8080}
 }
 ```
 
 | System | Start the server |
-| --- | --- |
+| :--- | :--- |
 | Windows | `.\bin\basalt.exe serve --config basalt_config.json` |
 | Linux | `./bin/basalt serve --config basalt_config.json` |
 
-## 4. Check that it works
+## 4. Verify health and purity
 
-Leave the terminal open. Visit <http://127.0.0.1:8080/health> in a browser. The server can answer before the
-weights are ready. Refresh until `loaded` is true. If the server exits, look for the first error in the terminal.
-For a missing pack, check the filename inside `models` against the path in the JSON file.
+Open <http://127.0.0.1:8080/health> in a browser and wait until `loaded` is `true`. Check the purity fields (`lossless_certified` and `active_lossy_flags`); see [Verification & CI](elysium/verification-and-ci.md#6-runtime-fail-closed-health-purity-badge).
 
-Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8080/v1` and model to `qwen4`.
-Or send the [sample request](../README.md#quick-start) from a second terminal. Stop the server with Ctrl+C
-in the first terminal. Next time, reopen the same folder and run only the start command in step 3.
+Point any OpenAI-compatible client to `http://127.0.0.1:8080/v1` with model `local-model`, or stop the server with `Ctrl+C`.

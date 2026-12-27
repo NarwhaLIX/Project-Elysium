@@ -1,29 +1,13 @@
-# What is Basalt
+# About Project Elysium
 
-Basalt is a local inference engine for large language models. It runs mixture-of-experts and dense models on NVIDIA
-Blackwell GPUs (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark (Arm64,
-sm_121). What does not fit in VRAM, the experts of a mixture-of-experts model, lives in system RAM, and more GPUs can help
-as peers or a layer split. The server speaks the OpenAI and Anthropic APIs and comes with a [web console](console.md): live numbers, a
-request monitor, a benchmark, and a chat with Salty, the assistant that reads the running server and these docs.
+Project Elysium is a Blackwell-focused, lossless-first local inference engine for large language models. It targets single NVIDIA Blackwell GPUs (`sm_120` on Linux and Windows x64, `sm_121` integrated Blackwell on Arm64) with optional Ada/Ampere peer cards for MoE experts, speaks the OpenAI and Anthropic APIs, and ships a [web console](console.md) with a fail-closed runtime purity badge (`/health`).
 
-Each model is one `.basalt` file; [models](models/index.md) lists the ones Basalt runs and what each supports. To start, see
-[running](running.md) and [configuration](configuration/index.md).
+Key Project Elysium additions on `int/e2b @ 18d0aee` include ratcheted lossless-purity and graveyard CI linters, direct zero-conversion multi-shard Hugging Face `.safetensors` loading for `qwen35`/`qwen35moe`, `Ozaki-FP4 (S=3)` and pure-FP32 GDN prefill kernels, single-pass `TreeWY-SpecLA` and position-keyed FP64 `Gumbel-FGS`, `qwen35moe` hybrid VRAM/RAM/SSD `ExpertTier` offloading with `RLS_ExactC_v05` and Belady Shield, multi-shard `DirectFile`/`io_uring` staging, `W6-02b` SSD-only leaf shedding, and a zero-VRAM host-DDR5 MTP-1L drafter.
 
-## Who founded and builds Basalt
+See [Project Elysium Documentation](elysium/index.md), [Adapters & Model Support Matrix](elysium/adapters-and-models.md), and [Verification & CI](elysium/verification-and-ci.md) for full scope and current status.
 
-Basalt was founded by Jesus Gulfo ([@jesdga95](https://github.com/jesdga95)). It is built today by him together with its
-[contributors](https://github.com/jesdga95/basalt/graphs/contributors) and the community: people who send pull requests,
-report issues, and share benchmark runs from their own cards ([community runs](community.md)).
+## What is Basalt
 
-It started from [Strata](https://github.com/Niko1221/Strata)'s code in October 2026, has since been almost entirely rewritten, and
-adapts work from other open projects; the README's Credits and `THIRD_PARTY_LICENSES` name them.
+Project Elysium is built on MIT-licensed **Basalt** (`v0.11.0`, imported at `8799025`), an inference engine founded by Jesús Gulfo (`Copyright (c) 2026 Jesús Gulfo`; see [`LICENSE`](../LICENSE)). Basalt supplies the core C++/CUDA/Python pipework (`namespace basalt::*`, `include/basalt/`, `bin/basalt*`, `.basalt` pack format, serving stack, web console framework, and the upstream model adapters). No endorsement by Basalt is implied.
 
-## Where to find Basalt
-
-- Code and releases: [github.com/jesdga95/basalt](https://github.com/jesdga95/basalt)
-- Website: [basaltllm.com](https://basaltllm.com)
-- Discord: [discord.gg/HMakYWw9G6](https://discord.gg/HMakYWw9G6)
-- Contributing: [CONTRIBUTING.md](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md)
-- Sponsoring: [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga), [PayPal](https://paypal.me/jesdga)
-
-Basalt is MIT-licensed.
+Third-party notices (including Strata, Project Maya, ggml/llama.cpp, ExLlamaV3, Infernix, ninfer, ingine-batch, and others) are preserved verbatim in [`THIRD_PARTY_LICENSES`](../THIRD_PARTY_LICENSES). Full attribution details are in [Upstream Attribution & Licensing](elysium/attribution.md).

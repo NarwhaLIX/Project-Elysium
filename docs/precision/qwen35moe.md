@@ -1,5 +1,8 @@
 # Qwen3.6-35B-A3B precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 What the `qwen35moe` model computes in, where it rounds, and how far that is from the BF16 model. The method:
 [how quality is measured](quality-suite.md); the numbers are on the [model's page](qwen36-35b-a3b.md#quality-against-bf16).
 
@@ -37,8 +40,8 @@ add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`):
 
 | Path | Against the double reference | Against the decode path |
 | --- | --- | --- |
-| FP16 activations, tensor cores (decode) | 0.035% | |
-| FP4, two terms (prompt chunks) | 1.5% | 1.5% |
+| FP16 activations, tensor cores (decode) | — |  |
+| FP4, two terms (prompt chunks) | — | — |
 
 The FP4 path is noisier per product than the decode path. The quality suite's conversations are read as prompts of 64 or more rows in a layer,
 so its scores include it.

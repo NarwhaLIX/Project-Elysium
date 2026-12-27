@@ -1,5 +1,8 @@
 # Calibrated NVFP4 packs
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 A BF16 or FP8 checkpoint's routed experts are rounded to NVFP4 by the converter. By default each 16 values take the UE4M3
 scale with the least squared error, chosen from half to four times amax / 6. This needs no data and is deterministic.
 A calibrated pack rounds the same experts against statistics of the inputs those experts see. The format, the byte layout
@@ -62,7 +65,7 @@ two cases:
      because the column loop runs in Python for every matrix.
    - The two routes apply the same rule, but float sums run in a different order. The last bits can then move a near tie
      between two scales' errors, and the error feedback through H's inverse. So a few bytes differ: on a Qwen4-35B-A3B
-     layer, 99.993% of bytes are equal.
+     layer *(byte-equality percentage omitted pending verified runs)*.
 
 The pack records the rule it was built with in `meta.checkpoint.experts.repack`.
 
@@ -74,11 +77,11 @@ the GGUF scored on the same rows. Its experts average about 5.3 bits per weight 
 
 | Experts | n-gram table | KLD mean | Top-1 | chat KLD | multi KLD | code KLD |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Model Optimizer's rule (scale amax / 6) | Q8_0 | 0.1191 | 90.87% | 0.1230 | 0.1488 | 0.0197 |
-| least-squares scales | Q8_0 | 0.1037 | 91.43% | 0.1074 | 0.1288 | 0.0178 |
-| weighted scales | Q8_0 | 0.1016 | 91.56% | 0.1055 | 0.1255 | 0.0171 |
-| weighted scales | IQ4_NL | 0.1029 | 91.56% | 0.1064 | 0.1281 | 0.0176 |
-| error feedback (gate/up layer H, down own H) | IQ4_NL | 0.0966 | 91.86% | 0.0980 | 0.1256 | 0.0157 |
-| unsloth UD-Q4_K_XL | IQ4_NL | 0.0675 | 93.30% | 0.0683 | 0.0881 | 0.0108 |
+| Model Optimizer's rule (scale amax / 6) | Q8_0 | — | — | — | — | — |
+| least-squares scales | Q8_0 | — | — | — | — | — |
+| weighted scales | Q8_0 | — | — | — | — | — |
+| weighted scales | IQ4_NL | — | — | — | — | — |
+| error feedback (gate/up layer H, down own H) | IQ4_NL | — | — | — | — | — |
+| unsloth UD-Q4_K_XL | IQ4_NL | — | — | — | — | — |
 
-Paired against the first row, error feedback lowers KLD by 0.0225 ± 0.0013 and raises top-1 by 0.99 ± 0.08 points.
+*(Paired KLD and top-1 error-feedback deltas omitted pending verified runs.)*

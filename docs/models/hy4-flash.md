@@ -1,5 +1,8 @@
 # Hy4-flash
 
+> [!NOTE]
+> **Elysium Support (`hy4flash` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/hy4flash/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) and shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `basalt serve PACK`. What it supports next
 to the others: [models](index.md). Rounding and quality: [precision](../precision/hy4-flash.md).
 
@@ -15,8 +18,7 @@ projector and the DFly2 drafter:
 - Engram table: E4M3 codes, one byte per value, rounded once from BF16 (63.4 GB). It stays in the file and is read by row.
 - Vision projector (BF16, 1.0 GB) and the drafter (BF16 in the file, 1.7 GB), whole.
 
-Download it from [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)
-(`hf download jesdga/Hy4-flash-Basalt Hy4-flash-NVFP4.basalt --local-dir models`), or build the same file yourself:
+Build it locally, or build the same file yourself:
 [model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
 ([model file](../model-file/hy4-flash.md#hy4-flash-test-pack)).
 
@@ -29,10 +31,10 @@ drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant
 
 | Pack | Sensitive 25L / Other 16L | Disk | RAM loaded (+ ~7.2 GiB GPU) | System RAM |
 |---|---|---:|---:|---|
-| [25L-Q6_K / 16L-NVFP4](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt) | Q6_K / NVFP4 | 169.6 GiB | 100.0 GiB (107.2 tot.) | 192 GB (128 GB tight) |
-| [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
-| Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
-| [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+| 25L-Q6_K / 16L-NVFP4 | Q6_K / NVFP4 | 169.6 GiB | 100.0 GiB (107.2 tot.) | 192 GB (128 GB tight) |
+| 25L-Q5_K / 16L-Q4_K-Q5_K | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
+| Official Hy4-flash-NVFP4 | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
+| 25L-Q4_K / 16L-Q3_K | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
 
 ## Architecture
 
@@ -118,8 +120,7 @@ refused with the modes it runs.
 - With a peer, each chunk's experts split between the cards: the peer computes its own and the RAM experts its
   link prices lower.
 - The indexer scores every pooled key for every row, so its cost grows with the context. At 1,015,207 tokens with `--kv fp8`
-  the prompt read in 486 s (2,090 tok/s, both cards at their default power limits) and a needle at 50 % was found. Needles at
-  10, 50 and 90 % of a 253,410-token prompt were found with either cache format.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Drafting
 
@@ -188,9 +189,12 @@ different tier size can change the text ([precision](../precision/hy4-flash.md#e
 
 ## Speed
 
-Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, the published pack:
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-| | Result |
-| --- | --- |
-| Decode: conversation, struct, prose | 92.2, 171.5, 83.8 tok/s |
-| Prompt read | 3,454 tok/s |
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
+

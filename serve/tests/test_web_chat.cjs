@@ -39,7 +39,7 @@ assert.ok(r("- **b** item").includes("<li><strong>b</strong> item</li>"));
 /* ---- Salty: the system prompt, the tools and the loop ---- */
 const root = path.join(__dirname, "..", "..");
 assert.ok(!fs.existsSync(path.join(root, "serve", "web", "chat-primer.md")), "the static primer is gone");
-assert.ok(SALTY_PROMPT.length <= 1500 && /^You are Salty/.test(SALTY_PROMPT) && !/short for|Basalty/i.test(SALTY_PROMPT), `prompt is ${SALTY_PROMPT.length} chars`);
+assert.ok(SALTY_PROMPT.length <= 1500 && /^You are the assistant/.test(SALTY_PROMPT) && !/Salty|Basalt/i.test(SALTY_PROMPT), `prompt is ${SALTY_PROMPT.length} chars`);
 assert.deepEqual(SALTY_TOOLS.map(t => t.function.name), ["live_state", "search_docs", "read_doc", "suggest_config"]);
 assert.ok(SALTY_TOOLS.every(t => t.type === "function" && t.function.parameters.type === "object"));
 assert.deepEqual(SALTY_TOOLS[2].function.parameters.required, ["path"]);

@@ -131,7 +131,7 @@ or free VRAM. A larger `--kv-pool` floor reserves space up front at the cost of 
 Each request ends with one `done` line:
 
 ```
-[server] s1 done  pp=96/89c 0.1s  tg=1720 119.6t/s acc=65% dl=2.9  ttft=0.1s  end=stop  hit=89.7%  pcie=39.3%
+[server] s1 done  pp=<prompt>/<cached>c <dur>s  tg=<tok> <tps>t/s acc=<acc>% dl=<dl>  ttft=<ttft>s  end=stop  hit=<hit>%  pcie=<pcie>%
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
@@ -169,7 +169,7 @@ view, not a transaction across all engine and router state; `/metrics`, `/slots`
 for external clients. Each SSE endpoint permits up to eight concurrent clients. The Logs tab receives live console
 lines from `/api/logs/stream`, reconnects from its last cursor, and reports server restarts or lines lost from the
 bounded buffer. Both log endpoints require the API key when one is configured; the page sends it in the Authorization
-header. The chat, Salty, the Benchmark, the Share card and the Requests page are on [the web console](console.md). The top of
+header. The chat, the console assistant, the Benchmark, the Share card and the Requests page are on [the web console](console.md). The top of
 the page always shows:
 
 
@@ -200,7 +200,7 @@ Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|sta
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
   uptime.
 - Logs: the console lines, all or warnings only. The engine's long cache lines are shown short (`cache: restored 187k tokens in
-  912 ms`); the log and `/api/logs` keep the raw line. The footer always shows the newest line and the request and token totals.
+  <duration>`); the log and `/api/logs` keep the raw line. The footer always shows the newest line and the request and token totals.
 
 The engine's own figures, which the server asks for with `STATS` once the engine is ready:
 
@@ -238,7 +238,7 @@ the model controls (`/load`, `/unload`, `/sleep`, `/wake`, `/v1/load`, `/v1/unlo
 `/v1/vram`, `/v1/trace`, `/v1/cache/clear`, `/api/pricing`, `/api/totals-reset`). `--port` serves everything else: `/v1/*`, the Anthropic
 paths, Kobold, the tokenizer routes, `/metrics`, `/props`, `/slots`. Each answers 404 for the other's routes;
 `/health` and `/api/health` answer on both. `--api-key` guards both as on one port: the page loads without it, its data
-needs it. The chat, Salty and the Benchmark call `--port` at the host the browser opened the page by (or at `--host` when
+needs it. The chat, the console assistant and the Benchmark call `--port` at the host the browser opened the page by (or at `--host` when
 that is one address other than `--web-host`), and the API port lets the page in through CORS without a `--cors-origin`.
 `--open` opens the page's port. A port in use stops the start, naming its flag, and so do `--web-port` equal to `--port`
 and `--web-host` without `--web-port`.
@@ -247,10 +247,7 @@ and `--web-host` without `--web-port`.
 
 The tier `--conversation-cache-mib` parks conversations in is ordinary host memory, and left alone the OS compresses it to swap the
 moment the machine needs room: the resident expert copy is page-locked through the driver and the checkpoint pool is page-locked for
-its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
-220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
-switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
-and the audio daemons faulting beside it. By default, parked K/V is page-locked for as long as it stays parked, up to the tier's own size less
+its device copies, so parked K/V was the one large host region here that reclaim was free to take. When a large host region is swapped out under memory pressure, conversation switches trigger major page faults until restored. By default, parked K/V is page-locked for as long as it stays parked, up to the tier's own size less
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked

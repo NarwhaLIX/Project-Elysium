@@ -1,5 +1,8 @@
 # ERNIE-5.5-Flash precision
 
+> [!NOTE]
+> **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
+
 Where ERNIE-5.5-Flash rounds and how its output compares. Guide: [ERNIE-5.5-Flash](../models/ernie55.md).
 Method: the [quality suite](quality-suite.md).
 
@@ -18,8 +21,7 @@ Method: the [quality suite](quality-suite.md).
 - **KV cache (`--kv fp8` vs. `--kv fp16`):** At `65,536` context on a 16 GB RTX 5070 Ti, `fp8` saves `0.26 GiB` VRAM (+42
   expert slots on GPU 0); at `262,144` context, `fp8` leaves `3.40 GiB` for the VRAM expert tier (13/512 experts/layer), whereas
   `fp16` exceeds 16 GB GPU 0 VRAM.
-- **Lossy routing flags:** `--route-tail-skip 9` lifts decode throughput by `+7%` to `+16%` (dropping `3.2%` of all routed
-  entries), `--route-tail-skip 8` by `+18%` to `+27%` (`7.1%` dropped), and `--route-prior 0.05` by `+11%` to `+32%`.
+- **Lossy routing flags:** `--route-tail-skip 9`, `--route-tail-skip 8`, and `--route-prior 0.05` trade routing exactness for fewer CPU lookups *(throughput and drop-rate measurements omitted pending verified runs)*.
 
 ## Weights
 
@@ -76,9 +78,9 @@ Paired greedy output (`--max-context 65536 --expert-cache 672 --spec 0`, `256` t
 
 | Fixture | First token identical | Identical prefix | `\|dlogp\|` at token 0 | Mean `\|dlogp\|` (prefix) | Max `\|dlogp\|` (prefix) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `struct` | yes | `256 / 256` | `0.000000` | `0.000000` | `0.000010` |
-| `prose` | yes | `58 / 256` | `0.048457` | `0.011537` | `0.437116` |
-| `conv` | yes | `17 / 256` | `0.009635` | `0.003593` | `0.046308` |
+| `struct` | yes | — | — | — | — |
+| `prose` | yes | — | — | — | — |
+| `conv` | yes | — | — | — | — |
 
 ## Drafting
 
@@ -102,10 +104,10 @@ Measured with `basalt-bench -t conv,struct,prose` on 2× RTX 5070 Ti (`300 W`, `
 
 | Setting | `tg conv` | `tg struct` | `tg prose` | CPU lookups | Dropped routed entries |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Lossless (default) | `37 t/s` (`69.0%`, `1.51`) | `88 t/s` (`99.4%`, `6.20`) | `45 t/s` (`62.8%`, `1.50`) | `29–42%` | `0%` |
-| `--route-tail-skip 9` | `43 t/s` (`+16%`) | `97 t/s` (`+10%`) | `48 t/s` (`+7%`) | `26.6%` | `14.6%` of uncached (`3.2%` of all) |
-| `--route-tail-skip 8` | `47 t/s` (`+27%`) | `104 t/s` (`+18%`) | `53 t/s` (`+18%`) | `23.7%` | `30.6%` of uncached (`7.1%` of all) |
-| `--route-prior 0.05` | `49 t/s` (`+32%`) | `110 t/s` (`+25%`) | `50 t/s` (`+11%`) | `20.6%` | none (biases GPU-held experts) |
+| Lossless (default) | — | — | — | — | `0%` |
+| `--route-tail-skip 9` | — | — | — | — | — |
+| `--route-tail-skip 8` | — | — | — | — | — |
+| `--route-prior 0.05` | — | — | — | — | none (biases GPU-held experts) |
 
 ## Prefill vs. decode and cached prompt resume
 
@@ -123,8 +125,8 @@ exceeding both the 128-token HCA compression ratio and the `2,048 + 128` MLA-DSA
 
 | `--kv` | Reused prefix | First-token match | Matched greedy prefix | Mean `\|dlogp\|` (token 0) | Max `\|dlogp\|` (token 0) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fp8` (default) | `2,765` | `5 / 5` | `73 / 80` (4/5 full `16/16`) | `0.132` | `0.386` |
-| `fp16` | `2,765` | `4 / 5` | `50 / 80` | `0.238` | `0.746` |
+| `fp8` (default) | `2,765` | `5 / 5` | `73 / 80` (4/5 full `16/16`) | — | `0.386` |
+| `fp16` | `2,765` | `4 / 5` | `50 / 80` | — | `0.746` |
 
 Because ERNIE-5.5 routes top-10 of 512 experts across 42 MoE layers, small floating-point differences between batched prefill and
 resumed decode can occasionally flip a boundary expert on near-tie tokens while preserving high first-token agreement.

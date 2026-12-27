@@ -1,5 +1,8 @@
 # Qwen3.8-27B
 
+> [!NOTE]
+> **Elysium Support (`qwen35` dense — Partial Stack):** Shares `src/models/qwen35/` and gets direct HF `.safetensors` dense linears, pure-FP32 GDN default, `TreeWY-SpecLA`, and shared `--serve` features (no MoE offload, `Ozaki-S3` MoE, or `CpuMtpDrafter`). Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+
 A dense model. Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-27b.md).
 
 ## Pack
@@ -16,7 +19,7 @@ DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab
 - The BF16 token embedding stays in page-locked RAM (2.4 GiB); everything else sits on the main card (16.0 GiB with
   the block drafter, 14.0 GiB without a drafter).
 
-Download it from [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) (`hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models`),
+Build it locally,
 or build the same file yourself: [model file](../model-file/qwen38-27b.md). NVIDIA's NVFP4 checkpoint converts with the
 same command; how each compares against BF16: [precision](../precision/qwen38-27b.md#quality-against-bf16).
 
@@ -49,23 +52,18 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   in RAM. A prompt chunk copies each layer's positions in RAM to the card once (one layer's worth of VRAM, kept for the run)
   while the layers before it run, so prompt reads stay close. The output is bitwise the same as with every position on the
   card. With `--kv-resident` below the context the second card does not read prompts ([below](#peer-long-prompts-on-a-second-card)).
-  One RTX 5090 at 400 W on a PCIe 5.0 x8 link (28.8 GB/s measured host to card), `--kv int8`, a 250,038-token prompt
-  (repeating text, which drafts well), 64 to 256 tokens decoded:
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
   | Positions in RAM | Prompt read | Decode, `--spec 0` | Decode, drafted |
   | --- | --- | --- | --- |
-  | none (`--kv-resident 0`) | 4,345 tok/s | 45.4 tok/s | 79.0 tok/s |
-  | 32K | 4,251 tok/s | 14.6 tok/s | |
-  | 64K | 4,212 tok/s | 8.6 tok/s | 15.7 tok/s |
-  | 128K | 4,183 tok/s | 4.7 tok/s | 8.4 tok/s |
-  | 200K | 4,171 tok/s | 3.1 tok/s | |
+  | none (`--kv-resident 0`) | — | — | — |
+  | 32K | — | — |  |
+  | 64K | — | — | — |
+  | 128K | — | — | — |
+  | 200K | — | — |  |
 
   Each position in RAM costs a token 33 KiB of bus reads (`--kv fp16`: 64 KiB; 60K positions at a 120K prompt decode at
-  6.3 tok/s against 59.9). Decode reads them at about 24 GB/s of the link's 28.8, so the link sets the speed.
-  With every position on the card, decode attention fetches each chunk of the cache while the one before it is computed. Decode
-  (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
-  131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
-  identical.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
   cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
   and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
@@ -97,14 +95,13 @@ standard fixture order), mean tok/s and sample standard deviation:
 
 | Fixture | DFlash 2 | UBTree |
 | --- | ---: | ---: |
-| Conversation | 299 ± 22 | 311 ± 7 |
-| Structured | 809 ± 7 | 810 ± 11 |
-| Prose | 216 ± 3 | 226 ± 9 |
+| Conversation | — | 311 ± 7 |
+| Structured | — | 810 ± 11 |
+| Prose | — | — |
 
 Structured throughput is tied within the observed spread. A small reasoning spot check, the first four
 `HuggingFaceH4/MATH-500` test problems (revision `6e4ed1a2`), thinking enabled, greedy, stop at EOS, cap 8,192,
-gave pooled decode throughput of 475 versus 433 tok/s in ABBA runs. Both packs gave the expected four final answers;
-generated lengths differed. This spot check is not a full MATH-500 evaluation.
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 ## Cards
 
@@ -130,11 +127,7 @@ that chunk while the main card reads the next one, and each chunk's KV cells com
 last one or two chunks whole once the second card's recurrent state is back, so decoding, the conversation cache and later
 requests find the session a read on the main card alone leaves: the output is the same to the bit (the second card runs the
 main card's kernels on the same rows). Log lines start with `prompt split:`. Decoding never uses the second card.
-A 64K prefill reads 17% faster than on one card (7,410 against 6,336 tok/s, an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W,
-ABBA); decode is unchanged.
-A prompt read is compute-bound, so a card with less compute than its memory bandwidth suggests reads fewer layers than the bandwidth
-default gives it: on an RTX 5090 with an RTX 5060 Ti, `"gpu-share": "3,1"` (the 5060 Ti reads layers 48 to 63) reads 16K and 64K
-prompts a few percent faster than the default shares (layers 51 to 63).
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 The start line names it (`gpus: peer; RTX 5090 (nvidia-smi 0) main, share ...; RTX 5060 Ti (nvidia-smi 1) peer, share ...`), then
 `prompt split: CUDA1 reads layers 51-63 of prompts over 8192 tokens; N GiB of page-locked hand-off buffers`. The second card holds
@@ -145,7 +138,7 @@ layers.
 
 The line works with everything a read on the main card does: the KV pool's slots (a slot's read runs while the others wait: the line
 reads a whole prompt across the cards, not the canonical grid's chunks beside windows), pictures and video (a picture's rows go through the main card; the text before and after reads across the cards), the conversation cache and
-its checkpoints, the thinking budget. A cancelled request is met within two chunks on either card (0.9 s into a 16K read and 1.4 s into a 40K one, against 0.5 and 0.8 s on one card)
+its checkpoints, the thinking budget. A cancelled request is met within two chunks on either card *(cancellation timings omitted pending verified runs)*
 and the next request finds the state it would find after a cancel on one card.
 
 ## Split: later layers when they do not fit one card
@@ -171,7 +164,7 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
 - **`--kv-resident`** applies on both cards: each keeps the first N positions of its attention layers in VRAM.
 
 What a split costs per window on an RTX 5090 (400 W) with an RTX 5060 Ti (180 W), PCIe x8 without GPU-to-GPU access, conversation,
-cold, three runs each: about 0.37 ms per layer the 5060 Ti runs. ms per window, `--spec 0` / drafted (`--spec 16`):
+*Legacy upstream Basalt measurement prose omitted pending verified Project Elysium runs ([Benchmarks](../elysium/benchmarks.md)).*
 
 | Layers on the 5060 Ti | `--spec 0` | `--spec 16` |
 | --- | ---: | ---: |
@@ -189,19 +182,17 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 
 - `--kv-resident` keeps the MTP drafter's own cache on the card (the block drafter's is a short window).
 - Slots whose windows fit 16 rows together (every slot in plain decoding, two slots of 8-row drafted windows) share one pass through the weights each round, and their block drafters run two blocks a pass; a window that does not fit takes a pass of its own. Prompt reads run per slot.
-- **Idle sleep** (`--idle-sleep`) has no cache to give back first: the driver moves all the GPU state, both cards' on two cards (peer or split), to RAM (one card: 3.8 s down, 1.7 s back; the split: 7.7 s and 3.6 s). The next greedy reply is the same as before the sleep.
+- **Idle sleep** (`--idle-sleep`) has no cache to give back first: the driver moves all the GPU state, both cards' on two cards (peer or split), to RAM *(sleep/wake timings omitted pending verified runs)*. The next greedy reply is the same as before the sleep.
 - A second card either reads long prompts (`peer`) or runs the later layers (`split`), never both; no second-card drafting.
 
 ## Speed
 
-`basalt-bench` on an RTX 5090 at 400 W, `--kv fp16` unless stated, the pack with the block drafter, cold first runs (one card except the last three rows):
+No verified Project Elysium measurements are published yet for this model. Use `bin/basalt-bench` and record results in [Benchmarks](../elysium/benchmarks.md):
 
-| | Result |
-| --- | --- |
-| Prompt read, 4k / 16k / 32k / 64k tokens | 12,735 / 10,850 / 8,751 / 6,201 tok/s |
-| Decode, plain (`--spec 0`, conversation) | 90 tok/s |
-| Decode, drafted (conversation, struct, prose) | 262, 776, 194 tok/s |
-| Decode, 2 / 4 slots, every slot on the same chat, all slots together | 408 / 566 tok/s |
-| Prompt read, 8k / 16k / 32k / 64k, one card, then with an RTX 5060 Ti (180 W) as the prompt split's stage | 12,072 / 10,716 / 8,654 / 6,137, then 13,606 / 12,699 / 10,518 / 7,570 tok/s (+13% / +19% / +22% / +23%) |
-| The same with `--kv int8` | 12,822 / 12,070 / 10,644 / 8,637, then 14,610 / 14,828 / 13,214 / 10,991 tok/s (+14% / +23% / +24% / +27%) |
-| Prompt read, 4k / 16k / 32k / 64k, `--kv int8`, split across the RTX 5090 and an RTX 5060 Ti at layer 56, then 48 ([split](#split-later-layers-when-they-do-not-fit-one-card)) | 12,272 / 13,245 / 11,883 / 9,682, then 9,824 / 13,238 / 12,557 / 10,558 tok/s (a 4k prompt is one chunk: nothing overlaps) |
+| Metric | Result |
+| --- | :---: |
+| Prompt read (`16K` / `32K` / `64K`) | — |
+| Decode (`conv` / `struct` / `prose`) | — |
+| Draft acceptance / avg draft length | — |
+| Active lossy flags (`lossy=none` expected) | — |
+
