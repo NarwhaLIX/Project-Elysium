@@ -27,7 +27,7 @@ To keep upstream C++/CUDA pipework intact, preserve clean attribution, and avoid
 
 The following upstream Basalt branding, fundraising, and community artifacts were removed or replaced for Project Elysium:
 
-- Logo lockups, wordmarks, and donate badges (`assets/`, `docs/assets/`, `docs/img/frontend.webp`)
+- Upstream logo lockups, wordmarks, and donate badges (`assets/basalt-*`, `assets/donate/`, `docs/assets/`, `docs/img/frontend.webp`). Project Elysium's own logo assets now live in `assets/` (`elysium-minimal-horizontal-on-{dark,light}.svg`, `elysium-mark-{dark,light}.svg`).
 - Upstream website, Discord, GitHub Sponsors, Ko-fi, PayPal links, and `.github/FUNDING.yml` / `release-discord.yml`
 - Upstream community benchmark submission corpus (`docs/community/`), release notes (`docs/changelog/`), CI bot docs (`docs/ci/`), upstream release manifest pubkey (`docs/release-manifest.md`), and community hub (`docs/community.md`)
 - Upstream mascot artwork and branding in `serve/web/`, plus third-party Hugging Face pack download links in `README.md` and `docs/`

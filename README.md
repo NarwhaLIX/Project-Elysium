@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/elysium-minimal-horizontal-on-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/elysium-minimal-horizontal-on-light.svg">
+  <img alt="Project Elysium" src="assets/elysium-minimal-horizontal-on-light.svg" width="460">
+</picture>
+
 # Project Elysium
 
 **Project Elysium** is a Blackwell-focused, lossless-first local LLM inference engine built on top of MIT-licensed **Basalt**'s core C++/CUDA pipework, advancing exact arithmetic, zero-conversion `.safetensors` loading, hybrid MoE offloading, speculative decoding, and mechanical purity CI.

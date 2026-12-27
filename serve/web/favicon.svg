@@ -1,16 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <style>
-    .f-hi{fill:#0EA5E9}.f-top-r{fill:#0284C7}.f-c1{fill:#38BDF8}.f-c2{fill:#0EA5E9}.f-lo-l{fill:#075985}.f-lo-r{fill:#0369A1}.f-b1{fill:#0284C7}.f-b2{fill:#0369A1}
+    .e-outer{fill:#5538FF}.e-mid{fill:#1A6BFF}.e-core{fill:#00C8FF}
     @media (prefers-color-scheme: dark){
-      .f-hi{fill:#E0F2FE}.f-top-r{fill:#7DD3FC}.f-c1{fill:#FFFFFF}.f-c2{fill:#BAE6FD}.f-lo-l{fill:#0369A1}.f-lo-r{fill:#0284C7}.f-b1{fill:#0EA5E9}.f-b2{fill:#38BDF8}
+      .e-outer{fill:#6C58FF}.e-mid{fill:#2B8CFF}.e-core{fill:#3FE4FF}
     }
   </style>
-  <polygon class="f-hi" points="32,6 10,32 24,32 32,19"/>
-  <polygon class="f-top-r" points="32,6 32,19 40,32 54,32"/>
-  <polygon class="f-c1" points="32,19 24,32 32,29"/>
-  <polygon class="f-c2" points="32,19 32,29 40,32"/>
-  <polygon class="f-lo-l" points="10,32 32,58 32,45 24,32"/>
-  <polygon class="f-lo-r" points="54,32 40,32 32,45 32,58"/>
-  <polygon class="f-b1" points="24,32 32,29 32,45"/>
-  <polygon class="f-b2" points="40,32 32,45 32,29"/>
+  <g transform="translate(3.1946 10.2159) scale(0.180034)">
+    <path class="e-outer" d="M58 121L58 165.503L142 214L52.613 214L-1.081 121ZM178 214L262 165.503L262 121L321.081 121L267.387 214Z"/>
+    <path class="e-mid" d="M118.165 82.46L95.914 121L144.412 205L67 160.306L67 52.919ZM175.588 205L224.086 121L201.835 82.46L253 52.919L253 160.306Z"/>
+    <path class="e-core" d="M213.694 121L160 214L106.306 121L160 28Z"/>
+  </g>
 </svg>
