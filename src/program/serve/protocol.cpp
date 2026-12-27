@@ -569,10 +569,10 @@ int Runtime::announce() {
         std::printf("INFO commit=%s%s%s%s\n", BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "",
                     l3.empty() ? "" : " cpu_l3=", l3.c_str());
     }
-    if (!o.lossy.empty()) {   // the flags that change the output, for a client that labels what it measures
+    {   // always emit INFO lossy=... (lossy=none when strictly lossless) so /health purity is fail-closed
         std::string flags;
         for (const auto& f : o.lossy) flags += (flags.empty() ? "" : ",") + f.flag;
-        std::printf("INFO lossy=%s\n", flags.c_str());
+        std::printf("INFO lossy=%s\n", flags.empty() ? "none" : flags.c_str());
     }
     // a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on a flag nobody
     // will raise - end the engine with where it was, so the server starts it again instead of the GPU spinning

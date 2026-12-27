@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace basalt::spec {
 namespace {
@@ -216,6 +217,29 @@ int DraftPolicy::window(const float* chance, int n) const {
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
+}
+
+float DraftPolicy::dice_accept_prob(float margin) {
+    if (!(margin > 0.0f)) return 0.5f;
+    if (margin > 20.0f) return 1.0f;
+    return 1.0f / (1.0f + std::exp(-margin));
+}
+
+int DraftPolicy::window_dice(const float* margins, int n) const {
+    if (margins == nullptr || n <= 0) return 1;
+    const int k = std::min(n, kMaxT - 1);
+    std::array<float, kMaxT> probs{};
+    for (int i = 0; i < k; ++i) probs[(size_t) i] = dice_accept_prob(margins[i]);
+    return window(probs.data(), k);
+}
+
+bool DraftPolicy::allow_pre_draw_qmax(float q_max, int k) const {
+    if (max_t_ < 2) return false;
+    const int t = std::clamp(k + 2, 2, max_t_);
+    const double t1 = cost_ms(1);
+    const double dt = cost_ms(t) - cost_ms(t - 1);
+    const double tau = t1 > 0.0 ? std::clamp((dt / t1) * (1.0 + margin_), 0.45, 0.55) : 0.50;
+    return (double) q_max >= tau;
 }
 
 // window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are

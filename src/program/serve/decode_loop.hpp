@@ -83,11 +83,11 @@ Flow Request::decode_loop(B& b) {
                     const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
-                    if (gr.pruned || gr.added) {
+                    if (gr.pruned || gr.added || gr.forced_mask != 0u) {
                         T = gr.n + 1;
-                        from_grammar = true;
+                        if (gr.pruned || gr.added) from_grammar = true;
                         if (!from_sfx) n_neural = gr.kept;
-                        b.note_grammar_draft(gr.pruned, gr.added);
+                        b.note_grammar_draft(gr.pruned, gr.added, gr.forced_mask);
                     }
                 }
             }

@@ -42,7 +42,7 @@ __device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t];
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + x * w[3];
-    return sum / (1.0f + __expf(-sum));
+    return sum / (1.0f + expf(-sum));
 }
 
 template<int MAXT>
@@ -55,7 +55,7 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
     const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
     const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
-    return sum / (1.0f + __expf(-sum));
+    return sum / (1.0f + expf(-sum));
 }
 
 // alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
@@ -83,9 +83,9 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const Weights& weig
         u += __shfl_xor_sync(0xffffffffu, u, o);
         v += __shfl_xor_sync(0xffffffffu, v, o);
     }
-    beta = 1.0f / (1.0f + __expf(-v));
+    beta = 1.0f / (1.0f + expf(-v));
     const float g = u + dt;
-    const float sp = g > 20.0f ? g : log1pf(__expf(g));
+    const float sp = g > 20.0f ? g : log1pf(expf(g));
     alpha = sp * sa;
 }
 
@@ -95,7 +95,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
                                         float ss, float gam, float z) {
     const int value_dim = S * nvl, col = rank * 32 + lane;
     const float scale = rsqrtf(ss / (float) S + a.eps);
-    const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + __expf(-z)) : 1.0f / (1.0f + __expf(-z));
+    const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + expf(-z)) : 1.0f / (1.0f + expf(-z));
     const float yv = oc * scale * gam * act;
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     if (a.y16) a.y16[(size_t) t * value_dim + head * S + col] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
@@ -282,26 +282,26 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
             if (rg == 0) {
                 const int p = a.tree_parent[t];
-                const float gp = p >= 0 ? sm.part[0][p][0] : 0.0f;
-                const float gt = gp + sm.g[t];
-                // The L2 partials are dead here; each consumed value row becomes its update delta.
-                if (lane == 0) sm.part[0][t][0] = gt;
-                const float exp_g = __expf(sm.g[t]);
-                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
+                const float exp_g = expf(sm.g[t]);
                 const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
                 const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
-                float kv_col = exp_gp * kv_base;
-                float o_col = exp_gp * o_base;
+                float kv_col = 0.0f, o_col = 0.0f, suf = 0.0f;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
-                    const float dec = __expf(gp - sm.part[0][u][0]);
+                    const float dec = u == p ? 1.0f : expf(suf);
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
                     const float du = dec * sm.v[u][lane];
                     kv_col = fmaf(kk, du, kv_col);
                     o_col = fmaf(kq, du, o_col);
+                    suf += sm.g[u];
                 }
+                const float exp_gp = p >= 0 ? expf(suf) : 1.0f;
+                kv_col = fmaf(exp_gp, kv_base, kv_col);
+                o_col = fmaf(exp_gp, o_base, o_col);
                 const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
                 sm.v[t][lane] = dt_val;
+                if (a.v_tilde) a.v_tilde[(size_t) t * (S * a.h_v) + gh * S + col] = dt_val;
+                if (a.cum_g && rank == 0 && lane == 0) a.cum_g[(size_t) t * a.h_v + gh] = suf + sm.g[t];
                 o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
                 const float oc = o_col * rsqrtf((float) S);
                 if constexpr (SPLIT) {
@@ -316,8 +316,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
         }
     } else {
+    float cum_g_acc = 0.0f;
     for (int t = 0; t < T; ++t) {
-        const float g = __expf(sm.g[t]);
+        const float g = expf(sm.g[t]);
+        cum_g_acc += sm.g[t];
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
@@ -325,6 +327,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         rec_sync<SUB>();
         const float kv_col = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
         const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
+        if (rg == 0) {
+            if (a.v_tilde) a.v_tilde[(size_t) t * (S * a.h_v) + gh * S + col] = delta;
+            if (a.cum_g && rank == 0 && lane == 0) a.cum_g[(size_t) t * a.h_v + gh] = cum_g_acc;
+        }
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
@@ -486,7 +492,7 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
             v2 = t + 2 < 3 ? h[t + 2] : xs[(t - 1) * S];
         }
         float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xs[t * S] * w[3];
-        return sum / (1.0f + __expf(-sum));
+        return sum / (1.0f + expf(-sum));
     };
     if ((int) blockIdx.x < a.h_k) {   // key head qh's q and k channels
         const int qh = blockIdx.x, cq = qh * S + tid, ck = qk + qh * S + tid;
@@ -604,25 +610,26 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
             __syncthreads();
             if (rg == 0) {
                 const int p = a.tree_parent[t];
-                const float gp = p >= 0 ? sm.gt[p] : 0.0f;
-                const float gtt = gp + sm.g[t];
-                if (lane == 0) sm.gt[t] = gtt;
-                const float exp_g = __expf(sm.g[t]);
-                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
+                const float exp_g = expf(sm.g[t]);
                 const float kv_base = sm.red_kv[0][0][lane] + sm.red_kv[0][1][lane] + sm.red_kv[0][2][lane] + sm.red_kv[0][3][lane];
                 const float o_base = sm.red_o[0][0][lane] + sm.red_o[0][1][lane] + sm.red_o[0][2][lane] + sm.red_o[0][3][lane];
-                float kv_col = exp_gp * kv_base;
-                float o_col = exp_gp * o_base;
+                float kv_col = 0.0f, o_col = 0.0f, suf = 0.0f;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
-                    const float dec = __expf(gp - sm.gt[u]);
+                    const float dec = u == p ? 1.0f : expf(suf);
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
                     const float du = dec * sm.v[u][lane];
                     kv_col = fmaf(kk, du, kv_col);
                     o_col = fmaf(kq, du, o_col);
+                    suf += sm.g[u];
                 }
+                const float exp_gp = p >= 0 ? expf(suf) : 1.0f;
+                kv_col = fmaf(exp_gp, kv_base, kv_col);
+                o_col = fmaf(exp_gp, o_base, o_col);
                 const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
                 sm.v[t][lane] = dt_val;
+                if (a0.v_tilde) a0.v_tilde[(size_t) (r.row0 + t) * value_dim + head * S + col] = dt_val;
+                if (a0.cum_g && rank == 0 && lane == 0) a0.cum_g[(size_t) (r.row0 + t) * a.h_v + gh] = suf + sm.g[t];
                 o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
                 out[(size_t) t * value_dim] = o_col * rsqrtf((float) S);
             }
@@ -632,9 +639,11 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     }
     // the chain: row t's kv partials in red_kv[t & 1], its output partials in red_o[t & 1]; the barrier of row t + 1
     // (or the closing one) publishes row t's output partials, which warp 0 sums before it reaches the next barrier
+    float cum_g_acc = 0.0f;
     for (int t = 0; t < T; ++t) {
         const int u = t & 1;
-        const float g = __expf(sm.g[t]);
+        const float g = expf(sm.g[t]);
+        cum_g_acc += sm.g[t];
         float kv = 0.0f;
 #pragma unroll
         for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], sm.kn[t][rg * RPG + i], kv);
@@ -646,6 +655,10 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
         }
         const float kv_col = sm.red_kv[u][0][lane] + sm.red_kv[u][1][lane] + sm.red_kv[u][2][lane] + sm.red_kv[u][3][lane];
         const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
+        if (rg == 0) {
+            if (a0.v_tilde) a0.v_tilde[(size_t) (r.row0 + t) * value_dim + head * S + col] = delta;
+            if (a0.cum_g && rank == 0 && lane == 0) a0.cum_g[(size_t) (r.row0 + t) * a.h_v + gh] = cum_g_acc;
+        }
         float o = 0.0f;
 #pragma unroll
         for (int i = 0; i < RPG; ++i) {

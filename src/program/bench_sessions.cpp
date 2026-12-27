@@ -197,7 +197,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 return 2;
             }
         }
-        if (eng.info.count("lossy")) {
+        if (eng.info.count("lossy") && eng.info["lossy"] != "none" && !eng.info["lossy"].empty()) {
             lossy = eng.info["lossy"];
             if (o.community) {
                 eng.stop();
@@ -389,7 +389,7 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                     basalt::log::error("basalt-bench", "%s", quality.err.c_str());
                 } else {
                     if (info.empty()) info = eng.info;
-                    if (eng.info.count("lossy")) lossy = eng.info["lossy"];
+                    if (eng.info.count("lossy") && eng.info["lossy"] != "none" && !eng.info["lossy"].empty()) lossy = eng.info["lossy"];
                     quality.load_s = secs(t0, Clock::now());
                     const auto t1 = Clock::now();
                     basalt::program::quality::Scorer scorer(ref, o.quality_role);
@@ -499,7 +499,7 @@ void bench_kld(const Options& o, const std::string& work, const std::string& eng
                 basalt::log::error("basalt-bench", "%s", kld.err.c_str());
             } else {
                 if (info.empty()) info = eng.info;
-                if (eng.info.count("lossy")) lossy = eng.info["lossy"];
+                if (eng.info.count("lossy") && eng.info["lossy"] != "none" && !eng.info["lossy"].empty()) lossy = eng.info["lossy"];
                 kld.load_s = secs(t0, Clock::now());
                 const auto t1 = Clock::now();
                 const int64_t first = (int64_t) (n_ctx / 2);

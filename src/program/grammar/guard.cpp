@@ -307,7 +307,30 @@ bool Guard::feed_state(State& s, int32_t token) const {
     return false;
 }
 
-int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
+bool Guard::unitary_in(const State& cur, int32_t& tok_out) const {
+    if (!on_ || !pv_.vocab || cur.thinking || cur.can_open_think || (cur.blocks && cur.phase != Phase::answer) ||
+        !has_grammar_ || !cur.st.active() || cur.st.dead() || cur.st.accepting()) return false;
+    int32_t ft = -1;
+    if (!cur.st.forced_token(ft) && cur.st.forced_prefix(1).empty()) return false;
+    std::vector<uint32_t> tmp;
+    const uint32_t* bits = cur.st.fill_bitmask_view(*pv_.vocab, tmp, true);
+    const size_t nw = GrammarState::bitmask_words(pv_.vocab->size());
+    int32_t found = -1;
+    for (size_t w = 0; w < nw; ++w) {
+        const uint32_t m = bits[w];
+        if (!m) continue;
+        if (found >= 0 || (m & (m - 1u)) != 0u) return false;
+        uint32_t bit = 0;
+        for (uint32_t x = m; !(x & 1u); x >>= 1) ++bit;
+        found = (int32_t) (w * 32u + bit);
+    }
+    const auto& ends = pv_.vocab->end_ids();
+    if (found < 0 || is_end(found) || std::find(ends.begin(), ends.end(), found) != ends.end()) return false;
+    tok_out = found;
+    return true;
+}
+
+int Guard::propose_from(State& cur, int max_add, int32_t* out, uint32_t* forced_mask, int mask_base) const {
     if (!on_ || max_add <= 0 || out == nullptr || !pv_.vocab) return 0;
     int added = 0;
     while (added < max_add) {
@@ -322,6 +345,12 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
         }
         if (!has_grammar_ || !cur.st.active() || cur.st.dead() || cur.st.accepting()) break;
         int32_t tok = -1;
+        if (unitary_in(cur, tok)) {
+            if (!feed_state(cur, tok)) break;
+            if (forced_mask && mask_base + added < 32) *forced_mask |= (1u << (mask_base + added));
+            out[added++] = tok;
+            continue;
+        }
         if (cur.st.forced_token(tok)) {
             if (!feed_state(cur, tok)) break;
             out[added++] = tok;
@@ -415,14 +444,20 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
     const auto t0 = std::chrono::steady_clock::now();
     State cur = state_;
     int kept = 0;
-    while (kept < n_in && feed_state(cur, drafts[kept])) ++kept;
+    while (kept < n_in) {
+        int32_t u_tok = -1;
+        const bool is_u = unitary_in(cur, u_tok) && u_tok == drafts[kept];
+        if (!feed_state(cur, drafts[kept])) break;
+        if (is_u && kept < 32) res.forced_mask |= (1u << kept);
+        ++kept;
+    }
     res.kept = kept;
     res.pruned = kept < n_in;
     if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
     int added = 0;
     const bool can_extend = allow_extend && (max_extend_kept < 0 || kept <= max_extend_kept);
     if (allow_append && kept < max_k && (kept == 0 || can_extend)) {
-        added = propose_from(cur, max_k - kept, drafts + kept);
+        added = propose_from(cur, max_k - kept, drafts + kept, &res.forced_mask, kept);
         if (added > 0) {
             res.added = true;
             if (record_stats) drafts_proposed_ += (int64_t) added;

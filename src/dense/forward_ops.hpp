@@ -344,6 +344,8 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.h = b.rec_h + (size_t) gi * m.rows * C;
     a.gate = b.rec_gate + (size_t) gi * m.rows * g.gdn_v_heads;
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
+    a.v_tilde = b.rec_vtilde ? (b.rec_vtilde + (size_t) gi * m.rows * g.value_width()) : nullptr;
+    a.cum_g = b.rec_cumg ? (b.rec_cumg + (size_t) gi * m.rows * g.gdn_v_heads) : nullptr;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
@@ -866,6 +868,24 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
     win_attn_out(m, L, rows, s, k5);
 }
 
+static inline void run_head_span(Model& m, const uint16_t* x_rows, float* xn_dst, float* logits_dst, int rows, bool need_xn, cudaStream_t s) {
+    const Geometry& g = m.g;
+    const Weights& w = m.wd;
+    prod(m, w.head, wnorm(m, x_rows, w.out_norm, need_xn ? xn_dst : nullptr, w.head.type, g.n_embd, rows, g.eps, s), logits_dst, rows, s);
+}
+static inline void run_head_masked(Model& m, const uint16_t* x_rows, float* xn_dst, float* logits_dst, int T, uint32_t skip_mask, bool need_xn, cudaStream_t s) {
+    const bool can_split = on_wg(m.wd.head.type) || m.wd.head.type == kTypeNvfp4Split;
+    if (skip_mask == 0u || !can_split) { run_head_span(m, x_rows, xn_dst, logits_dst, T, need_xn, s); return; }
+    const int H = m.g.n_embd, V = m.g.n_vocab;
+    if (need_xn) kernels::rms_norm_rows(x_rows, m.wd.out_norm, xn_dst, T, H, m.g.eps, s);
+    for (int r0 = 0; r0 < T; ) {
+        if (r0 < 32 && ((skip_mask >> r0) & 1u)) { ++r0; continue; }
+        int r1 = r0 + 1;
+        while (r1 < T && (r1 >= 32 || !((skip_mask >> r1) & 1u))) ++r1;
+        run_head_span(m, x_rows + (size_t) r0 * H, xn_dst + (size_t) r0 * H, logits_dst + (size_t) r0 * V, r1 - r0, false, s);
+        r0 = r1;
+    }
+}
 }  // namespace forward_detail
 using namespace forward_detail;
 

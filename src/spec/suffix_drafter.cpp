@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <string>
 
 namespace basalt::spec {
 
@@ -14,6 +15,10 @@ uint64_t mix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xc4ceb9fe1a85ec53ull;
     return x ^ (x >> 33);
+}
+uint64_t tri_hash(int32_t a, int32_t b, int32_t c) {
+    return mix((uint64_t) (uint32_t) a * 0x9E3779B97F4A7C15ull ^ mix((uint64_t) (uint32_t) b + 0x632BE59BD9B4E019ull) ^
+               ((uint64_t) (uint32_t) c << 1)) | 1ull;
 }
 }  // namespace
 
@@ -33,6 +38,9 @@ void SuffixDrafter::reset() {
     used_[0] = used_[1] = 0;
     last_match_ = 0;
     cursor_next_ = 0;
+    prompt_idx_.clear();
+    pinned_src_ = 0;
+    pinned_next_ = 0;
 }
 
 void SuffixDrafter::grow() {
@@ -125,6 +133,11 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
             if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
             else cursor_next_ = 0;
         }
+        if (pinned_src_ != 0) {
+            const auto& vec = (pinned_src_ == 1 ? prompt_idx_.tokens : ws_idx_.tokens);
+            if (pinned_next_ < vec.size() && vec[pinned_next_] == tokens[i] && tokens[i] >= 0) ++pinned_next_;
+            else { pinned_src_ = 0; pinned_next_ = 0; }
+        }
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
@@ -179,10 +192,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
-    if (best_len < min_match_) {
-        cursor_next_ = 0;
-        return 0;
-    }
+    if (best_len < min_match_) cursor_next_ = 0;
+    // Also probe unevictable prompt tables & dual-form workspace tables (never evicted by long <think> traces).
+    int s_match = 0;
+    const int sk = propose_static([&](size_t b) { return hist_[cur - b]; }, n, std::max(min_match_, best_len + 1), max_k, out, s_match);
+    if (sk > 0) { last_match_ = s_match; cursor_next_ = 0; return sk; }
+    if (best_len < min_match_) return 0;
     last_match_ = best_len;
     // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
     // the cursor advances one token per accepted one while the history reproduces the source.
@@ -264,7 +279,12 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
             if (len > best_len) { best_len = len; best_end = p; }
         }
     }
-    if (best_len < min_match_) return 0;
+    if (best_len < min_match_) {
+        int s_match = 0;
+        const int sk = propose_static([&](size_t b) { return at(cur - b); }, tot, min_match_, max_k, out, s_match);
+        if (sk > 0 && match_out) *match_out = s_match;
+        return sk;
+    }
     if (match_out) *match_out = best_len;
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
@@ -400,6 +420,139 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         if (k >= LONG_ORDER) return k;
     }
     return 0;
+}
+
+namespace {
+template<class F> uint64_t long_hash_fn(F&& at) {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int j = 0; j < SuffixDrafter::LONG_ORDER; ++j) h = mix(h ^ (uint32_t) at((size_t) j)) + (uint64_t) j;
+    return h | 1ull;
+}
+}  // namespace
+SuffixDrafter::Slot* SuffixDrafter::StaticIndex::slot_of(std::vector<Slot>& tab, uint64_t key, bool ins) {
+    if (tab.empty()) return nullptr;
+    for (size_t i = key & mask, pr = 0; pr <= mask; i = (i + 1) & mask, ++pr) {
+        Slot& s = tab[i];
+        if (s.key == key) return &s;
+        if (s.key == 0) {
+            if (!ins) return nullptr;
+            s.key = key; dirty.push_back((uint32_t) i | (&tab == &long_tab ? kLongBit : 0u));
+            ++used[&tab == &long_tab ? 1 : 0]; return &s;
+        }
+    }
+    return nullptr;
+}
+void SuffixDrafter::StaticIndex::grow() {
+    const size_t cap = short_tab.empty() ? kFirstCap : std::min<size_t>(1u << 20, (mask + 1) * 2);
+    if (!short_tab.empty() && cap == mask + 1) return;
+    std::vector<Slot> old[2] = {std::move(short_tab), std::move(long_tab)};
+    short_tab.assign(cap, Slot{}); long_tab.assign(cap, Slot{}); mask = cap - 1;
+    std::vector<uint32_t> was = std::move(dirty); dirty.clear(); used[0] = used[1] = 0;
+    for (const uint32_t d : was) {
+        const Slot& s = old[d & kLongBit ? 1 : 0][d & ~kLongBit];
+        if (Slot* dst = slot_of(d & kLongBit ? long_tab : short_tab, s.key, true)) *dst = s;
+    }
+}
+void SuffixDrafter::StaticIndex::index_range(size_t base, size_t from, size_t n) {
+    if (n < 3) return;
+    if (short_tab.empty()) grow();
+    for (size_t i = std::max<size_t>(from, 2); i < n; ++i) {
+        if (std::max(used[0], used[1]) * 2 >= mask + 1) grow();
+        const size_t end = base + i;
+        push(slot_of(short_tab, tri_hash(tokens[end - 2], tokens[end - 1], tokens[end]), true), end);
+        if (i + 1 >= (size_t) LONG_ORDER) push(slot_of(long_tab, long_hash_fn([&](size_t j) { return tokens[end - j]; }), true), end);
+    }
+}
+void SuffixDrafter::StaticIndex::add_span(const int32_t* toks, size_t n) {
+    if (toks == nullptr || n == 0) return;
+    if (!tokens.empty() && tokens.back() >= 0) tokens.push_back(-1);
+    const size_t base = tokens.size(); tokens.insert(tokens.end(), toks, toks + n); index_range(base, 2, n);
+}
+bool SuffixDrafter::StaticIndex::best_match(const std::function<int32_t(size_t)>& tail_at, size_t tail_len, int min_m,
+                                            int max_m, size_t& best_end, int& best_len) const {
+    best_end = 0; best_len = 0;
+    if (tokens.size() < 4 || tail_len < 3 || short_tab.empty()) return false;
+    auto probe = [&](const std::vector<Slot>& tab, uint64_t key) {
+        for (size_t i = key & mask, pr = 0; pr <= mask; i = (i + 1) & mask, ++pr) {
+            const Slot& s = tab[i];
+            if (s.key == 0) return;
+            if (s.key != key) continue;
+            for (int w = 0; w < s.n; ++w) {
+                const size_t p = s.pos[w];
+                if (p + 1 >= tokens.size() || tokens[p + 1] < 0) continue;
+                int len = 0;
+                while (len < max_m && (size_t) len <= p && (size_t) len < tail_len &&
+                       tokens[p - (size_t) len] >= 0 && tokens[p - (size_t) len] == tail_at((size_t) len)) ++len;
+                if (len > best_len) { best_len = len; best_end = p; }
+            }
+            return;
+        }
+    };
+    if (tail_len >= (size_t) LONG_ORDER) probe(long_tab, long_hash_fn(tail_at));
+    probe(short_tab, tri_hash(tail_at(2), tail_at(1), tail_at(0)));
+    return best_len >= min_m;
+}
+int SuffixDrafter::propose_static(const std::function<int32_t(size_t)>& tail_at, size_t tail_len, int min_len,
+                                  int max_k, int32_t* out, int& match_out, int* src_out, size_t* next_out) const {
+    size_t p_end = 0, w_end = 0; int p_len = 0, w_len = 0;
+    const bool p_hit = prompt_idx_.best_match(tail_at, tail_len, min_len, max_match_, p_end, p_len);
+    const bool w_hit = ws_idx_.best_match(tail_at, tail_len, min_len, max_match_, w_end, w_len);
+    if (!p_hit && !w_hit) return 0;
+    const bool use_ws = w_hit && (!p_hit || w_len >= p_len);
+    const auto& src = use_ws ? ws_idx_.tokens : prompt_idx_.tokens;
+    const size_t end_pos = use_ws ? w_end : p_end;
+    match_out = use_ws ? w_len : p_len;
+    if (src_out) *src_out = use_ws ? 2 : 1;
+    if (next_out) *next_out = end_pos + 1;
+    int k = 0;
+    for (size_t q = end_pos + 1; q < src.size() && src[q] >= 0 && k < max_k; ++q) out[k++] = src[q];
+    return k;
+}
+void SuffixDrafter::index_prompt(const int32_t* tokens, size_t n) {
+    const size_t cur = prompt_idx_.tokens.size();
+    if (tokens != nullptr && cur <= n && (cur == 0 || std::memcmp(prompt_idx_.tokens.data(), tokens, cur * 4) == 0)) {
+        if (n > cur) { prompt_idx_.tokens.insert(prompt_idx_.tokens.end(), tokens + cur, tokens + n); prompt_idx_.index_range(0, cur, n); }
+        return;
+    }
+    prompt_idx_.clear(); prompt_idx_.add_span(tokens, n);
+    if (pinned_src_ == 1) { pinned_src_ = 0; pinned_next_ = 0; }
+}
+void SuffixDrafter::clear_workspace() { ws_idx_.clear(); if (pinned_src_ == 2) { pinned_src_ = 0; pinned_next_ = 0; } }
+void SuffixDrafter::index_workspace_file(std::string_view text, const std::function<std::vector<int32_t>(std::string_view)>& encode) {
+    if (text.empty() || !encode) return;
+    const auto verbatim = encode(text); ws_idx_.add_span(verbatim.data(), verbatim.size());
+    for (const char prefix : {' ', '+', '-'}) {
+        std::string df; df.reserve(text.size() + text.size() / 16 + 16);
+        for (size_t pos = 0; pos < text.size(); ) {
+            const size_t nl = text.find('\n', pos), end = nl == std::string_view::npos ? text.size() : nl + 1;
+            df.push_back(prefix); df.append(text.data() + pos, end - pos); pos = end;
+        }
+        const auto dt = encode(df); ws_idx_.add_span(dt.data(), dt.size());
+    }
+}
+int SuffixDrafter::propose_copy_field_pinned(int max_k, int32_t* out, int* match_out) {
+    if (match_out) *match_out = 0;
+    const int cap = std::min(max_k, 8); const size_t n = hist_.size();
+    if (cap <= 0 || out == nullptr || n < 3) return 0;
+    const size_t cur = n - 1;
+    if (pinned_src_ != 0) {
+        const auto& src = (pinned_src_ == 1 ? prompt_idx_.tokens : ws_idx_.tokens);
+        if (pinned_next_ < src.size() && src[pinned_next_] >= 0) {
+            int len = 0;
+            while (len < max_match_ && pinned_next_ > (size_t) len && (size_t) len < n &&
+                   src[pinned_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len] && src[pinned_next_ - 1 - (size_t) len] >= 0) ++len;
+            if (len >= min_match_) {
+                if (match_out) *match_out = len;
+                int k = 0; for (size_t q = pinned_next_; q < src.size() && src[q] >= 0 && k < cap; ++q) out[k++] = src[q];
+                return k;
+            }
+        }
+        pinned_src_ = 0; pinned_next_ = 0;
+    }
+    int m = 0;
+    const int k = propose_static([&](size_t b) { return hist_[cur - b]; }, n, min_match_, cap, out, m, &pinned_src_, &pinned_next_);
+    if (match_out) *match_out = m;
+    return k;
 }
 
 }  // namespace basalt::spec

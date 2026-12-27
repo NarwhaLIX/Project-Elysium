@@ -59,6 +59,12 @@ public:
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;
+    /// DICE noise-aware margin m_r = s_r(v1) - s_r(v2) -> acceptance prior p_hat(r) = sigmoid(m_r).
+    static float dice_accept_prob(float margin);
+    /// Window sizing using DICE margins m_r fed cleanly into the calibrated survival curve (D_TV = 0 under Gumbel-Max).
+    int window_dice(const float* margins, int n) const;
+    /// Pre-draw F_{<k}^draft q_max^(k) gate: returns true iff drafting step k (0-indexed) clears tau_stop = dT/T(1).
+    bool allow_pre_draw_qmax(float q_max, int k) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.

@@ -115,13 +115,13 @@ __device__ __forceinline__ uint32_t f16x2_scaled_bf16x2(uint32_t h, float s) {
 }
 
 __device__ __forceinline__ uint32_t e2m1_byte_bf16x2(uint32_t byte) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
     uint32_t out; const uint16_t b16 = (uint16_t) (byte & 0xFFu);
     asm("{ .reg .b8 t; cvt.u8.u16 t, %1; cvt.rn.bf16x2.e2m1x2 %0, t; }" : "=r"(out) : "h"(b16)); return out;
 #else
-    const uint32_t sel = (byte & 7u) | (((byte >> 4) & 7u) << 4); uint32_t hi, lo, bf2;
-    asm("prmt.b32 %0, 0x3F3F3F00, 0x40404040, %3; prmt.b32 %1, 0xC0800000, 0xC0804000, %3; prmt.b32 %2, %1, %0, 0x5140;"
-        : "=r"(hi), "=r"(lo), "=r"(bf2) : "r"(sel));
+    const uint32_t sel = (byte & 7u) | (((byte >> 4) & 7u) << 4); uint32_t bf2;
+    asm("{ .reg .b32 hi, lo; prmt.b32 hi, 0x3F3F3F00, 0x40404040, %1; prmt.b32 lo, 0xC0800000, 0xC0804000, %1; prmt.b32 %0, lo, hi, 0x5140; }"
+        : "=r"(bf2) : "r"(sel));
     return bf2 | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
 #endif
 }

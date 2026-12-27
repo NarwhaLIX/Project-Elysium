@@ -96,6 +96,8 @@ struct WindowScratch {
     // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
     // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
+    float *rec_vtilde = nullptr, *rec_cumg = nullptr;
+    int32_t* acc_path = nullptr;                 // device [Model::rows] accepted tree path indices for SpecLA commit
     BatchTable* btab = nullptr;
     kernels::AttnSegKv* attn_kv = nullptr;       // [Model::rows][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
@@ -230,8 +232,8 @@ public:
     int split_dev = -1;
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
-    void* cublas_dec = nullptr;                  // dedicated decode cublasHandle_t (CUBLAS_PEDANTIC_MATH)
-    void* cublas_pre = nullptr;                  // dedicated prefill cublasHandle_t (CUBLAS_PEDANTIC_MATH)
+    void* cublas_dec = nullptr;                  // dedicated decode cublasHandle_t (BF16 inputs -> FP32 accumulate)
+    void* cublas_pre = nullptr;                  // dedicated prefill cublasHandle_t (BF16 inputs -> FP32 accumulate)
     ~Model();
     bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
@@ -248,7 +250,7 @@ bool decode_drafter(Model& m, std::string& err);
 bool decode_planes(Model& m, std::string& err);
 
 /// Lossless cuBLAS BF16 / bounded row-sliced dequant W8A16 & W4A16 + Ozaki-S3 prefill helpers (forward_chunk.cpp).
-constexpr int64_t kDequantSliceRows = 512;
+constexpr int64_t kDequantSliceRows = 2048;
 bool init_cublas(Model& m, std::string& err);
 void destroy_cublas(Model& m);
 void lossless_chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s);
@@ -292,11 +294,15 @@ struct SessionState {
     // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
     int rec_row = 0;
     int32_t* n_keep = nullptr;                   // device
+    int32_t acc_path_len = 0;                    // host SpecLA accepted tree path length (0 = identity 0..n-1)
+    int32_t acc_path_host[kWindow] = {};
+    uint32_t head_skip_mask = 0;                 // Terminal-Gk-safe lm_head skip bitmask for active window
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
     cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
+    cudaGraphExec_t body_wg[2][kWindow + 1] = {}; // tail-only lm_head window graph (unitary grammar rows 0..T-2 skipped)
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
@@ -349,7 +355,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree = nullptr);
+                    std::string& err, const kernels::DraftTree* tree = nullptr, uint32_t head_skip_mask = 0);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into
@@ -360,10 +366,13 @@ struct BatchSeg {
     int T = 0;
     int64_t pos = 0;
     const kernels::DraftTree* tree = nullptr;
+    uint32_t skip_mask = 0;
 };
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S);
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
 void batch_body(Model& m, const BatchSeg* segs, int S);
+void forward_head_masked(Model& m, const uint16_t* x_rows, float* xn_dst, float* logits_dst, int T, uint32_t skip_mask,
+                         bool need_xn, cudaStream_t s);
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);
 /// Runs a prompt chunk; rows are token embeddings, or `rows` (fp32 [T][n_embd]) when given.  `pos3` [T][3].
 /// `paced`: decode windows run beside it (PrefillRequest::beside): its layers go out a few at a time, at most two slices in

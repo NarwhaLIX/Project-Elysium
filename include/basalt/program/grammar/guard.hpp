@@ -80,11 +80,27 @@ public:
 
     /// Result of refining a window's speculative drafts against the current grammar state.
     struct DraftRefinement {
-        int n = 0;            ///< resulting draft count in drafts[0..n)
-        int kept = 0;         ///< surviving input drafts before any grammar-forced appends
-        bool pruned = false;  ///< at least one illegal draft was dropped
-        bool added = false;   ///< grammar-forced tokens were appended
+        int n = 0;                 ///< resulting draft count in drafts[0..n)
+        int kept = 0;              ///< surviving input drafts before any grammar-forced appends
+        bool pruned = false;       ///< at least one illegal draft was dropped
+        bool added = false;        ///< grammar-forced tokens were appended
+        uint32_t forced_mask = 0;  ///< bit i == 1 iff drafts[i] is strict popcount-1 non-EOS unitary (Terminal-Gk skip)
     };
+
+    /// Strict popcount-1 unitary check on a 64-bit vocab mask (EOS excluded); writes sole token to tok_out.
+    static bool is_unitary_mask64(const uint64_t* mask64, size_t n_words, const int32_t* eos_ids, size_t n_eos, int32_t& tok_out) {
+        int32_t found = -1;
+        for (size_t w = 0; w < n_words; ++w) {
+            const uint64_t m = mask64[w];
+            if (!m) continue;
+            if (found >= 0 || (m & (m - 1ULL))) return false;
+            int bit = 0; for (uint64_t x = m; !(x & 1ULL); x >>= 1) ++bit;
+            found = (int32_t) (w * 64u + (size_t) bit);
+        }
+        for (size_t i = 0; i < n_eos; ++i) if (eos_ids[i] == found) return false;
+        if (found < 0) return false;
+        tok_out = found; return true;
+    }
 
     /// Validates drafts[0..n_in) against a lightweight copy of the current parse state without mutating it:
     /// truncates before the first token the grammar refuses, and when `allow_append` is true (and either no draft
@@ -123,7 +139,8 @@ private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;
-    int propose_from(State& cur, int max_add, int32_t* out) const;
+    bool unitary_in(const State& cur, int32_t& tok_out) const;
+    int propose_from(State& cur, int max_add, int32_t* out, uint32_t* forced_mask = nullptr, int mask_base = 0) const;
     void build_first_mask();
     bool opens_block(int32_t token) const;
     bool mask_bits(const std::vector<float>& user_bias, bool use_cache, const uint32_t*& bits, size_t& n_words);

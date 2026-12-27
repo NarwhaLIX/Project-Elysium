@@ -32,6 +32,28 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnComm
 
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
+    if (a.v_tilde != nullptr && a.cum_g != nullptr) {
+        GdnSpeclaCommitArgs sa;
+        sa.state = a.state;
+        sa.h = a.h;
+        sa.qkv = a.qkv;
+        sa.v_tilde = a.v_tilde;
+        sa.gate = a.gate;
+        sa.cum_g = a.cum_g;
+        sa.state_stride = a.state_stride;
+        sa.h_stride = a.h_stride;
+        sa.v_stride = a.v_stride;
+        sa.gb_stride = a.gb_stride;
+        sa.C = a.C;
+        sa.h_k = a.h_k;
+        sa.h_v = a.h_v;
+        sa.n_layers = a.n_layers;
+        sa.d_n_acc = a.n_keep;
+        sa.d_acc_path = a.acc_path;
+        sa.conv_only = a.conv_only;
+        gdn_specla_commit_layers(sa, stream, blocks, max_n);
+        return;
+    }
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const dim3 grid((unsigned) (blocks > 0 ? blocks : 1)), block(32, RG);
     // three sizes only: the rows a solo verifier can keep, the segmented kernels' rows, and a wide window's

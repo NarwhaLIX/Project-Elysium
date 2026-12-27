@@ -151,6 +151,20 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    static constexpr uint8_t kSlotNormal = 0;
+    static constexpr uint8_t kSlotForcedGrammar = 1;
+    const uint8_t* slot_type = nullptr;  ///< optional [n_tokens] slot types (1 = FORCED_GRAMMAR)
+    uint32_t forced_grammar_mask = 0;    ///< bit i == 1 iff slot i is FORCED_GRAMMAR
+    uint64_t* lm_head_skips = nullptr;   ///< optional telemetry counter of skipped lm_head rows
+    /// Terminal-Gk-Safe lm_head skip mask: skip row t iff t < n_tokens-1 and slot t+1 is FORCED_GRAMMAR; NEVER skip t == n_tokens-1.
+    uint32_t head_skip_mask() const {
+        uint32_t skip = 0u;
+        for (int t = 0; t + 1 < n_tokens && t < 32; ++t) {
+            const bool forced = (slot_type && slot_type[t + 1] == kSlotForcedGrammar) || ((t + 1) < 32 && ((forced_grammar_mask >> (t + 1)) & 1u));
+            if (forced) skip |= (1u << t);
+        }
+        return skip;
+    }
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`

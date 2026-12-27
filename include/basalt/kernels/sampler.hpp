@@ -84,6 +84,8 @@ struct SamplerParams {
     // tokens come out depends on the windows the draft policy picked, so a request that fixes its seed (a reproducible
     // reply) leaves this off and its drafts are kept only where the row's own draw is the draft.
     bool draw_drafts = false;
+    bool use_gumbel_fgs = false;         // position-keyed FP64 Gumbel-Max / FGS (M=1 == M=K lockstep & tree invariance)
+    float* dice_margin_out = nullptr;    // optional device [n_tokens] realized DICE margin m_r = s(v1) - s(v2)
     const int* drafts = nullptr;
     const int* q_ids = nullptr;
     const float* q_p = nullptr;
@@ -98,8 +100,8 @@ struct SamplerParams {
 inline bool sampler_rows_batchable(const SamplerParams& p) {
     return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
            p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
-           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
-           p.row_seeds == nullptr && p.row_counters == nullptr;
+           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && !p.use_gumbel_fgs && p.dice_margin_out == nullptr &&
+           p.xtc_prob <= 0.0f && p.row_offsets == nullptr && p.row_seeds == nullptr && p.row_counters == nullptr;
 }
 inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
     return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
@@ -163,6 +165,9 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 // false (nothing launched) where sample_greedy_cluster cannot run.  Device pointers; capturable.
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
+
+/// P0-07: Generate a non-zero 64-bit CSPRNG seed when the caller omits a seed (never hardcode seed=0).
+uint64_t gumbel_csprng_seed_host();
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

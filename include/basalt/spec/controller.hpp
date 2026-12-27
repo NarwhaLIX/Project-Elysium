@@ -55,6 +55,12 @@ public:
     /// After verification: `accepted` of the `k` drafted tokens matched (a prefix).
     void observe(const Choice& c, int accepted, int lookup_match);
 
+    /// Pre-draw F_{<k}^draft q_max^(k) gate (~22 LOC, D_TV = 0 even under Leviathan coupling):
+    /// stops drafting (including gamma = 0) BEFORE drawing d_k iff q_max < tau_stop.
+    static bool pre_draw_qmax_gate(double q_max, double tau_stop);
+    /// Calibrated tau_stop from marginal verify step overhead delta_T(k) / T(1); returns true iff drafting d_k pays.
+    bool allow_pre_draw(double q_max, int k, bool mtp = true) const;
+
     double mtp_accept(int position) const { return mtp_p_[position]; }     // position 0 = first draft token
     double lookup_accept(int match) const { return lookup_q_[bucket(match)]; }
     const CostModel& cost() const { return cost_; }

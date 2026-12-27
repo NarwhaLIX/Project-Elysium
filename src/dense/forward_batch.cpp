@@ -33,6 +33,8 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     cudaStreamWaitEvent(s, m.gate_join, 0);
     // the raw output in b.y, normed there in place when the out product reads fp32 rows
     a.o = b.y;
+    a.v_tilde = b.rec_vtilde ? (b.rec_vtilde + (size_t) gi * m.rows * g.value_width()) : nullptr;
+    a.cum_g = b.rec_cumg ? (b.rec_cumg + (size_t) gi * m.rows * g.gdn_v_heads) : nullptr;
     if (on_wg(L.out.type)) { a.y16 = (uint16_t*) b.xq; a.y = nullptr; }
     // a block row a segment, its GDN rows straight into its session's store (the commit's)
     // in a graph the recurrence still starts early behind the product (its edge from the gates is programmatic too,
@@ -49,24 +51,30 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
 
 }  // namespace
 
+static bool batch_any_skip(const Model& m, const BatchSeg* segs, int S) {
+    if (m.lb != 0 || !(on_wg(m.wd.head.type) || m.wd.head.type == kTypeNvfp4Split)) return false;
+    for (int k = 0; k < S; ++k) if (segs[k].skip_mask != 0u) return true;
+    return false;
+}
+
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S) {
     int max_n = 1;
     for (int k = 0; k < S; ++k) max_n = std::max(max_n, segs[k].T);
-    uint64_t need_xn = 0;
+    uint64_t head_flags = 0;
     if (m.lb == 0) {
         bool xn = !on_wg(m.wd.head.type);
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
-        need_xn = xn ? 1u : 0u;
+        head_flags = (xn ? 1u : 0u) | (batch_any_skip(m, segs, S) ? 2u : 0u);
     }
     const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
     const uint64_t attn_key =
         m.n_attn > 0 ? (((uint64_t) batch_total_tiles(m.g, segs, S, ntl) << 1) | (ntl == 2 ? 1u : 0u)) : 0u;
-    return {
-        m.n_gdn > 0 ? (uint64_t) S : 0u,
-        m.n_gdn > 0 ? (uint64_t) batch_max_n_bucket(max_n) : 0u,
-        attn_key,
-        need_xn,
-    };
+    return {m.n_gdn > 0 ? (uint64_t) S : 0u, m.n_gdn > 0 ? (uint64_t) batch_max_n_bucket(max_n) : 0u, attn_key, head_flags};
+}
+
+void forward_head_masked(Model& m, const uint16_t* x_rows, float* xn_dst, float* logits_dst, int T, uint32_t skip_mask,
+                         bool need_xn, cudaStream_t s) {
+    run_head_masked(m, x_rows, xn_dst, logits_dst, T, skip_mask, need_xn, s);
 }
 
 // The batch window's work on the device, all of it from device inputs (tokens, positions, segment table and per-layer KV
@@ -98,8 +106,12 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
-        for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
-        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        for (int k = 0; k < S; ++k) need_xn = need_xn || segs[k].st->hid != nullptr;
+        if (!batch_any_skip(m, segs, S)) {
+            run_head_span(m, b.x, b.xn, b.hl, rows, need_xn, s);
+        } else if (need_xn) {
+            kernels::rms_norm_rows(b.x, w.out_norm, b.xn, rows, H, g.eps, s);
+        }
     }
 }
 

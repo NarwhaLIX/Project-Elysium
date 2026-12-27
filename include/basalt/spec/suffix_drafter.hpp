@@ -66,6 +66,16 @@ public:
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
 
+    /// AgSpecDualFormSAM: populate unevictable prompt tables (populated once at prefill, never overwritten by <think>).
+    void index_prompt(const int32_t* tokens, size_t n);
+    /// Freeze the current history as the unevictable prompt index.
+    void freeze_prompt() { index_prompt(hist_.data(), hist_.size()); }
+    /// Dual-form verbatim + unified-diff ('+', '-', ' ') indexing for open repo/tool workspace files.
+    void index_workspace_file(std::string_view text, const std::function<std::vector<int32_t>(std::string_view)>& encode);
+    void clear_workspace();
+    /// Propose up to min(max_k, 8) tokens with a pinned copy-field cursor against unevictable prompt/workspace spans.
+    int propose_copy_field_pinned(int max_k, int32_t* out, int* match_out = nullptr);
+
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
     /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
@@ -104,6 +114,29 @@ private:
     /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
     /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
     size_t cursor_next_ = 0;
+    // AgSpecDualFormSAM unevictable prompt index + dual-form (verbatim + unified-diff) workspace index + copy-field pin.
+    struct StaticIndex {
+        std::vector<int32_t> tokens;
+        std::vector<Slot> short_tab, long_tab;
+        std::vector<uint32_t> dirty;
+        size_t mask = 0, used[2] = {0, 0};
+        void clear() {
+            tokens.clear();
+            for (const uint32_t d : dirty) (d & kLongBit ? long_tab : short_tab)[d & ~kLongBit] = Slot{};
+            dirty.clear(); used[0] = used[1] = 0;
+        }
+        void grow();
+        Slot* slot_of(std::vector<Slot>& tab, uint64_t key, bool ins);
+        void index_range(size_t base, size_t from, size_t n);
+        void add_span(const int32_t* toks, size_t n);
+        bool best_match(const std::function<int32_t(size_t)>& tail_at, size_t tail_len, int min_m, int max_m,
+                        size_t& best_end, int& best_len) const;
+    };
+    int propose_static(const std::function<int32_t(size_t)>& tail_at, size_t tail_len, int min_len, int max_k,
+                       int32_t* out, int& match_out, int* src_out = nullptr, size_t* next_out = nullptr) const;
+    StaticIndex prompt_idx_, ws_idx_;
+    int pinned_src_ = 0;       // 0: none, 1: prompt_idx_, 2: ws_idx_
+    size_t pinned_next_ = 0;
 };
 
 }  // namespace basalt::spec

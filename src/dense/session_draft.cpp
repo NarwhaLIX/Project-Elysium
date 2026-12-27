@@ -247,8 +247,9 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
                 if (h_dtree_.depth[t] > h_dtree_.depth[leaf]) leaf = t;
             }
             const int length = std::clamp(h_dtree_.depth[leaf] + 1, 1, kWindow);
-            // Sparse alternatives do not pay for a tree pass when almost the whole proposal is one causal path.
-            if (length < h_dtree_.n_nodes && length * 8 >= h_dtree_.n_nodes * 7) {
+            // Collapse branching proposals to a linear chain when nearly linear or when split/far_kv disables tree verify.
+            const bool force_linear = m_.split != nullptr || st_.far_host != nullptr;
+            if (length < h_dtree_.n_nodes && (force_linear || length * 8 >= h_dtree_.n_nodes * 7)) {
                 int32_t path[kWindow];
                 for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) path[t] = h_dtree_.tokens[u];
                 h_dtree_.n_nodes = length;
@@ -256,7 +257,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
                     h_dtree_.tokens[t] = path[t];
                     h_dtree_.parent[t] = t - 1;
                     h_dtree_.depth[t] = t;
+                    h_dtree_.mask[t] = (t == 31) ? ~0u : ((1u << (t + 1)) - 1u);
                 }
+                if (cudaMemcpyAsync(st_.dtree, &h_dtree_, sizeof(kernels::DraftTree), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
+                    return fail(m_.o.arch + ": uploading collapsed UBTree failed");
             }
             n = std::min(h_dtree_.n_nodes - 1, max_n);
             for (int i = 0; i < n; ++i) {

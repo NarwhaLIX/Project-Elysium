@@ -66,3 +66,7 @@
   #p-cfg .cel { font-size: 12px; }
   #p-cfg .cl span { padding-right: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
+/* Fail-closed lossless purity warning badge (amber: unverified, red: active lossy flags) */
+.purity-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; margin-inline-end: 8px; border-radius: 4px; font: 600 11px/1 var(--font-mono); letter-spacing: .04em; white-space: nowrap; }
+.purity-badge.warn { color: #F5C36B; background: rgba(245, 195, 107, .14); border: 1px solid rgba(245, 195, 107, .42); }
+.purity-badge.bad { color: #FF7B89; background: rgba(196, 86, 107, .20); border: 1px solid rgba(255, 123, 137, .55); }

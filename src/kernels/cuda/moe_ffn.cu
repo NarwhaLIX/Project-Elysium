@@ -70,7 +70,10 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            if (lane == 0) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; }
+            if (lane == 0) {
+                if (bi >= n_expert) { bi = k < n_expert ? k : 0; bv = NAN; }
+                top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f;
+            }
             sum += bv;
             __syncwarp();
         }

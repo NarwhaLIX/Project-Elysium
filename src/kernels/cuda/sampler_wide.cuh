@@ -241,7 +241,113 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
     }
 }
 
-/// The picks and the query probabilities: one thread per row.
+__device__ __forceinline__ void top2_merge(double& b_s, int& b_id, double& s2, double o_s, int o_id, double o_s2) {
+    if (o_s > -1e299) {
+        if (o_s > b_s || (o_s == b_s && o_id < b_id)) {
+            if (b_s > s2) s2 = b_s;
+            b_s = o_s;
+            b_id = o_id;
+        } else if (o_s > s2) {
+            s2 = o_s;
+        }
+    }
+    if (o_s2 > s2) s2 = o_s2;
+}
+
+/// Parallel block-wide Gumbel-FGS pick: one 256-thread (8-warp) block per row over up to 248K kept entries.
+/// Warm-up top-16 seeds the global FGS bound; threads screen strided candidates in parallel; exact downward-shuffle
+/// top-2 reduction guarantees bitwise equivalence to gumbel_fgs_pick (including DICE margin and lowest-id tie-break).
+__global__ void __launch_bounds__(256)
+sampler_wide_gumbel_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
+                           const double* __restrict__ e, const WideRow* __restrict__ st, const SamplerParams p,
+                           int t0, int* __restrict__ out, int nq, float* __restrict__ qprob) {
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const unsigned* kr = keys + (size_t) t * n_vocab;
+    const int* ir = ids + (size_t) t * n_vocab;
+    const double* er = e + (size_t) t * n_vocab;
+    const WideRow& r = st[t];
+    const float ninf = __int_as_float(0xff800000);
+    const bool live = wide_value(kr[0]) > ninf;
+    const int n_keep = r.n_keep;
+    const double total2 = r.total2;
+    if (!live || n_keep <= 0 || !(total2 > 0.0)) {
+        if (tid == 0) {
+            out[t0 + t] = 0;
+            if (p.dice_margin_out != nullptr) p.dice_margin_out[t0 + t] = 0.0f;
+            if (qprob != nullptr && t0 + t < nq) qprob[t0 + t] = 0.0f;
+        }
+        return;
+    }
+    const uint64_t seed = row_seed(p, t), seq_pos = row_counter(p, t);
+    const bool need_margin = p.dice_margin_out != nullptr;
+    __shared__ double sm_bs[8], sm_s2[8], sm_ref;
+    __shared__ int sm_id[8];
+
+    // Phase 1: warm-up top-16 entries in warp 0 to seed tight global FGS threshold.
+    const int warm = n_keep < 16 ? n_keep : 16;
+    double b_s = -1e300, s2 = -1e300;
+    int b_id = INT_MAX;
+    if (warp == 0) {
+        if (lane < warm) {
+            const double prob = er[lane] / total2;
+            if (prob > 0.0) {
+                const int vid = ir[lane];
+                b_s = ::log(prob) + gumbel_noise_from_om_u(gumbel_om_u(seed, seq_pos, (uint32_t) vid));
+                b_id = vid;
+            }
+        }
+        double wb_s = b_s, ws2 = s2;
+        int wb_id = b_id;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            const double o_s = __shfl_down_sync(kFullMask, wb_s, off);
+            const int o_id = __shfl_down_sync(kFullMask, wb_id, off);
+            const double o_s2 = __shfl_down_sync(kFullMask, ws2, off);
+            if (lane < off) top2_merge(wb_s, wb_id, ws2, o_s, o_id, o_s2);
+        }
+        if (lane == 0) {
+            b_s = wb_s; b_id = wb_id; s2 = ws2;
+            sm_ref = need_margin ? ws2 : wb_s;
+        } else {
+            b_s = -1e300; b_id = INT_MAX; s2 = -1e300;
+        }
+    }
+    __syncthreads();
+    const double init_ref = sm_ref;
+
+    // Phase 2: parallel FGS screening over remaining [warm, n_keep).
+    for (int i = warm + tid; i < n_keep; i += 256) {
+        const double prob = er[i] / total2;
+        if (!(prob > 0.0)) continue;
+        const int vid = ir[i];
+        const double log_p = ::log(prob);
+        const double om_u = gumbel_om_u(seed, seq_pos, (uint32_t) vid);
+        const double screen_ref = need_margin ? fmax(s2, init_ref) : fmax(b_s, init_ref);
+        if (!gumbel_fgs_screen(om_u, log_p, screen_ref)) continue;
+        const double s = log_p + gumbel_noise_from_om_u(om_u);
+        top2_merge(b_s, b_id, s2, s, vid, -1e300);
+    }
+
+    // Phase 3: exact downward-shuffle top-2 reduction per warp, then across 8 warps.
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double o_s = __shfl_down_sync(kFullMask, b_s, off);
+        const int o_id = __shfl_down_sync(kFullMask, b_id, off);
+        const double o_s2 = __shfl_down_sync(kFullMask, s2, off);
+        if (lane < off) top2_merge(b_s, b_id, s2, o_s, o_id, o_s2);
+    }
+    if (lane == 0) { sm_bs[warp] = b_s; sm_id[warp] = b_id; sm_s2[warp] = s2; }
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 8; ++w) top2_merge(b_s, b_id, s2, sm_bs[w], sm_id[w], sm_s2[w]);
+        out[t0 + t] = b_s > -1e299 ? b_id : ir[0];
+        if (need_margin) p.dice_margin_out[t0 + t] = s2 > -1e298 ? (float) (b_s - s2) : 1e6f;
+        if (qprob != nullptr && t0 + t < nq)
+            qprob[t0 + t] = r.qpos < n_keep ? (float) (er[r.qpos] / total2) : 0.0f;
+    }
+}
+
+/// The picks and the query probabilities: one thread per row (non-Gumbel-FGS paths).
 __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
                                         int n_rows, const double* __restrict__ e, const double* __restrict__ pre,
                                         const WideRow* __restrict__ st, const SamplerParams p,
@@ -504,8 +610,13 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         const int nq = n_query - t0 > 0 ? n_query - t0 : 0;
         sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 2, w.terms, w.pre,
                                                         query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);
-        sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
-                                                  qprob != nullptr ? n_query : 0, qprob);
+        if (pr.use_gumbel_fgs) {
+            sampler_wide_gumbel_kernel<<<(unsigned) R, 256, 0, cs>>>(w.keys, w.ids, n_vocab, w.terms, w.rows, pr, t0,
+                                                                     out, qprob != nullptr ? n_query : 0, qprob);
+        } else {
+            sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
+                                                      qprob != nullptr ? n_query : 0, qprob);
+        }
     }
     if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens: cannot mark the wide pass done");

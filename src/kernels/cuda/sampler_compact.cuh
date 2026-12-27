@@ -352,6 +352,7 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
         p.penalty_last_n != 0 || p.row_offsets || p.row_seeds || p.row_counters ||
         p.allow_mask || p.top_ids || p.n_top || p.n_drawn || p.drafts || p.q_ids || p.q_p ||
+        p.use_gumbel_fgs || p.dice_margin_out != nullptr ||
         p.xtc_prob > 0.f || p.tfs_z > 0.f || (p.typical_p > 0.f && p.typical_p < 1.f) ||
         p.top_a > 0.f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.f) return false;
     const cudaStream_t s = (cudaStream_t) stream;

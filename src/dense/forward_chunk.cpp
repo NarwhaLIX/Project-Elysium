@@ -25,7 +25,6 @@ bool init_cublas(Model& m, std::string& err) {
     auto mk = [&](void*& slot) -> bool {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return false;
-        cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
         slot = h; return true;
     };
     if (!mk(m.cublas_dec) || !mk(m.cublas_pre)) { destroy_cublas(m); err = m.o.arch + ": cublasCreate failed"; return false; }
@@ -76,8 +75,8 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
     MoeScratch& ms = m.moe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
-    const int tile_cap = (L.experts_type != kTypeNvfp4Split && !m.o.lossy_fp4_prefill)
-                             ? std::min(kMoeTile, std::max(1, kernels::kPlanMaxPairs / K)) : kMoeTile;
+    const int pair_cap = (L.experts_type != kTypeNvfp4Split && !m.o.lossy_fp4_prefill) ? kernels::kPlanMaxPairs : 32768;
+    const int tile_cap = std::min(kMoeTile, std::max(1, pair_cap / K));
     for (int t0 = 0; t0 < T; t0 += tile_cap) {
         const int n = std::min(tile_cap, T - t0), pairs = n * K;
         const float* x = xn + (size_t) t0 * H;
@@ -90,7 +89,7 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
             fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
             auto* h_bf16 = reinterpret_cast<uint16_t*>(ms.gu);
             fp4::OzakiMoeArgs p{};
-            p.base = L.experts; p.stride = ex.blob; p.bounds = ms.bounds; p.blk_off = ms.blk_off;
+            p.base = L.experts; p.stride = ex.blob; p.blobs = L.expert_blobs; p.bounds = ms.bounds; p.blk_off = ms.blk_off;
             p.ids = ms.tok; p.n_experts = E; p.hidden = H; p.ff = F; p.blocks = fp4::ozaki_max_blocks(pairs, E, small_m);
             p.w_rows = 2 * F; p.w_cols = H; p.a4 = ms.a4x; p.a4_rows = n; p.dst_bf16 = h_bf16; p.ld_dst = F;
             p.swiglu = true; p.small_m = small_m;

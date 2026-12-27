@@ -1,8 +1,39 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
+#include "../kernels/cuda/gumbel_fgs.cuh"
 
 namespace basalt::dense {
+
+namespace {
+void set_acc_path_all(SessionState& st, const int* path, int L) {
+    for (SessionState* p = &st; p != nullptr; p = p->peer.get()) {
+        p->acc_path_len = L;
+        if (L > 0 && path) std::copy(path, path + L, p->acc_path_host);
+    }
+}
+bool can_skip_head(const Model& m) {
+    const int ty = m.wd.head.type;
+    return ty == kTypeF8 || ty == kTypeNvfp4Planes || ty == kTypeQ8P || ty == kTypeBf16 || ty == kTypeNvfp4Split;
+}
+uint32_t effective_skip_mask(uint32_t raw_mask, int T, bool solo_graph) {
+    if (T < 2 || raw_mask == 0u) return 0u;
+    int p = 0;
+    while (p < T - 1 && (raw_mask & (1u << p))) ++p;
+    if (solo_graph) return p == T - 1 ? ((1u << p) - 1u) : 0u;
+    return p >= 2 ? ((1u << p) - 1u) : 0u;
+}
+void build_tree_history(const kernels::DraftTree& dt, int T, const int32_t* hist, int h, std::vector<int32_t>& out) {
+    out.resize((size_t) T * h);
+    std::copy_n(hist, h, out.data());
+    for (int t = 1; t < T; ++t) {
+        const int32_t* parent = out.data() + (size_t) dt.parent[t] * h;
+        int32_t* row = out.data() + (size_t) t * h;
+        std::copy_n(parent + 1, h - 1, row);
+        row[h - 1] = dt.tokens[t];
+    }
+}
+}  // namespace
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
@@ -10,7 +41,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
-    const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+    const bool use_tree = has_tree_ && r.tree_accepted != nullptr && !m_.split && st_.far_host == nullptr &&
+                          T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
     if (use_tree)
         for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
@@ -27,24 +59,19 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     std::string err;
     model::DecodeRequest r_draw = r;
-    std::vector<int32_t> tree_history;
     if (use_tree) {
         r_draw.drawn_drafts = false;
         if (r.history && r.history_len > 0) {
-            const int h = r.history_len;
-            tree_history.resize((size_t) T * h);
-            std::copy_n(r.history, h, tree_history.data());
-            for (int t = 1; t < T; ++t) {
-                const int32_t* parent = tree_history.data() + (size_t) h_dtree_.parent[t] * h;
-                int32_t* row = tree_history.data() + (size_t) t * h;
-                std::copy_n(parent + 1, h - 1, row);
-                row[h - 1] = h_dtree_.tokens[t];
-            }
-            r_draw.history = tree_history.data();
+            build_tree_history(h_dtree_, T, r.history, r.history_len, tree_hist_);
+            r_draw.history = tree_hist_.data();
         }
     }
     if (!prepare_draw(r_draw, err)) return fail(err);
-    if (use_tree) sampling_.row_offsets = st_.dtree->depth;
+    set_acc_path_all(st_, nullptr, 0);
+    if (use_tree) {
+        sampling_.row_offsets = st_.dtree->depth;
+        if (!sampling_.greedy && sampling_.temperature > 0.0f) sampling_.use_gumbel_fgs = true;
+    }
     if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
     const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0;
     kernels::DraftTree chain{};
@@ -59,10 +86,13 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         if (cudaMemcpyAsync(st_.dtree, &chain, sizeof(chain), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
             return fail(m_.o.arch + ": copying the diagnostic tree failed");
     }
-    // A tree whose every node extends its predecessor is the ordinary causal window.
-    if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
-    draw(T);
-    const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
+    const uint32_t skip_mask = (!use_tree && !check_tree && r.logits == nullptr && can_skip_head(m_))
+                                   ? effective_skip_mask(r.head_skip_mask(), T, true) : 0u;
+    st_.head_skip_mask = skip_mask;
+    if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr, skip_mask)) return fail(err);
+    draw(T, r.tokens);
+    if (r.lm_head_skips && skip_mask) for (uint32_t sm = skip_mask; sm; sm &= sm - 1u) ++(*r.lm_head_skips);
+    const bool spec_tree = use_tree && !sampling_.greedy && !sampling_.use_gumbel_fgs && sampling_.temperature > 0.0f &&
                            sampling_.draw_drafts && st_.dtree_out != nullptr;
     kernels::TreeVerifyOut h_tv{};
     if (spec_tree) {
@@ -85,6 +115,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
                 out_tok[k] = h_tv.tokens[k];
             }
         } else {
+            const uint32_t dedup = kernels::gumbel_tree_dedup_mask(h_dtree_.parent, h_dtree_.tokens, T);
             int cur = 0;
             while (L < T) {
                 path[L] = cur;
@@ -93,7 +124,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
                 ++L;
                 int child = -1;
                 for (int c = cur + 1; c < T; ++c) {
-                    if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                    if (((dedup >> c) & 1u) && h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
                         child = c;
                         break;
                     }
@@ -102,7 +133,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
                 cur = child;
             }
         }
-        // Compact accepted tree path slots (path[k] -> k) for k = 1..L-1 so settle() commits cleanly.
+        set_acc_path_all(st_, path, L);
         bool need_compact = false;
         for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
         if (need_compact) {
@@ -112,7 +143,11 @@ Result Session::decode_window(const model::DecodeRequest& r) {
             kernels::TreePath tp{};
             tp.len = L;
             for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
-            kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
+            const bool specla = b.rec_vtilde && b.rec_cumg;
+            if (!specla || st_.dacc)
+                kernels::compact_tree_rec(st_.dacc, H, specla ? nullptr : b.rec_h, specla ? nullptr : b.rec_qkv,
+                                          specla ? nullptr : b.rec_gate, specla ? nullptr : b.rec_beta,
+                                          specla ? 0 : m_.n_gdn, m_.rows, C, HV, tp, s);
             const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
             kernels::KvCompactPlan plan{};
             auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
@@ -175,7 +210,8 @@ int Session::round_rows(int slots) const {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
-    if (r.n_tokens < 1 || r.n_tokens > kWindow) {
+    const int max_seg_t = m_.n_gdn > 0 ? kernels::kSegMaxT : kWindow;
+    if (r.n_tokens < 1 || r.n_tokens > max_seg_t) {
         err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
         return false;
     }
@@ -196,20 +232,32 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
-                      r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+    batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && !m_.split && st_.far_host == nullptr &&
+                      r.n_tokens >= 2 && r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     has_tree_ = false;
     model::DecodeRequest r_draw = r;
-    if (batch_use_tree_) r_draw.drawn_drafts = false;
+    if (batch_use_tree_) {
+        r_draw.drawn_drafts = false;
+        if (r.history && r.history_len > 0) {
+            build_tree_history(h_dtree_, r.n_tokens, r.history, r.history_len, tree_hist_);
+            r_draw.history = tree_hist_.data();
+        }
+    }
     if (!prepare_draw(r_draw, err)) return false;
-    if (batch_use_tree_) sampling_.row_offsets = st_.dtree->depth;
+    if (batch_use_tree_) {
+        sampling_.row_offsets = st_.dtree->depth;
+        if (!sampling_.greedy && sampling_.temperature > 0.0f) sampling_.use_gumbel_fgs = true;
+    }
     return true;
 }
 
 BatchSeg Session::seg_of(const model::BatchView& v, int i) {
     Session& se = *static_cast<Session*>(v.ss[i]);
+    const uint32_t sm = (!se.batch_use_tree_ && v.reqs[i].logits == nullptr && can_skip_head(se.m_))
+                            ? effective_skip_mask(v.reqs[i].head_skip_mask(), v.w.segs[(size_t) i].rows, false) : 0u;
+    se.st_.head_skip_mask = sm;
     return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0,
-            se.batch_use_tree_ ? se.st_.dtree : nullptr};
+            se.batch_use_tree_ ? se.st_.dtree : nullptr, sm};
 }
 
 // every row's token and rope position (its session's offset), the drafter's window tokens
@@ -265,7 +313,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-    cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    bool head_deferred = false;
+    for (int k = 0; k < v.n && !head_deferred; ++k)
+        head_deferred = static_cast<const Session*>(v.ss[k])->st_.head_skip_mask != 0u;
+    if (head_deferred) {
+        forward_head_masked(m_, b.x + row * H, b.xn + row * H, st_.logits, (int) T, st_.head_skip_mask, false, v.stream);
+    } else {
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    }
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -274,7 +329,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
     const model::DecodeRequest& r = v.reqs[i];
     const int T = r.n_tokens;
-    draw(T, v.stream);
+    set_acc_path_all(st_, nullptr, 0);
+    draw(T, v.stream, r.tokens);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
     if (batch_use_tree_) {
         batch_use_tree_ = false;
@@ -282,6 +338,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             err = m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError());
             return nullptr;
         }
+        const uint32_t dedup = kernels::gumbel_tree_dedup_mask(h_dtree_.parent, h_dtree_.tokens, T);
         int path[kWindow];
         int32_t out_tok[kWindow];
         int cur = 0, L = 0;
@@ -292,7 +349,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             ++L;
             int child = -1;
             for (int c = cur + 1; c < T; ++c) {
-                if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                if (((dedup >> c) & 1u) && h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
                     child = c;
                     break;
                 }
@@ -300,6 +357,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             if (child < 0) break;
             cur = child;
         }
+        set_acc_path_all(st_, path, L);
         bool need_compact = false;
         for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
         if (need_compact) {
@@ -309,8 +367,11 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             tp.len = L;
             for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
             const size_t r0c = (size_t) st_.rec_row * C, r0v = (size_t) st_.rec_row * HV;
-            kernels::compact_tree_rec(st_.dacc, H, b.rec_h + r0c, b.rec_qkv + r0c, b.rec_gate + r0v,
-                                      b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
+            const bool specla = b.rec_vtilde != nullptr && b.rec_cumg != nullptr;
+            if (!specla || st_.dacc != nullptr)
+                kernels::compact_tree_rec(st_.dacc, H, specla ? nullptr : b.rec_h + r0c, specla ? nullptr : b.rec_qkv + r0c,
+                                          specla ? nullptr : b.rec_gate + r0v, specla ? nullptr : b.rec_beta + r0v,
+                                          specla ? 0 : m_.n_gdn, m_.rows, C, HV, tp, v.stream);
             const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
             kernels::KvCompactPlan plan{};
             auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
@@ -352,6 +413,8 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         std::copy(out_tok, out_tok + L, h_picks_);
         return h_picks_;
     }
+    if (st_.head_skip_mask != 0u && r.lm_head_skips != nullptr)
+        for (uint32_t sm = st_.head_skip_mask; sm != 0u; sm &= sm - 1u) ++(*r.lm_head_skips);
     return h_picks_ + (T - v.head[i]);   // the driver reads the window's last head[i] rows
 }
 
@@ -453,6 +516,7 @@ Result Session::settle(int64_t pos, bool defer) {
         wide_ = false;
         st_.alt_ready = false;
         st_.state_written = false;
+        st_.acc_path_len = 0;
         if (m_.n_gdn &&
             cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
             return fail("clearing the recurrent state failed");
@@ -461,6 +525,7 @@ Result Session::settle(int64_t pos, bool defer) {
             const core::OnDevice on(dev);
             ss.alt_ready = false;
             ss.state_written = false;
+            ss.acc_path_len = 0;
             if (card.n_gdn &&
                 cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
                 cleared = false;
@@ -532,6 +597,8 @@ Result Session::commit_rows(int n, int T) {
         commit_window(m_, st_, n, st_.side, written);
         cudaEventRecord(st_.join, st_.side);
         commit_pending_ = true;
+    } else {
+        st_.acc_path_len = 0;
     }
     if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
         const core::OnDevice on(dev);
@@ -545,6 +612,8 @@ Result Session::commit_rows(int n, int T) {
             commit_window(card, ss, n, ss.side, card_written);
             cudaEventRecord(ss.join, ss.side);
             commit_pending_ = true;
+        } else {
+            ss.acc_path_len = 0;
         }
     })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     return {};
@@ -613,9 +682,39 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-void Session::draw(int T, cudaStream_t stream) {
-    kernels::sample_tokens(st_.logits, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
-                           st_.picks, stream);
+void Session::draw(int T, cudaStream_t stream, const int32_t* win_tokens) {
+    const uint32_t sm = st_.head_skip_mask;
+    if (sm == 0u || win_tokens == nullptr) {
+        kernels::sample_tokens(st_.logits, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
+                               st_.picks, stream);
+        return;
+    }
+    for (int r0 = 0; r0 < T; ) {
+        if (r0 < 32 && ((sm >> r0) & 1u)) {
+            int r1 = r0 + 1;
+            while (r1 < T && r1 < 32 && ((sm >> r1) & 1u)) ++r1;
+            cudaMemcpyAsync(st_.picks + r0, win_tokens + r0 + 1, (size_t) (r1 - r0) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream);
+            r0 = r1;
+            continue;
+        }
+        int r1 = r0 + 1;
+        while (r1 < T && (r1 >= 32 || !((sm >> r1) & 1u))) ++r1;
+        kernels::SamplerParams sp = sampling_;
+        sp.counter += (uint64_t) r0;
+        if (sp.n_drawn > r0) {
+            sp.n_drawn -= r0;
+            if (sp.drafts) sp.drafts += r0;
+            if (sp.q_ids) sp.q_ids += (size_t) r0 * sp.q_n;
+            if (sp.q_p) sp.q_p += (size_t) r0 * sp.q_n;
+        } else { sp.n_drawn = 0; }
+        if (sp.top_ids) sp.top_ids += (size_t) r0 * sp.n_top;
+        if (sp.dice_margin_out) sp.dice_margin_out += r0;
+        kernels::sample_tokens(st_.logits + (size_t) r0 * g_.n_vocab, r1 - r0, g_.n_vocab,
+                               history_len_ > 0 ? (d_hist_ + (size_t) r0 * history_len_) : nullptr, history_len_, sp,
+                               st_.picks + r0, stream);
+        r0 = r1;
+    }
 }
 
 }  // namespace basalt::dense

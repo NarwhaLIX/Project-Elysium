@@ -24,6 +24,7 @@ from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
+from serve.purity import health_payload
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
@@ -503,26 +504,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_state(self, self.server.ui_state,
                                  may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
-                if router.registering and not router.services:
-                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
-                                            "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
-                shown = router.shown()
-                load = shown.load_progress()
-                body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                        "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                        "percent": load.get("percent") if load else None, "swap": router.swap_status(),
-                        **router.extra_fields()}
-                if shown.loading and getattr(shared, "health_loading_503", False):
-                    # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
-                    pct = body["percent"]
-                    message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
-                        (load or {}).get("kind"), "loading the model's weights")
-                    return self._json(503, {**body, "status": "loading",
-                                            "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
-                                            "message": message},
-                                      {"Retry-After": str(RETRY_AFTER_S)})
-                self._json(200, body)
+                code, body, hdrs = health_payload(router, shared, RETRY_AFTER_S)
+                return self._json(code, body, hdrs)
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return

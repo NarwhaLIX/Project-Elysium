@@ -241,7 +241,7 @@ public:
     int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const;
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
-    void note_grammar_draft(bool pruned, bool added);
+    void note_grammar_draft(bool pruned, bool added, uint32_t forced_mask = 0);
     bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && (!own_drafts_ || greedy); }
     int before_window(int T, int64_t at);
     int32_t* history_stage();
@@ -256,6 +256,8 @@ public:
     int accept_drafts(int T);
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
+    uint32_t grammar_forced_mask_ = 0;
+    uint8_t slot_type_[32] = {};
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {

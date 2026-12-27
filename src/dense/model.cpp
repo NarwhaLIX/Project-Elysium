@@ -153,6 +153,7 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
+    f += (size_t) g.gdn_layers() * W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + W;         // SpecLA v_tilde/cum_g + acc_path
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd, rows);
@@ -731,6 +732,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.iota = a.take<int32_t>(W);
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
+    b.acc_path = a.take<int32_t>(W);
     if (g.gdn_layers() > 0) {
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         const size_t ng = (size_t) m->n_gdn;
@@ -738,6 +740,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.rec_h = a.take<float>(ng * W * (size_t) g.conv_channels());
         b.rec_gate = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
         b.rec_beta = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
+        b.rec_vtilde = a.take<float>(ng * W * (size_t) g.value_width());
+        b.rec_cumg = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
         b.gab = a.take<float>(2 * W * (size_t) g.gdn_v_heads);
         if (cudaStreamCreateWithPriority(&m->gate_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->gate_fork, cudaEventDisableTiming) != cudaSuccess ||

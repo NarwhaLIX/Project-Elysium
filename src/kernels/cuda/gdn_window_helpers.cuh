@@ -124,6 +124,8 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
     if (a.y) a.y += r0 * vd;
     if (a.y16) a.y16 += r0 * vd;
     if (a.o) a.o += r0 * vd;
+    if (a.v_tilde) a.v_tilde += r0 * vd;
+    if (a.cum_g) a.cum_g += r0 * a.h_v;
     a.yq = static_cast<char*>(a.yq) + r0 * (vd / 32) * sizeof(Q81);
     return a;
 }

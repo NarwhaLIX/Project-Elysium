@@ -357,7 +357,9 @@ std::string default_fixtures(const std::string& root, const std::string& built) 
 }
 
 std::string community_refusal(const std::vector<std::string>& extra, const std::string& plan_answer) {
-    const std::vector<std::string> lossy = split(plan_field(plan_answer, "lossy"), ',');
+    std::vector<std::string> lossy;
+    for (const auto& f : split(plan_field(plan_answer, "lossy"), ','))
+        if (!f.empty() && f != "none") lossy.push_back(f);
     if (!lossy.empty()) {
         std::string list;
         for (const auto& f : lossy) list += (list.empty() ? "" : ", ") + f;

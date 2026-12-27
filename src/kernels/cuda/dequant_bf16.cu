@@ -283,21 +283,68 @@ __device__ __forceinline__ float e4m3_dev(uint8_t c) {
     const float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float) m * 0.001953125f;
     return (c & 0x80u) ? -v : v;
 }
-__constant__ float kE2M1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+__constant__ float kE2M1Signed[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+__device__ __forceinline__ uint32_t pack_bf2(float a, float b) { return (uint32_t) f2bf(a) | ((uint32_t) f2bf(b) << 16); }
 __global__ void dequant_f8_bf16_k(const uint8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o) {
+    const int64_t v = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, nv = cols >> 3;
+    if (v >= nv) return;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const int64_t gr = r0 + r;
+        const float sc = rs ? rs[gr] : (s ? *s : 1.0f);
+        const uint2 pk = reinterpret_cast<const uint2*>(q + gr * cols)[v];
+        uint4 out;
+        out.x = pack_bf2(e4m3_dev(pk.x & 255u) * sc, e4m3_dev((pk.x >> 8) & 255u) * sc);
+        out.y = pack_bf2(e4m3_dev((pk.x >> 16) & 255u) * sc, e4m3_dev(pk.x >> 24) * sc);
+        out.z = pack_bf2(e4m3_dev(pk.y & 255u) * sc, e4m3_dev((pk.y >> 8) & 255u) * sc);
+        out.w = pack_bf2(e4m3_dev((pk.y >> 16) & 255u) * sc, e4m3_dev(pk.y >> 24) * sc);
+        reinterpret_cast<uint4*>(o + r * cols)[v] = out;
+    }
+}
+__global__ void dequant_f8_bf16_scalar_k(const uint8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; if (i >= rows * cols) return;
     const int64_t r = i / cols;
-    o[i] = f2bf((float) ((double) e4m3_dev(q[(r0 + r) * cols + (i % cols)]) * (rs ? (double) rs[r0 + r] : (s ? (double) (*s) : 1.0))));
+    o[i] = f2bf(e4m3_dev(q[(r0 + r) * cols + (i % cols)]) * (rs ? rs[r0 + r] : (s ? *s : 1.0f)));
 }
 __global__ void dequant_nvfp4s_bf16_k(const uint8_t* __restrict__ q, const uint8_t* __restrict__ sc, const float* __restrict__ ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o, bool tiled) {
+    const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, ng = cols >> 4;
+    if (g >= ng) return;
+    const int64_t c = g << 4;
+    const float gs = ws2 ? *ws2 : 1.0f;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const int64_t gr = r0 + r;
+        const int64_t si = tiled ? (((gr >> 7) * (cols >> 6) + (c >> 6)) * 512 + (gr & 31) * 16 + ((gr & 127) >> 5) * 4 + (g & 3)) : (gr * ng + g);
+        const float s_blk = e4m3_dev(sc[si]) * gs;
+        const uint2 pk = reinterpret_cast<const uint2*>(q + gr * (cols >> 1))[g];
+        auto conv4 = [&](uint32_t w) -> uint2 {
+            return {pack_bf2(kE2M1Signed[w & 15u] * s_blk, kE2M1Signed[(w >> 4) & 15u] * s_blk),
+                    pack_bf2(kE2M1Signed[(w >> 8) & 15u] * s_blk, kE2M1Signed[(w >> 12) & 15u] * s_blk)};
+        };
+        const uint2 a = conv4(pk.x), b = conv4(pk.x >> 16), d = conv4(pk.y), e = conv4(pk.y >> 16);
+        uint4* dst = reinterpret_cast<uint4*>(o + r * cols) + (g << 1);
+        dst[0] = {a.x, a.y, b.x, b.y}; dst[1] = {d.x, d.y, e.x, e.y};
+    }
+}
+__global__ void dequant_nvfp4s_bf16_scalar_k(const uint8_t* __restrict__ q, const uint8_t* __restrict__ sc, const float* __restrict__ ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o, bool tiled) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; if (i >= rows * cols) return;
     const int64_t r = i / cols, c = i % cols, gr = r0 + r;
-    const int64_t si = tiled ? (((gr >> 7) * (cols >> 6) + (c >> 6)) * 512 + (gr & 31) * 16 + ((gr & 127) >> 5) * 4 + ((c >> 4) & 3)) : (gr * (cols >> 4) + (c >> 4));
-    const uint8_t b = q[gr * (cols / 2) + (c >> 1)], nib = (c & 1) ? (b >> 4) : (b & 0xFu);
-    o[i] = f2bf((float) ((double) ((nib & 8u) ? -kE2M1Mag[nib & 7u] : kE2M1Mag[nib & 7u]) * (double) e4m3_dev(sc[si]) * (ws2 ? (double) (*ws2) : 1.0)));
+    const int64_t si = tiled ? (((gr >> 7) * (cols >> 6) + (c >> 6)) * 512 + (gr & 31) * 16 + ((gr & 127) >> 5) * 4 + ((c >> 4) & 3)) : (gr * ((cols + 15) >> 4) + (c >> 4));
+    const uint8_t b = q[gr * ((cols + 1) >> 1) + (c >> 1)], nib = (c & 1) ? (b >> 4) : (b & 0xFu);
+    o[i] = f2bf(kE2M1Signed[nib] * (e4m3_dev(sc[si]) * (ws2 ? *ws2 : 1.0f)));
 }
 }  // namespace
-void dequant_f8_to_bf16(const uint8_t* q, const float* s, const float* rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st) { if (rows > 0 && cols > 0) { dequant_f8_bf16_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, s, rs, r0, rows, cols, o); if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_f8: %s", cudaGetErrorString(e)); core::end_engine(1); } } }
-void dequant_nvfp4_split_to_bf16(const uint8_t* q, const uint8_t* sc, const float* ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st, bool tiled) { if (rows > 0 && cols > 0) { dequant_nvfp4s_bf16_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, sc, ws2, r0, rows, cols, o, tiled); if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_nvfp4_split: %s", cudaGetErrorString(e)); core::end_engine(1); } } }
+void dequant_f8_to_bf16(const uint8_t* q, const float* s, const float* rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st) {
+    if (rows <= 0 || cols <= 0) return;
+    const bool vec = (cols & 7) == 0 && (reinterpret_cast<uintptr_t>(q) & 7u) == 0u && (reinterpret_cast<uintptr_t>(o) & 15u) == 0u;
+    if (vec) dequant_f8_bf16_k<<<dim3((unsigned) (((cols >> 3) + 255) / 256), (unsigned) (rows < 65535 ? rows : 65535)), 256, 0, (cudaStream_t) st>>>(q, s, rs, r0, rows, cols, o);
+    else dequant_f8_bf16_scalar_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, s, rs, r0, rows, cols, o);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_f8: %s", cudaGetErrorString(e)); core::end_engine(1); }
+}
+void dequant_nvfp4_split_to_bf16(const uint8_t* q, const uint8_t* sc, const float* ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st, bool tiled) {
+    if (rows <= 0 || cols <= 0) return;
+    const bool vec = (cols & (tiled ? 63 : 15)) == 0 && (reinterpret_cast<uintptr_t>(q) & 7u) == 0u && (reinterpret_cast<uintptr_t>(o) & 15u) == 0u;
+    if (vec) dequant_nvfp4s_bf16_k<<<dim3((unsigned) (((cols >> 4) + 255) / 256), (unsigned) (rows < 65535 ? rows : 65535)), 256, 0, (cudaStream_t) st>>>(q, sc, ws2, r0, rows, cols, o, tiled);
+    else dequant_nvfp4s_bf16_scalar_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, sc, ws2, r0, rows, cols, o, tiled);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_nvfp4_split: %s", cudaGetErrorString(e)); core::end_engine(1); }
+}
 
 }  // namespace basalt::kernels

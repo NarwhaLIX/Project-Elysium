@@ -15,8 +15,10 @@ void SessionRequest::decode_state_begin() {
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
-    if (rt_.sfx && (!in_slot || solo_req))
+    if (rt_.sfx && (!in_slot || solo_req)) {
         rt_.sfx->sync(ids32.data(), ids32.size());
+        rt_.sfx->freeze_prompt();
+    }
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -79,6 +81,7 @@ void SessionRequest::fill_drafts(int T, bool from_sfx) {
     for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     own_drafts_ = !from_sfx;
     grammar_mutated_ = false;
+    grammar_forced_mask_ = 0;
 }
 
 int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
@@ -91,9 +94,13 @@ int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match)
     return lim;
 }
 
-void SessionRequest::note_grammar_draft(bool pruned, bool added) {
+void SessionRequest::note_grammar_draft(bool pruned, bool added, uint32_t forced_mask) {
     if (added) own_drafts_ = false;
     if (pruned || added) grammar_mutated_ = true;
+    grammar_forced_mask_ = forced_mask << 1;   // drafts live in window slots 1..T-1
+    for (int i = 0; i < 32; ++i)
+        slot_type_[i] = ((grammar_forced_mask_ >> i) & 1u) ? basalt::model::DecodeRequest::kSlotForcedGrammar
+                                                           : basalt::model::DecodeRequest::kSlotNormal;
 }
 
 // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
@@ -138,6 +145,10 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    if (T > 1 && e0 == 0 && req_logprobs < 0 && ppl == nullptr && !script_guard.on && !req_bias_present && grammar_forced_mask_ != 0u) {
+        d.slot_type = slot_type_;
+        d.forced_grammar_mask = grammar_forced_mask_;
+    }
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
@@ -264,6 +275,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    sl.sfx->index_prompt(runtime_.live.data(), runtime_.live.size());
 }
 
 Flow SessionRequest::restore_image() {

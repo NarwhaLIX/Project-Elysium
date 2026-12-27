@@ -99,13 +99,22 @@ __device__ __forceinline__ void e2m1_block_adj(const float* x, float inv, uint32
         w[j >> 2] |= (uint32_t) (c & 0xFFu) << (8 * (j & 3));
     }
 }
+__device__ __forceinline__ uint32_t e2m1_byte_to_bf16x2(uint32_t byte) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    uint32_t bf2; const uint16_t b16 = (uint16_t) (byte & 0xFFu);
+    asm("{ .reg .b8 t; cvt.u8.u16 t, %1; cvt.rn.bf16x2.e2m1x2 %0, t; }" : "=r"(bf2) : "h"(b16)); return bf2;
+#else
+    const uint32_t sel = (byte & 7u) | (((byte >> 4) & 7u) << 4); uint32_t bf2;
+    asm("{ .reg .b32 hi, lo; prmt.b32 hi, 0x3F3F3F00, 0x40404040, %1; prmt.b32 lo, 0xC0800000, 0xC0804000, %1; prmt.b32 %0, lo, hi, 0x5140; }"
+        : "=r"(bf2) : "r"(sel));
+    return bf2 | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+#endif
+}
 __device__ __forceinline__ float e2m1_residual_adj(float* x, const uint32_t* w, float sd_g) {
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const uint16_t b = (uint16_t) ((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
-        uint32_t bf2;
-        asm("{ .reg .b8 t; cvt.u8.u16 t, %1; cvt.rn.bf16x2.e2m1x2 %0, t; }" : "=r"(bf2) : "h"(b));
+        const uint32_t bf2 = e2m1_byte_to_bf16x2((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
         x[2 * j] -= __uint_as_float(bf2 << 16) * sd_g;
         x[2 * j + 1] -= __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
         m = fmaxf(m, fmaxf(fabsf(x[2 * j]), fabsf(x[2 * j + 1])));
@@ -124,8 +133,7 @@ __device__ __forceinline__ float e2m1_block_lse_adj(const float* x, uint8_t sb0,
         float e = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint16_t b = (uint16_t) ((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
-            uint32_t bf2; asm("{ .reg .b8 t; cvt.u8.u16 t, %1; cvt.rn.bf16x2.e2m1x2 %0, t; }" : "=r"(bf2) : "h"(b));
+            const uint32_t bf2 = e2m1_byte_to_bf16x2((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
             const float d0 = x[2 * j] - __uint_as_float(bf2 << 16) * sd_g;
             const float d1 = x[2 * j + 1] - __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
             e = fmaf(d0, d0, fmaf(d1, d1, e));

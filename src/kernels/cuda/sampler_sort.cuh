@@ -256,15 +256,21 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
-        int pi = n_keep > 0 ? n_keep - 1 : 0;
-        bool found = false;
-        ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
-            if (!found && (double) u < cum) { pi = i; found = true; }
-            return found;
-        });
-        out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
-                                              : ts.id[pi];
+        if (p.use_gumbel_fgs && n_keep > 0) {
+            out[t] = gumbel_fgs_pick(ts.id, ts.e2, n_keep, row_seed(p, t), row_counter(p, t),
+                                     p.dice_margin_out != nullptr ? p.dice_margin_out + t : nullptr);
+        } else {
+            if (p.use_gumbel_fgs && p.dice_margin_out != nullptr) p.dice_margin_out[t] = 0.0f;
+            const float u = philox_uniform(p.seed, row_counter(p, t));
+            int pi = n_keep > 0 ? n_keep - 1 : 0;
+            bool found = false;
+            ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
+                if (!found && (double) u < cum) { pi = i; found = true; }
+                return found;
+            });
+            out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
+                                                  : ts.id[pi];
+        }
         if (qprob != nullptr && t < nq) {
             const int q = query[t];
             float pq = 0.0f;

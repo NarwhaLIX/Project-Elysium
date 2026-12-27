@@ -70,4 +70,16 @@ void Controller::observe(const Choice& c, int accepted, int lookup_match) {
         for (int i = c.k; i < K_MAX; ++i) mtp_p_[i] += ema_ * (mtp_p_[c.k - 1] - mtp_p_[i]);
 }
 
+bool Controller::pre_draw_qmax_gate(double q_max, double tau_stop) {
+    return q_max >= tau_stop;
+}
+
+bool Controller::allow_pre_draw(double q_max, int k, bool mtp) const {
+    const double t0 = cost_.step_ms(0, false);
+    const double dt = cost_.step_ms(std::clamp(k + 1, 1, K_MAX), mtp) - cost_.step_ms(std::clamp(k, 0, K_MAX), mtp);
+    const double ratio = t0 > 0.0 ? std::clamp(dt / t0, 0.0, 1.0) : 0.5;
+    const double tau_stop = std::clamp(ratio * (1.0 + min_gain_), 0.45, 0.55);
+    return pre_draw_qmax_gate(q_max, tau_stop);
+}
+
 }  // namespace basalt::spec

@@ -174,8 +174,8 @@ private:
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
-    void draw(int T) { draw(T, st_.stream); }
-    void draw(int T, cudaStream_t stream);
+    void draw(int T, const int32_t* win_tokens = nullptr) { draw(T, st_.stream, win_tokens); }
+    void draw(int T, cudaStream_t stream, const int32_t* win_tokens = nullptr);
 
     struct DevFree {
         void operator()(void* p) const { cudaFree(p); }
@@ -207,6 +207,7 @@ private:
     float* lp_buf_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
+    std::vector<int32_t> tree_hist_;
     std::vector<int> lp_scratch_;
     std::vector<std::unique_ptr<void, DevFree>> owned_;
 };

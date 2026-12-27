@@ -49,6 +49,8 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     pend_T_ = 0;
     committed_ = -1;
+    st_.acc_path_len = 0;
+    for (SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get()) p->acc_path_len = 0;
     int64_t h[4];
     std::memcpy(h, head, sizeof h);
     const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
@@ -232,6 +234,8 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
     }
     pend_T_ = 0;
     committed_ = -1;
+    st_.acc_path_len = 0;
+    for (SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get()) p->acc_path_len = 0;
     return {};
 }
 

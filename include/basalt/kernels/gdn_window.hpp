@@ -63,6 +63,8 @@ struct DecRecArgs {
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
     const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
+    float* v_tilde = nullptr;               // optional [n_tok][h_v * S] FP32 SpecLA delta export
+    float* cum_g = nullptr;                 // optional [n_tok][h_v] FP32 SpecLA cumulative decay export
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
@@ -132,8 +134,19 @@ struct GdnCommitLayers {
     // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
     const int32_t* in_place = nullptr;
+    const float *v_tilde = nullptr, *cum_g = nullptr;
+    size_t v_stride = 0;
+    const int32_t* acc_path = nullptr;
 };
-/// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);
+struct GdnSpeclaCommitArgs {
+    float* state = nullptr;
+    const float *h = nullptr, *qkv = nullptr, *v_tilde = nullptr, *gate = nullptr, *cum_g = nullptr;
+    size_t state_stride = 0, h_stride = 0, v_stride = 0, gb_stride = 0;
+    int C = 0, h_k = 0, h_v = 0, n_layers = 0;
+    const int32_t *d_n_acc = nullptr, *d_acc_path = nullptr;
+    int conv_only = 0;
+};
+void gdn_specla_commit_layers(const GdnSpeclaCommitArgs& args, void* stream, int blocks = 64, int max_a = 32);
 
 }  // namespace basalt::kernels

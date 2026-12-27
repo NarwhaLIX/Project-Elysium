@@ -89,6 +89,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
     bool grammar_added = false;
+    uint32_t grammar_forced_mask = 0;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
@@ -104,10 +105,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
         // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
         const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
-        if (gr.pruned || gr.added) {
+        if (gr.pruned || gr.added || gr.forced_mask != 0u) {
             T = w.T = gr.n + 1;
-            w.from_grammar = true;
+            if (gr.pruned || gr.added) w.from_grammar = true;
             grammar_added = gr.added;
+            grammar_forced_mask = gr.forced_mask << 1;
             if (!w.from_sfx) w.n_neural = gr.kept;
         }
     }
@@ -122,6 +124,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    if (T > 1 && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && grammar_forced_mask != 0u)
+        w.d.forced_grammar_mask = grammar_forced_mask;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());

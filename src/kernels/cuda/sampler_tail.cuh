@@ -3,6 +3,7 @@
 #pragma once
 
 #include "sampler_common.cuh"
+#include "gumbel_fgs.cuh"
 
 #include "basalt/kernels/sampler.hpp"
 #include "philox.cuh"
@@ -138,7 +139,8 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
         softmax_into(n_keep);
         if (lane == 0) {
             double entropy = 0.0;
-            for (int i = 0; i < n_keep; ++i) entropy += -(double) scr[i] * ::log((double) scr[i]);
+            for (int i = 0; i < n_keep; ++i)
+                if (scr[i] > 0.0) entropy += -(double) scr[i] * ::log((double) scr[i]);
             float score[64];
             int idx[64];
             for (int i = 0; i < n_keep; ++i) {
@@ -227,22 +229,27 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
         if (lane == 0)
             for (int i = 0; i < n_keep; ++i) {
                 const double q = scr[i] / sum;
-                entropy -= q * ::log(q);
+                if (q > 0.0) entropy -= q * ::log(q);
             }
         entropy = __shfl_sync(kFullMask, entropy, 0);
         const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
         const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
         scale = 1.0f / fmaxf(dyn, 1e-6f);
     }
-    if (scale != 1.0f)
-        for (int i = 0; i < n_keep; ++i) x[i] *= scale;
+    __syncwarp();
+    if (scale != 1.0f) {
+        for (int i = lane; i < n_keep; i += 32) x[i] *= scale;
+        __syncwarp();
+    }
     if (p.smooth_factor > 0.0f) {
         const float h = x[0];
         const float kq = (3.0f - p.smooth_curve) * 0.5f, sq = (p.smooth_curve - 1.0f) * 0.5f;
-        for (int i = 0; i < n_keep; ++i) {
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) {
             const float d = x[i] - h;
             x[i] = -(kq * p.smooth_factor * d * d) + (sq * p.smooth_factor * d * d * d) + h;
         }
+        __syncwarp();
     }
 }
 
@@ -264,7 +271,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
-        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)
@@ -309,18 +316,26 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
-        double cum = 0.0;
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
-        for (int i = 0; i < n_keep; ++i) {
-            cum += ex[i];
-            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
-        }
-        if (t < p.n_drawn && n_keep > 0) {
-            pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+        if (p.use_gumbel_fgs && n_keep > 0) {
+            pick = gumbel_fgs_pick(sel_ids, ex, n_keep, row_seed(p, t), row_counter(p, t),
+                                   p.dice_margin_out != nullptr ? p.dice_margin_out + t : nullptr);
             for (int i = 0; i < n_keep; ++i)
                 if (sel_ids[i] == pick) { pi = i; break; }
+        } else {
+            if (p.use_gumbel_fgs && p.dice_margin_out != nullptr) p.dice_margin_out[t] = 0.0f;
+            const float u = philox_uniform(p.seed, row_counter(p, t));
+            double cum = 0.0;
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
+            }
+            if (t < p.n_drawn && n_keep > 0) {
+                pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+                for (int i = 0; i < n_keep; ++i)
+                    if (sel_ids[i] == pick) { pi = i; break; }
+            }
         }
         out[t] = pick;
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;

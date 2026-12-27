@@ -46,7 +46,6 @@ expf 1 include/basalt/kernels/gdn_commit.cuh
 expf 10 include/basalt/kernels/head_proxy.cuh
 expf 2 src/kernels/cuda/dense_ops_rows.cuh
 expf 4 src/kernels/cuda/gdn_prompt.cu
-expf 15 src/kernels/cuda/gdn_window.cu
 expf 1 src/kernels/cuda/gu2.cuh
 expf 1 src/kernels/cuda/iq_kernels_down.cuh
 expf 1 src/kernels/cuda/iq_kernels_quant.cuh

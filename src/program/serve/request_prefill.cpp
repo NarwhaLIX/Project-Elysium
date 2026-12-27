@@ -1,6 +1,7 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
 #include "prompt_parts.hpp"
 #include "request.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 namespace basalt::program::serve {
 
@@ -23,9 +24,9 @@ Flow Request::read_prompt() {
     for (int i = 0; i < 4; ++i) req_sp.think_close_seq[i] = req_think_close_seq[i];
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
-    req_sp.seed = req_seed_given ? req_seed
-                                 : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    req_sp.seed = req_seed_given ? req_seed : (unsigned long long) basalt::kernels::gumbel_csprng_seed_host();
     req_sp.draw_drafts = !req_seed_given;   // a given seed fixes the reply at any window (sampler.hpp)
+    req_sp.use_gumbel_fgs = req_seed_given && !req_sp.greedy;
     req_sp.min_p = req_min_p;
     req_sp.penalty_last_n = req_penalty_last_n;   // 0..kPenaltyWindowCap: request_parse refuses a wider window
     req_sp.penalty_repeat = req_penalty_repeat;
