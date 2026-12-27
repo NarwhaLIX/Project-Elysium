@@ -116,45 +116,21 @@ Verified directly against `main @ d7d6638`. Full implementation notes live in [d
 
 Detailed commit notes: [docs/elysium/what-we-did.md](docs/elysium/what-we-did.md).
 
-## Benchmarks (Blank — Awaiting Verified Run)
+## Benchmarks (Execution Pipeline — Awaiting Verified Runs)
 
-All tables are intentionally empty until cold, reproducible runs are executed on target hardware. Capture headers, methodology, and `cpu_mtp_drafter_test --bench-mtp` notes are in [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
+All measurement cells are intentionally blank (`—` / `TBD`) until cold, reproducible 1v1 runs against Stock Basalt (`8799025`) are captured and archived. Full model tables (`A1–A8`, `B1–B5`, `W1–W6`, `S1–S3`), fairness controls, required metadata headers, and reproduction commands live in [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
 
-### Capture Metadata
+### 1v1 Benchmark Matrix Overview (`Stock Basalt 8799025` vs. `Project Elysium`)
 
-| Field | Value |
-| --- | --- |
-| Revision / build flags | `—` |
-| GPU / VRAM / driver / power limit | `—` |
-| CPU / RAM topology / storage | `—` |
-| Model / format / quant / expert tiers | `—` |
-| Lossy flags (`/health` `lossless_certified`) | `—` |
+| Class | Scope & Models | Regimes & Controls | Status |
+| :--- | :--- | :--- | :---: |
+| **Class A — VRAM + RAM** | `A1–A8` (`Qwen4-35B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`, `Mistral-5-Nano`, `Gemma-4-26B`, `Hy4-flash`, `DeepSeek-V4.1-Flash`, `Inkling-2-Mini` / `Muse-Glimmer`) | 0 SSD spill; `4K/16K/32K -> 256` (`N=3`), 3-turn Code/Diff, 50 OpenCode JSON (`--grammar on`), 4K KLD, `AR == SpecDec` (greedy + Gumbel-FGS), `/health` `lossless_certified == true` | `TBD` |
+| **Class B — Fat Models (3-Tier NVMe)** | `B1–B5` (`Qwen3.8-FN` IQ1_S & NVFP4, `Mistral-5-Nano`, `ERNIE-5.5-Flash`, `DeepSeek-V4.1-Flash` IQ1_M, `GLM-5.3-Flash`) | Tight RAM forcing `placed file > 0` on aged-shard NVMe (`io_uring`, `FileReads`, `RLS_ExactC_v05`, `--min-expert-slots` / `--max-itl-ms`) | `TBD` |
+| **Class C — Windows 11 Laptop** | `W1–W6` (`Qwen4-35B` NVFP4 & STQ, `Gemma-4-26B`, `Mistral-5-Nano`, `Qwen3.8-FN` IQ1_S) | Display-attached `12 GB` VRAM + `32 GB` RAM; Run C-pre (post-E2b) & Run C-post (post-E3); sequential execution on spillover, `--ple-io direct` vs. `ram`, `--preload-mode` A/B, `nsys` `cuEventSynchronize == 0` | `TBD` |
+| **Direct-HF Side-Table** | `S1` (`Qwen3.5-122B-A10B` NVFP4, `9` shards; `S2`/`S3` deferred pending `qwen3moe` adapters) | Asymmetric `0×`-conversion Direct-HF `.safetensors` models Stock Basalt cannot load (never conflated with Stock Basalt 1v1s) | `TBD` |
+| **Long-Horizon Core (`LH-1` – `LH-5`)** | `128K` 3-hop needle + `1K–2K` gen (`LH-1`), 12-turn coding agent loop (`LH-2`), 20-turn domain-shift NVMe spillover (`LH-3`), `2,048`-tok greedy + `1,024`-tok Gumbel exactness marathon (`LH-4`), 10-min mixed-load/leak check (`LH-5`) | `3/3` hops exact, `first_diff == -1`, `leak_delta_mib <= +64 MiB`, `handle_or_fd_delta == 0`, `0` stalls `> 60 s`, `check_output_sanity()` PASS | `TBD` |
 
-### Decode & Speculative Decoding (`bin/basalt-bench`)
-
-| Mode | Context | `conv` | `struct` | `prose` | `grammar` | `decode_tps` | `accept %` | Avg `draft len` | `ms/window` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Plain (`--spec 0`) | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-| Lossless default SpecDec | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-| Opt-in lossy (specify flags) | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-
-### Prefill (`bin/basalt-bench`)
-
-| Offload Tier | `prefill_4k_tps` | `prefill_16k_tps` | `prefill_32k_tps` | `prefill_64k_tps` | `prefill_128k_tps` | Peak VRAM | Peak Host RAM |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| GPU-only | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-| VRAM + RAM | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-| VRAM + RAM + SSD | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-
-### Quality, Parity & Serving Soak (`ppl_gate.py`, `--quality`, `serve_soak.py`)
-
-| Suite | Model / Ref | `KLD` | `Top-1 %` | `PPL` | `AR == SpecDec` | Streams / Duration | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `--quality` (BF16 ref) | `—` | `—` | `—` | `—` | `—` | `—` | `TBD` |
-| `tools/ppl_gate.py` | `—` | `—` | `—` | `—` | `—` | `—` | `TBD` |
-| `tools/serve_soak.py` | `—` | `—` | `—` | `—` | `—` | `—` | `TBD` |
-
-### Reproduction Commands
+### Quick Reproduction Commands
 
 ```sh
 bin/basalt-bench --hardware
