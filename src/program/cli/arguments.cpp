@@ -62,6 +62,21 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_gpu_same: o.diag_gpu_same = true; break;
     case Flag::diag_gpu_trace: o.diag_gpu_trace = text; break;
     case Flag::diag_gpu_ref: o.diag_gpu_ref = text; break;
+    case Flag::lossy_fp8_prefill:
+        o.lossy_fp8_prefill = true;
+        o.lossy.push_back({"--lossy-fp8-prefill", "--lossy-fp8-prefill: W8A8 FP8 activation quantization enabled during prefill"});
+        basalt::log::warn("basalt elysium", "lossless purity disabled: --lossy-fp8-prefill active");
+        break;
+    case Flag::lossy_fp4_prefill:
+        o.lossy_fp4_prefill = true;
+        o.lossy.push_back({"--lossy-fp4-prefill", "--lossy-fp4-prefill: lossy S=1/S=2 FP4 activation quantization enabled during prefill"});
+        basalt::log::warn("basalt elysium", "lossless purity disabled: --lossy-fp4-prefill active");
+        break;
+    case Flag::lossy_gdn_tc:
+        o.lossy_gdn_tc = true;
+        o.lossy.push_back({"--lossy-gdn-tc", "--lossy-gdn-tc: TF32/BF16 tensor-core GDN prefill enabled"});
+        basalt::log::warn("basalt elysium", "lossless purity disabled: --lossy-gdn-tc active");
+        break;
     case Flag::image: o.images.push_back(text); break;
     case Flag::image_at: o.image_at.push_back(v.number); break;
     case Flag::image_pad_id: o.image_pad_id = v.number; o.image_pad_given = true; break;

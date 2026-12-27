@@ -128,6 +128,9 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    bool lossy_fp8_prefill = false;   ///< opt-in lossy W8A8 FP8 prefill (default off)
+    bool lossy_fp4_prefill = false;   ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
+    bool lossy_gdn_tc = false;        ///< opt-in lossy TF32/BF16 GDN prefill (default off)
 };
 
 struct DecodeRequest {

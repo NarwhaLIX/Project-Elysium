@@ -50,10 +50,12 @@ namespace wg = kernels::wgemm;
 // window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
 // kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
-static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
+static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P || type == kTypeBf16; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
-// F8 and NVFP4 planes (their products apply it)
-static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
+// F8, BF16, NVFP4 split and NVFP4 planes (their products apply it)
+static inline const float* post_scale(const Linear& l) {
+    return l.type == kTypeF8 || l.type == kTypeNvfp4Planes || l.type == kTypeBf16 || l.type == kTypeNvfp4Split ? nullptr : l.scale;
+}
 static inline int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 static inline int64_t draft_vocab(const Model& m) {
@@ -63,7 +65,7 @@ static inline int64_t draft_vocab(const Model& m) {
 
 // rows 0..T-1 of x readied for products of `type`
 static inline const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
-    if (on_wg(type)) {
+    if (on_wg(type) || type == kTypeNvfp4Split) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
@@ -73,7 +75,7 @@ static inline const void* wact(Model& m, const float* x, int type, int64_t cols,
 // the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
 static inline const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
                   cudaStream_t s) {
-    if (on_wg(type)) {
+    if (on_wg(type) || type == kTypeNvfp4Split) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
     }
@@ -83,7 +85,7 @@ static inline const void* wnorm(Model& m, const float* x, const float* w, float*
 // the same for BF16 rows (the residual)
 static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
                   cudaStream_t s) {
-    if (on_wg(type)) {
+    if (on_wg(type) || type == kTypeNvfp4Split) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
     }
@@ -116,7 +118,9 @@ static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, 
 }
 static inline wg::Call wcall(const Linear& l, wg::Epilogue epi = wg::Epilogue::Store) {
     wg::Call c;
-    c.fmt = l.type == kTypeF8 ? wg::Format::F8 : l.type == kTypeQ8P ? wg::Format::Q8 : wg::Format::Nvfp4;
+    c.fmt = l.type == kTypeBf16 ? wg::Format::Bf16
+          : l.type == kTypeF8   ? wg::Format::F8
+          : l.type == kTypeQ8P  ? wg::Format::Q8 : wg::Format::Nvfp4;
     c.K = l.cols;
     c.epi = epi;
     return c;
@@ -135,6 +139,7 @@ static inline void prod(Model& m, const Linear& l, const void* xq, float* y, int
         wg::gemm(c, xq, T, m.ws.w8, s);
         return;
     }
+    if (l.type == kTypeNvfp4Split) { lossless_gemm(m, l, xq, y, T, s, false); return; }
     mmq_run(m, l, xq, y, T, s);
     if (l.scale) kernels::scale_values(y, l.scale, (int64_t) T * l.rows, s);
 }
@@ -167,6 +172,7 @@ static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t*
         wg::gemm(c, yq, T, m.ws.w8, s);
         return;
     }
+    if (l.type == kTypeNvfp4Split) { lossless_prod_add(m, l, yq, x, T, s); return; }
     mmq_run(m, l, yq, m.ws.tmp, T, s);
     kernels::add_scaled(x, m.ws.tmp, l.scale, (int64_t) T * l.rows, s);
 }
@@ -185,7 +191,7 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     }
     WindowScratch& b = m.ws;
     float* out = h ? h : b.h;
-    if (on_wg(gate.type) || on_wg(up.type)) {   // products (their scales applied), then SwiGLU
+    if (on_wg(gate.type) || on_wg(up.type) || gate.type == kTypeNvfp4Split || up.type == kTypeNvfp4Split) {   // products (their scales applied), then SwiGLU
         prod_group(m, x, xq, gate.type, {{&gate, b.g}, {&up, b.u}}, T, s);
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, out, T, gate.rows, gate.rows, s);
     } else {
@@ -201,6 +207,11 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
 // the tensor scale applied
 static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
+    if (l.type == kTypeBf16 || l.type == kTypeNvfp4Split ||
+        (l.type == kTypeF8 && !m.o.lossy_fp8_prefill) || (l.type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill)) {
+        lossless_gemm(m, l, xq, y, T, s, true);
+        return;
+    }
     if (l.type == kTypeF8) {
         prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
         return;
@@ -230,7 +241,10 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
 // planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
 static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
-    if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
+    if (type == kTypeBf16 || type == kTypeNvfp4Split ||
+        (type == kTypeF8 && !m.o.lossy_fp8_prefill) || (type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill))
+        lossless_chunk_act(m, x, type, cols, T, s);
+    else if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
 }
@@ -344,68 +358,22 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
 static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
-    namespace mmq = prefill::mmq;
+    if (chunk) { moe_apply_chunk(m, L, resid, xn, shared, T, s, shared_ready); return; }
     const Geometry& g = m.g;
-    MoeScratch& ms = chunk ? m.moe : m.wmoe;
+    MoeScratch& ms = m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
-    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
-        if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
-        else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
+        kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
-            namespace fp4 = prefill::fp4;
-            const int pairs = n * K;
-            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
-            fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
-            fp4::Product p;
-            p.base = L.experts;
-            p.stride = ex.blob;
-            p.blk_off = ms.blk_off;
-            p.blocks = fp4::max_blocks(pairs, E);
-            p.n = E;
-            p.w_rows = 2 * F;
-            p.w_cols = H;
-            p.a4 = ms.a4x;
-            p.gs = ms.gsx;
-            p.bounds = ms.bounds;
-            p.ids = ms.tok;
-            p.tokens = n;
-            p.swiglu = true;   // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them
-            p.tail_off = kernels::moe::tail_offset(H, F);
-            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
-            p.dst_f16 = h16;
-            p.ld_dst = F;
-            p.two = true;
-            fp4::run(p, s);
-            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
-            fp4::Product d = p;
-            d.swiglu = false;
-            d.ids = nullptr;
-            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
-            d.w_rows = H;
-            d.w_cols = F;
-            d.a4 = ms.a4h;
-            d.gs = ms.gsh;
-            d.tile_off = ms.tile_off;
-            d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);   // the pairs' rows as FP16, half the traffic of the combine's reads
-            d.dst = nullptr;
-            d.dst_ids = ms.dst;
-            d.ld_dst = H;
-            fp4::run(d, s);
-            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
-            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
-            kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
-            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        }
+        kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+        const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+        kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+        kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+        if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+        kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
     }
 }
 
@@ -444,8 +412,8 @@ static inline bool all_of(int type, std::initializer_list<const Linear*> ls) {
         if (l->type != type) return false;
     return true;
 }
-static inline bool all_f8(std::initializer_list<const Linear*> ls) { return all_of(kTypeF8, ls); }
-static inline bool all_nvfp4(std::initializer_list<const Linear*> ls) { return all_of(kTypeNvfp4Planes, ls); }
+static inline bool all_f8(const Model& m, std::initializer_list<const Linear*> ls) { return m.o.lossy_fp8_prefill && all_of(kTypeF8, ls); }
+static inline bool all_nvfp4(const Model& m, std::initializer_list<const Linear*> ls) { return m.o.lossy_fp4_prefill && all_of(kTypeNvfp4Planes, ls); }
 static inline prefill::fp8::Segment f8_seg(const Linear& l, void* dst) { return {(const uint8_t*) l.w, l.rows, l.scale, dst, l.rows}; }
 
 // The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
@@ -463,11 +431,11 @@ static inline void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStrea
 static inline void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
     chunk_act(m, a, l.type, cols, T, s);
-    if (l.type == kTypeF8) {
+    if (l.type == kTypeF8 && m.o.lossy_fp8_prefill) {
         chunk_residual_f8(m, l, T, s);
         return;
     }
-    if (l.type == kTypeNvfp4Planes) {
+    if (l.type == kTypeNvfp4Planes && m.o.lossy_fp4_prefill) {
         prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
         return;
     }
@@ -536,7 +504,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
-    const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
+    const bool f8 = all_f8(m, {&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4(m, {&L.q, &L.k, &L.v, &L.o});
     if (f8 || nvfp4) {
         // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
         // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
@@ -619,7 +587,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
     const int H = g.n_embd, VD = g.value_width(), HV = g.gdn_v_heads;
     float* state = st.gdn + (size_t) gi * st.gdn_floats;
     float* hist = state + (size_t) g.gdn_state * HV * g.gdn_state;
-    const bool f8 = all_f8({&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4({&L.qkv, &L.z, &L.out});
+    const bool f8 = all_f8(m, {&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4(m, {&L.qkv, &L.z, &L.out});
     if (f8 || nvfp4) {
         // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
         // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
@@ -636,12 +604,12 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         if (f8) {
             kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
-                                         (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
+                                         (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV, nullptr, nullptr, nullptr, m.o.lossy_gdn_tc);
             chunk_residual_f8(m, L.out, T, s);
             return;
         }
         kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
-                                     nullptr, nullptr, bf(b.yn), b.hmax, HV);
+                                     nullptr, nullptr, bf(b.yn), b.hmax, HV, nullptr, nullptr, nullptr, m.o.lossy_gdn_tc);
         chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
         return;
     }
@@ -653,7 +621,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
         gemm(m, L.z, b.z, T, s);
     }
     kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-    kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
+    kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV, nullptr, nullptr, m.o.lossy_gdn_tc);
     chunk_residual(m, L.out, b.yn, VD, T, s);
 }
 
@@ -677,7 +645,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
-    if (all_nvfp4({&L.gate, &L.up, &L.down})) {
+    if (all_nvfp4(m, {&L.gate, &L.up, &L.down})) {
         // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
         // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
         uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
@@ -688,7 +656,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
         return;
     }
-    if (all_f8({&L.gate, &L.up, &L.down})) {
+    if (all_f8(m, {&L.gate, &L.up, &L.down})) {
         // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
         prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
         const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};

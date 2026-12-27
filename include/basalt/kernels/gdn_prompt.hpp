@@ -11,7 +11,7 @@
 
 namespace basalt::kernels {
 
-/// Whether these kernels take a model's GDN geometry (32 or 48 value heads; `v_heads` below defaults to 48).
+/// Whether these kernels take a model's GDN geometry (16, 32, 48 or 64 value heads; `v_heads` below defaults to 48).
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps);
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads = 48);
@@ -28,7 +28,8 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads = 48);
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, void* y, uint16_t* y16,
                     int64_t T, void* stream, GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr,
-                    float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
+                    float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr,
+                    bool lossy_tc = false);
 /// As gdn_recurrence, of BF16 qkv and z (the prompt chunk's activations; the history stays FP32), the closing norm
 /// straight to E4M3 (y8, y8_scale), or as the rows of an i8_gemm plane (yq, yq_scale: codes [T][v_heads * 128], scales
 /// [T]), or else rounded to BF16 (yn16) with each token's largest |value| as stored (rowmax, for
@@ -39,7 +40,7 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
                          float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr,
-                         uint16_t* yh = nullptr);
+                         uint16_t* yh = nullptr, bool lossy_tc = false);
 
 /// TP=2: while set (this thread), the int8 norm's per-token scale is the amax over both ranks' heads
 /// (each rank's half of a row quantized with the full row's scale, the one card's codes): the norm runs once for each

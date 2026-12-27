@@ -34,7 +34,7 @@
 
 namespace basalt::kernels::xt {
 
-constexpr int kNvfp4 = 40, kMxfp8 = 46;
+constexpr int kNvfp4 = 40, kMxfp8 = 46, kNvfp4Split = 47;
 constexpr int kChunk = 128;          ///< k a pipeline stage carries
 constexpr int kTicketCh = 64;        ///< channels one finish ticket counts
 constexpr int kMaxGroups = 256;      ///< groups (experts) a call has at most
@@ -43,9 +43,9 @@ constexpr int kMaxGroups = 256;      ///< groups (experts) a call has at most
 template<int TY, int K, int TT_, int ROWS_, int NS_>
 struct Cfg {
     static constexpr int TT = TT_, ROWS = ROWS_, NS = NS_, NT = 2 * ROWS_;
-    static constexpr int ROWB = TY == kNvfp4 ? K / 64 * 36 : K / 128 * 132;   ///< bytes of a weight row
-    static constexpr int CB = TY == kNvfp4 ? 72 : 132;                         ///< bytes of a row's chunk
-    static constexpr int WSZ = TY == kNvfp4 ? 72 : 136;  ///< bytes staged a row a chunk: 8-byte pieces from the 8-aligned byte at or before it
+    static constexpr int ROWB = TY == kMxfp8 ? K / 128 * 132 : TY == kNvfp4Split ? K / 2 : K / 64 * 36;
+    static constexpr int CB = TY == kMxfp8 ? 132 : 72;                         ///< bytes of a row's chunk (split: 64B codes + 8B scales)
+    static constexpr int WSZ = TY == kMxfp8 ? 136 : 72;  ///< bytes staged a row a chunk: 8-byte pieces from the 8-aligned byte at or before it
     static constexpr int WP = WSZ / 8;
     static constexpr int KC = K / kChunk;
     static constexpr int AST = 2 * kChunk + 16;          ///< a staged activation chunk's stride (16 more: no bank conflicts)
@@ -114,11 +114,40 @@ __device__ __forceinline__ uint32_t f16x2_scaled_bf16x2(uint32_t h, float s) {
     return *reinterpret_cast<const uint32_t*>(&b);
 }
 
+__device__ __forceinline__ uint32_t e2m1_byte_bf16x2(uint32_t byte) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    uint32_t out; const uint16_t b16 = (uint16_t) (byte & 0xFFu);
+    asm("{ .reg .b8 t; cvt.u8.u16 t, %1; cvt.rn.bf16x2.e2m1x2 %0, t; }" : "=r"(out) : "h"(b16)); return out;
+#else
+    const uint32_t sel = (byte & 7u) | (((byte >> 4) & 7u) << 4); uint32_t hi, lo, bf2;
+    asm("prmt.b32 %0, 0x3F3F3F00, 0x40404040, %3; prmt.b32 %1, 0xC0800000, 0xC0804000, %3; prmt.b32 %2, %1, %0, 0x5140;"
+        : "=r"(hi), "=r"(lo), "=r"(bf2) : "r"(sel));
+    return bf2 | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+#endif
+}
+__device__ __forceinline__ uint32_t ue4m3_bf16x2(uint32_t sb) {
+    const uint32_t u = sb & 0x7Fu; if (u == 0u || u == 0x7Fu) return 0u;
+    const uint32_t e = u >> 3, m = u & 7u;
+    const __nv_bfloat162 b = __float2bfloat162_rn(e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float) m * 0.001953125f);
+    return *reinterpret_cast<const uint32_t*>(&b);
+}
+__device__ __forceinline__ void decode_split_planes(const uint8_t* codes, const uint8_t* scales, int h, int c, uint32_t (&p)[8]) {
+    const uint8_t sb = scales[4 * h + c];
+    uint32_t u0 = *reinterpret_cast<const uint32_t*>(codes + 32 * h + 8 * c), u1 = *reinterpret_cast<const uint32_t*>(codes + 32 * h + 8 * c + 4);
+    if (sb & 0x80u) { u0 ^= 0x88888888u; u1 ^= 0x88888888u; }
+    const uint32_t s2 = ue4m3_bf16x2(sb);
+    const auto bm = [&](uint32_t x) { const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&x), *reinterpret_cast<const __nv_bfloat162*>(&s2)); return *reinterpret_cast<const uint32_t*>(&r); };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { p[j] = bm(e2m1_byte_bf16x2(u0 >> (8 * j))); p[4 + j] = bm(e2m1_byte_bf16x2(u1 >> (8 * j))); }
+}
+
 /// A thread's 8 pairs of one staged weight row for 64-value step h of the chunk: pair j as a register (f16 NVFP4, bf16
-/// MXFP8). `row` is the staged row (WSZ bytes), `o` the chunk's offset in it (MXFP8: 0 or 4).
+/// MXFP8 / NVFP4_SPLIT). `row` is the staged row (WSZ bytes), `o` the chunk's offset in it (MXFP8: 0 or 4).
 template<int TY>
 __device__ __forceinline__ void decode_row(const uint8_t* row, int o, int h, int c, uint32_t (&p)[8]) {
-    if constexpr (TY == kNvfp4) {   // block h of the chunk: 4 scale bytes, then 4 sub-blocks of 8 code bytes
+    if constexpr (TY == kNvfp4Split) {
+        decode_split_planes(row, row + 64, h, c, p);
+    } else if constexpr (TY == kNvfp4) {   // block h of the chunk: 4 scale bytes, then 4 sub-blocks of 8 code bytes
         const uint8_t* blk = row + h * 36;
         const uint32_t s2 = ue4m3_f16x2(blk[c]);
         const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c);
@@ -148,10 +177,10 @@ __device__ __forceinline__ void decode_row(const uint8_t* row, int o, int h, int
     }
 }
 
-/// The NVFP4 expert's FP32 scales {gate, up, down} at the blob's end; MXFP8: 1.
+/// The NVFP4 / NVFP4_SPLIT expert's FP32 scales {gate, up, down} at the blob's end; MXFP8: 1.
 template<int TY>
 __device__ __forceinline__ float expert_scale(const void* blob, const NativeExpertLayout& L, int m) {
-    if constexpr (TY == kNvfp4) return reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(blob) + L.bytes - 16)[m];
+    if constexpr (TY == kNvfp4 || TY == kNvfp4Split) return reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(blob) + L.bytes - 16)[m];
     else return 1.0f;
 }
 
@@ -215,8 +244,8 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
 template<int TY, int K, bool GU, class C, int NB>
 __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* rowp, int n, const int* s_arow,
                                           const uint16_t* __restrict__ X, float (&acc)[NB][4][4], uint64_t pol,
-                                          bool pre_issued) {
-    constexpr bool BF = TY == kMxfp8;
+                                          bool pre_issued, const uint8_t* const* srowp = nullptr) {
+    constexpr bool BF = (TY == kMxfp8 || TY == kNvfp4Split);
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
     const int ra = GU ? 8 * w + g : 16 * w + 2 * g;
     const int rb = GU ? C::ROWS / 2 + 8 * w + g : 16 * w + 2 * g + 1;
@@ -242,8 +271,11 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
         uint8_t* ws = smem + s * C::SLOT;
 #pragma unroll
         for (int k = 0; k < WS; ++k) {
-            if (C::ROWS * C::WP % C::NT == 0 || tid + C::NT * k < C::ROWS * C::WP)
-                cp_async8(ws + (wdst[k] & 0xffffu), wbase + ((woff[k] + (uint32_t) (q * C::CB)) & ~7u) + (wdst[k] >> 16), pol);
+            const int id = tid + C::NT * k;
+            if (C::ROWS * C::WP % C::NT == 0 || id < C::ROWS * C::WP) {
+                if constexpr (TY == kNvfp4Split) { const int r = id / C::WP, p = id - r * C::WP; cp_async8(ws + r * C::WSZ + 8 * p, p < 8 ? rowp[r] + q * 64 + 8 * p : srowp[r] + q * 8, pol); }
+                else cp_async8(ws + (wdst[k] & 0xffffu), wbase + ((woff[k] + (uint32_t) (q * C::CB)) & ~7u) + (wdst[k] >> 16), pol);
+            }
         }
     };
     const auto load_a = [&](int q, int s) {
@@ -323,6 +355,7 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
+    __shared__ const uint8_t* s_srowp[TY == kNvfp4Split ? C::ROWS : 1];
     if constexpr (PDL) {
         pdl_wait();   // the plan
         pdl_launch_dependents();
@@ -333,21 +366,24 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
     if (gi < 0) return;
     const int e0 = s_t[1], n = s_t[2], i0 = rblk * C::ROWS / 2;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const size_t pc = (size_t) L.n_embd * (size_t) L.n_ff / 2, ps = (size_t) L.n_embd * (size_t) L.n_ff / 16;
     for (int r = threadIdx.x; r < C::ROWS; r += C::NT) {
         const bool up = r >= C::ROWS / 2;
-        s_rowp[r] = blob + (up ? L.up_off : 0) + (size_t) (i0 + (up ? r - C::ROWS / 2 : r)) * C::ROWB;
+        const size_t ri = (size_t) (i0 + (up ? r - C::ROWS / 2 : r));
+        s_rowp[r] = blob + (TY == kNvfp4Split ? (up ? 2 * pc : pc) : (up ? L.up_off : 0)) + ri * C::ROWB;
+        if constexpr (TY == kNvfp4Split) s_srowp[r] = blob + 3 * pc + (up ? 2 * ps : ps) + ri * (K / 16);
     }
     if (threadIdx.x < C::TT) s_arow[threadIdx.x] = (int) threadIdx.x < n ? P.tok[e0 + threadIdx.x] : 0;
     __syncthreads();
     const uint64_t pol = evict_first_policy();
     const float sg = expert_scale<TY>(blob, L, 0), su = expert_scale<TY>(blob, L, 1);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
-    const int i = i0 + 8 * w + g, pos = xh_pos(i);
-    const bool hbf = L.d_type == kMxfp8;
+    const int i = i0 + 8 * w + g, pos = L.d_type == kNvfp4Split ? i : xh_pos(i);
+    const bool hbf = (L.d_type == kMxfp8 || L.d_type == kNvfp4Split);
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
         float acc[NB][4][4];
-        item_loop<TY, K, true, C, NB>(smem, s_rowp, n, s_arow, X, acc, pol, false);
+        item_loop<TY, K, true, C, NB>(smem, s_rowp, n, s_arow, X, acc, pol, false, s_srowp);
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb)
 #pragma unroll
@@ -373,15 +409,15 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 template<int TY, int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
-    const int nblk = 2 * (int) L.n_ff / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
-#else
-    (void) P; (void) L; (void) X; (void) H;
-    __trap();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (__CUDA_ARCH__ >= 900 || TY == kNvfp4Split) {
+        extern __shared__ __align__(128) uint8_t smem[];
+        const int nblk = 2 * (int) L.n_ff / C::ROWS;
+        gate_up_item<TY, K, C, PDL && (__CUDA_ARCH__ >= 900)>(P, L, X, H, smem, (int) blockIdx.x / nblk, (int) blockIdx.x % nblk);
+        return;
+    }
 #endif
+    (void) P; (void) L; (void) X; (void) H; __trap();
 }
 
 /// What down_kernel's finish reads beside the plan. F provides, on the device:
@@ -409,6 +445,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
+    __shared__ const uint8_t* s_srowp[TY == kNvfp4Split ? C::ROWS : 1];
     __shared__ int s_fin[2 * C::TT];   // an item's runs x its tickets
     __shared__ int s_nfin;
     const int ncb = (int) L.n_embd / kTicketCh;
@@ -419,7 +456,11 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     if (gi < 0) return;
     const int e0 = s_t[1], n = s_t[2], n0 = rblk * C::ROWS;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-    for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
+    const size_t pc = (size_t) L.n_embd * (size_t) L.n_ff / 2;
+    for (int r = tid; r < C::ROWS; r += C::NT) {
+        s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
+        if constexpr (TY == kNvfp4Split) s_srowp[r] = blob + 3 * pc + (size_t) (n0 + r) * (K / 16);
+    }
     if (tid < C::TT) s_arow[tid] = e0 + tid;
     __syncthreads();
     const uint64_t pol = evict_first_policy();
@@ -428,9 +469,8 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
         uint8_t* ws = smem + q * C::SLOT;
         for (int id = tid; id < C::ROWS * C::WP; id += C::NT) {
             const int r = id / C::WP, p = id - r * C::WP;
-            const uint8_t* a = s_rowp[r] + q * C::CB;
-            const uint8_t* a8 = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a) & ~(uintptr_t) 7);
-            cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
+            if constexpr (TY == kNvfp4Split) cp_async8(ws + r * C::WSZ + 8 * p, p < 8 ? s_rowp[r] + q * 64 + 8 * p : s_srowp[r] + q * 8, pol);
+            else { const uint8_t* a = s_rowp[r] + q * C::CB; cp_async8(ws + r * C::WSZ + 8 * p, reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a) & ~(uintptr_t) 7) + 8 * p, pol); }
         }
     }
     if constexpr (PDL) {
@@ -443,7 +483,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
         float acc[NB][4][4];
-        item_loop<TY, K, false, C, NB>(smem, s_rowp, n, s_arow, H, acc, pol, true);
+        item_loop<TY, K, false, C, NB>(smem, s_rowp, n, s_arow, H, acc, pol, true, s_srowp);
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb)
 #pragma unroll
@@ -498,15 +538,15 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
-    const int nblk = (int) L.n_embd / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
-#else
-    (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
-    __trap();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (__CUDA_ARCH__ >= 900 || TY == kNvfp4Split) {
+        extern __shared__ __align__(128) uint8_t smem[];
+        const int nblk = (int) L.n_embd / C::ROWS;
+        down_item<TY, K, C, F, PDL && (__CUDA_ARCH__ >= 900)>(P, L, H, out, f, fin, smem, (int) blockIdx.x / nblk, (int) blockIdx.x % nblk);
+        return;
+    }
 #endif
+    (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin; __trap();
 }
 
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.

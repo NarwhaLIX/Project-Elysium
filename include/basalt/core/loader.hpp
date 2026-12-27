@@ -34,6 +34,9 @@ enum class Conv : uint8_t {
     Bf16ToF32,   ///< bf16 -> f32, exact
     Bf16ToQ8_0,  ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
+    F8E4M3ToBf16,    ///< raw E4M3FN byte -> BF16 (unit scale, 0-ULP vs FP64; NaN 0x7F/0xFF -> 0.0f)
+    Bf16NormOnePlus, ///< 0-centered BF16 norm -> F32: 1.0f + bf16_to_f32(w)
+    Bf16NegExpALog,  ///< HF A_log BF16 -> F32: float(-exp(double(bf16_to_f32(w))))
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.

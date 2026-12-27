@@ -704,8 +704,17 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
 
 }  // namespace
 
+namespace detail {
+uint64_t gdn_fp32_work_bytes(int64_t T, int v_heads);
+void gdn_recurrence_fp32(float*, float*, const float*, const float*, const float*, const float*, const float*, const float*,
+                         float, void*, void*, uint16_t*, int64_t, void*, GdnGate, float*, uint8_t*, float*, int, int8_t*, float*);
+void gdn_recurrence_bf16_fp32(float*, float*, const uint16_t*, const float*, const float*, const float*, const uint16_t*,
+                              const float*, float, void*, void*, int64_t, void*, GdnGate, uint8_t*, float*, uint16_t*, float*,
+                              int, int8_t*, float*, uint16_t*);
+}  // namespace detail
+
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
-    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32)) || (k_heads == 8 && v_heads == 16)) && conv_taps == 4;
+    return state == S && ((k_heads == 16 && (v_heads == 64 || v_heads == 48 || v_heads == 32)) || (k_heads == 8 && v_heads == 16)) && conv_taps == 4;
 }
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
@@ -715,7 +724,9 @@ template <int HV> void gates_impl(const float* ab, const float* dt, const float*
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads) {
     if (v_heads == 16) gates_impl<16>(ab, dt, ssm_a, gate, beta, T, stream);
     else if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
-    else gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
+    else if (v_heads == 48) gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
+    else if (v_heads == 64) gates_impl<64>(ab, dt, ssm_a, gate, beta, T, stream);
+    else { basalt::log::error("basalt", "gdn_gates: unsupported v_heads %d", v_heads); std::abort(); }
 }
 
 constexpr int64_t kMaxSliceChunks = 128;
@@ -724,11 +735,14 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     int64_t chunks = (T + CK - 1) / CK;
     if (chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
     const uint64_t kh = (v_heads == 16) ? 8u : 16u;
-    return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
+    const uint64_t tc = (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
+    const uint64_t fp32 = detail::gdn_fp32_work_bytes(T, v_heads);
+    return fp32 > tc ? fp32 : tc;
 }
 
 thread_local const GdnRowAmaxHook* g_amax_hook = nullptr;
 void gdn_row_amax_hook(const GdnRowAmaxHook* h) { g_amax_hook = h; }
+namespace detail { const GdnRowAmaxHook* gdn_row_amax_hook_get() { return g_amax_hook; } }
 
 namespace {
 template <class In, int HK, int HV>
@@ -832,32 +846,26 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, void* y, uint16_t* y16,
                     int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads, int8_t* yq,
-                    float* yq_scale) {
-    if (v_heads == 16)
-        recurrence_impl<float, 8, 16>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
-                                      y8_scale, nullptr, nullptr, yq, yq_scale);
-    else if (v_heads == 32)
-        recurrence_impl<float, 16, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
-                                       y8_scale, nullptr, nullptr, yq, yq_scale);
-    else
-        recurrence_impl<float, 16, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
-                                       y8_scale, nullptr, nullptr, yq, yq_scale);
+                    float* yq_scale, bool lossy_tc) {
+    if (!lossy_tc) { detail::gdn_recurrence_fp32(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale, v_heads, yq, yq_scale); return; }
+    if (v_heads == 16) recurrence_impl<float, 8, 16>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8, y8_scale, nullptr, nullptr, yq, yq_scale);
+    else if (v_heads == 32) recurrence_impl<float, 16, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8, y8_scale, nullptr, nullptr, yq, yq_scale);
+    else if (v_heads == 48) recurrence_impl<float, 16, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8, y8_scale, nullptr, nullptr, yq, yq_scale);
+    else if (v_heads == 64) recurrence_impl<float, 16, 64>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8, y8_scale, nullptr, nullptr, yq, yq_scale);
+    else { basalt::log::error("basalt", "gdn_recurrence: unsupported v_heads %d", v_heads); std::abort(); }
 }
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale, uint16_t* yh) {
+                         int8_t* yq, float* yq_scale, uint16_t* yh, bool lossy_tc) {
+    if (!lossy_tc) { detail::gdn_recurrence_bf16_fp32(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, T, stream, act, y8, y8_scale, yn16, rowmax, v_heads, yq, yq_scale, yh); return; }
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
-    if (v_heads == 16)
-        recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
-                                              nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
-    else if (v_heads == 32)
-        recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
-                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
-    else
-        recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
-                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    if (v_heads == 16) recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act, nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else if (v_heads == 32) recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act, nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else if (v_heads == 48) recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act, nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else if (v_heads == 64) recurrence_impl<__nv_bfloat16, 16, 64>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act, nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else { basalt::log::error("basalt", "gdn_recurrence_bf16: unsupported v_heads %d", v_heads); std::abort(); }
 }
 
 void gdn_prompt_warm() {

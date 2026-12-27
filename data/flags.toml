@@ -262,6 +262,15 @@ route-tail-skip.doc = {type = "`true` or 1 to k-1 (k: the model's routed experts
 route-prior.flag = {value = "[LAMBDA]", form = "optional", type = "custom", models = ["qwen4exp", "deepseek41", "hy4flash", "ernie55"]}
 route-prior.help = "MoE models that take it (docs/configuration): a decode window picks its k\nexperts as if each one a GPU holds had LAMBDA added to its router logit; the\nweights stay the router's.  Faster, but LESS ACCURATE than the model\n(docs/precision/quality.md#lossy-routing-flags).\nLAMBDA in (0, 16], higher routes harder toward held experts; the flag alone = the\nmodel's own value (docs/configuration).  Default off (exact)"
 route-prior.doc = {type = "`true` or 0 to 16", default = "off", text = "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"}
+lossy-fp8-prefill.flag = {models = ["qwen35", "qwen35moe"]}
+lossy-fp8-prefill.help = "opt-in lossy W8A8 FP8 activation quantization during prefill (default off: lossless W8A16 BF16)"
+lossy-fp8-prefill.doc = {type = "switch", default = "off", text = "Opt-in lossy W8A8 FP8 activation quantization during prompt prefill. **Changes output.** Off by default (uses lossless W8A16 BF16)."}
+lossy-fp4-prefill.flag = {models = ["qwen35", "qwen35moe"]}
+lossy-fp4-prefill.help = "opt-in lossy S=1/S=2 FP4 activation quantization during prefill (default off: lossless W4A16 / Ozaki-S3)"
+lossy-fp4-prefill.doc = {type = "switch", default = "off", text = "Opt-in lossy S=1/S=2 FP4 activation quantization during prompt prefill. **Changes output.** Off by default (uses lossless W4A16 / Ozaki-S3)."}
+lossy-gdn-tc.flag = {models = ["qwen35", "qwen35moe"]}
+lossy-gdn-tc.help = "opt-in lossy TF32/BF16 tensor-core GDN prefill recurrence (default off: exact pure-FP32 GDN)"
+lossy-gdn-tc.doc = {type = "switch", default = "off", text = "Opt-in lossy TF32/BF16 tensor-core GDN prefill recurrence. **Changes output.** Off by default (uses exact pure-FP32 GDN prefill)."}
 grammar.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "off", error = "--grammar: on or off"}
 grammar.help = "--serve: enforce a request's \"grammar\" (tool-call, JSON-schema or JSON-object\ngrammar) on the sampled tokens; the vocabulary comes from the pack.  Default off"
 script-filter.flag = {value = "M", type = "choice", choices = ["auto", "ban-cjk", "ban-latin", "off"], default = "off", error = "--script-filter: auto, ban-cjk, ban-latin or off"}

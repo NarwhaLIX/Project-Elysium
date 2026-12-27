@@ -277,4 +277,27 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
+namespace {
+__device__ __forceinline__ float e4m3_dev(uint8_t c) {
+    const uint32_t e = (c >> 3) & 15u, m = c & 7u; if (e == 15u && m == 7u) return 0.0f;
+    const float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float) m * 0.001953125f;
+    return (c & 0x80u) ? -v : v;
+}
+__constant__ float kE2M1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+__global__ void dequant_f8_bf16_k(const uint8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; if (i >= rows * cols) return;
+    const int64_t r = i / cols;
+    o[i] = f2bf((float) ((double) e4m3_dev(q[(r0 + r) * cols + (i % cols)]) * (rs ? (double) rs[r0 + r] : (s ? (double) (*s) : 1.0))));
+}
+__global__ void dequant_nvfp4s_bf16_k(const uint8_t* __restrict__ q, const uint8_t* __restrict__ sc, const float* __restrict__ ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* __restrict__ o, bool tiled) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; if (i >= rows * cols) return;
+    const int64_t r = i / cols, c = i % cols, gr = r0 + r;
+    const int64_t si = tiled ? (((gr >> 7) * (cols >> 6) + (c >> 6)) * 512 + (gr & 31) * 16 + ((gr & 127) >> 5) * 4 + ((c >> 4) & 3)) : (gr * (cols >> 4) + (c >> 4));
+    const uint8_t b = q[gr * (cols / 2) + (c >> 1)], nib = (c & 1) ? (b >> 4) : (b & 0xFu);
+    o[i] = f2bf((float) ((double) ((nib & 8u) ? -kE2M1Mag[nib & 7u] : kE2M1Mag[nib & 7u]) * (double) e4m3_dev(sc[si]) * (ws2 ? (double) (*ws2) : 1.0)));
+}
+}  // namespace
+void dequant_f8_to_bf16(const uint8_t* q, const float* s, const float* rs, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st) { if (rows > 0 && cols > 0) { dequant_f8_bf16_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, s, rs, r0, rows, cols, o); if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_f8: %s", cudaGetErrorString(e)); core::end_engine(1); } } }
+void dequant_nvfp4_split_to_bf16(const uint8_t* q, const uint8_t* sc, const float* ws2, int64_t r0, int64_t rows, int64_t cols, uint16_t* o, void* st, bool tiled) { if (rows > 0 && cols > 0) { dequant_nvfp4s_bf16_k<<<(unsigned) ((rows * cols + 255) / 256), 256, 0, (cudaStream_t) st>>>(q, sc, ws2, r0, rows, cols, o, tiled); if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { basalt::log::error("basalt", "dequant_nvfp4_split: %s", cudaGetErrorString(e)); core::end_engine(1); } } }
+
 }  // namespace basalt::kernels

@@ -108,6 +108,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    case 47:
+        return "NVFP4_SPLIT";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";
@@ -304,6 +306,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
+    case 47:   // NVFP4_SPLIT: contiguous E2M1 codes plane + E4M3FN scales plane, 36 bytes per 64 values
+        elems = 64;
+        bytes = 36;
+        return true;
     case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
@@ -499,6 +505,7 @@ struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
     std::string data_path;             // the file the offsets index; empty: the path it is registered under
+    bool no_mmap = false;              // true for virtual multi-shard directory sources (safetensors)
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -560,6 +567,15 @@ private:
         const auto& reg = gguf_virtual_registry();
         const auto it = range_bytes_ ? reg.end() : reg.find(path_);
         const bool is_virtual = it != reg.end();
+        if (is_virtual && it->second->no_mmap) {
+            virtual_ = true;
+            meta_ = it->second->meta;
+            tensors_ = it->second->tensors;
+            version_ = 3;
+            data_start_ = 0;
+            alignment_ = 1;
+            return;
+        }
         auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);

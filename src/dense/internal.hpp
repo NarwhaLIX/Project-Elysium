@@ -31,9 +31,11 @@ constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at mos
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
+constexpr int kTypeBf16 = 30;       // BF16 projections (Linear::type)
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
+constexpr int kTypeNvfp4Split = 47;    // NVFP4_SPLIT contiguous [codes | scales] matrices (Linear::type)
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
 /// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
@@ -101,6 +103,7 @@ struct WindowScratch {
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
     float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
+    uint16_t* bf16_w = nullptr;                  // bounded kDequantSliceRows * widest transient BF16 weight slice
 };
 
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
@@ -140,6 +143,7 @@ struct ChunkScratch {
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
+    uint16_t* bf16_w = nullptr;                  // bounded kDequantSliceRows * widest transient BF16 weight slice
 };
 
 struct SessionState;
@@ -226,6 +230,8 @@ public:
     int split_dev = -1;
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
+    void* cublas_dec = nullptr;                  // dedicated decode cublasHandle_t (CUBLAS_PEDANTIC_MATH)
+    void* cublas_pre = nullptr;                  // dedicated prefill cublasHandle_t (CUBLAS_PEDANTIC_MATH)
     ~Model();
     bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
@@ -240,6 +246,16 @@ public:
 /// routed-expert model's dense matrices as Q8 planes.
 bool decode_drafter(Model& m, std::string& err);
 bool decode_planes(Model& m, std::string& err);
+
+/// Lossless cuBLAS BF16 / bounded row-sliced dequant W8A16 & W4A16 + Ozaki-S3 prefill helpers (forward_chunk.cpp).
+constexpr int64_t kDequantSliceRows = 512;
+bool init_cublas(Model& m, std::string& err);
+void destroy_cublas(Model& m);
+void lossless_chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s);
+void lossless_gemm(Model& m, const Linear& l, const void* x_bf16, float* y, int T, cudaStream_t s, bool prefill);
+void lossless_prod_add(Model& m, const Linear& l, const void* y_bf16, uint16_t* resid, int T, cudaStream_t s);
+void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T,
+                     cudaStream_t s, cudaEvent_t shared_ready);
 
 struct SessionState;
 struct PeerStateDeleter {

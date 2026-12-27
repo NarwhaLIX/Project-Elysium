@@ -1,0 +1,287 @@
+// src/core/safetensors_expert_source.cpp - per-expert SliceSpec[2..6] source over raw HF .safetensors shards.
+#include "basalt/core/safetensors_expert_source.hpp"
+
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/platform/file.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <memory>
+
+namespace basalt::core {
+
+void mask_variable_expert_logits(float* logits, int ld, int n_tokens, int e_max, int e_layer) {
+    if (!logits || e_layer >= e_max || n_tokens <= 0) return;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int lo = std::max(0, e_layer);
+    for (int t = 0; t < n_tokens; ++t) {
+        float* row = logits + (size_t) t * (size_t) ld;
+        for (int e = lo; e < e_max; ++e) row[e] = neg_inf;
+    }
+}
+
+bool SafetensorsExpertSource::open(const SafetensorsDir& dir, std::string& err) {
+    dir_ = &dir;
+    n_layers_ = dir.n_layers();
+    max_experts_ = dir.n_experts();
+    hidden_ = dir.n_embd();
+    ff_ = dir.moe_ff();
+    has_mtp_experts_ = false;
+    layers_.clear();
+    entries_.clear();
+    if (n_layers_ <= 0 || max_experts_ <= 0 || hidden_ <= 0 || ff_ <= 0) {
+        err = "safetensors_expert_source: model has no routed experts";
+        return false;
+    }
+    const std::string& lp = dir.layer_prefix();
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!index_layer(dir, l, lp + "layers." + std::to_string(l) + ".", false, err)) return false;
+    }
+    if (dir.has_mtp()) {
+        std::string mtp_err;
+        if (index_layer(dir, n_layers_, "mtp.layers.0.", true, mtp_err)) has_mtp_experts_ = true;
+    }
+    return true;
+}
+
+bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_id, const std::string& prefix,
+                                          bool is_mtp, std::string& err) {
+    const std::string fused_gu = prefix + "mlp.experts.gate_up_proj";
+    const std::string fused_dn = prefix + "mlp.experts.down_proj";
+    const ShardTensor* r_fgu = dir.find_raw(fused_gu);
+    const ShardTensor* r_fdn = dir.find_raw(fused_dn);
+
+    LayerExpertsMeta meta;
+    meta.layer_id = layer_id;
+    meta.is_mtp = is_mtp;
+    std::vector<ExpertEntry> list;
+
+    if (r_fgu && r_fdn) {
+        // 3D-fused BF16 experts: gate_up_proj [E, 2*I, H] (or [E, H, 2*I]) & down_proj [E, H, I] (or [E, I, H])
+        const int el = (!r_fgu->shape.empty() && r_fgu->shape[0] > 0) ? (int) r_fgu->shape[0] : max_experts_;
+        const uint64_t dn_b = (r_fdn->nbytes > 0 && el > 0) ? (r_fdn->nbytes / (uint64_t) el)
+                                                            : ((uint64_t) hidden_ * (uint64_t) ff_ * 2ull);
+        const uint64_t gu_b = (r_fgu->nbytes > 0 && el > 0) ? (r_fgu->nbytes / (uint64_t) el)
+                                                            : (2ull * (uint64_t) hidden_ * (uint64_t) ff_ * 2ull);
+        meta.n_experts = el;
+        meta.kind = ExpertLayoutKind::Bf16Fused2;
+        meta.tail_offset = dn_b + gu_b;
+        meta.blob_bytes = (meta.tail_offset + 15ull) & ~15ull;
+        list.resize((size_t) el);
+        for (int e = 0; e < el; ++e) {
+            ExpertEntry& ent = list[(size_t) e];
+            ent.kind = ExpertLayoutKind::Bf16Fused2;
+            ent.n_slices = 2;
+            ent.slices[0] = {r_fdn->shard_idx, r_fdn->data_offset + (uint64_t) e * dn_b, 0, dn_b};
+            ent.slices[1] = {r_fgu->shard_idx, r_fgu->data_offset + (uint64_t) e * gu_b, dn_b, gu_b};
+        }
+        layers_.push_back(meta);
+        entries_.push_back(std::move(list));
+        return true;
+    }
+
+    // Per-expert tensors: probe e = 0 .. max_experts_ - 1 (supports C-20a variable E_l <= max_experts_)
+    auto find_w = [&](const std::string& base) -> const ShardTensor* {
+        if (const ShardTensor* t = dir.find_raw(base + ".weight")) return t;
+        return dir.find_raw(base + ".weight_packed");
+    };
+    const std::string e0_base = prefix + "mlp.experts.0.";
+    const ShardTensor* g0 = find_w(e0_base + "gate_proj");
+    const ShardTensor* u0 = find_w(e0_base + "up_proj");
+    const ShardTensor* d0 = find_w(e0_base + "down_proj");
+    if (!g0 || !u0 || !d0) {
+        err = "safetensors_expert_source: missing experts at " + prefix;
+        return false;
+    }
+
+    const bool has_nvfp4_scales = dir.find_raw(e0_base + "gate_proj.weight_scale") != nullptr &&
+                                  (dir.find_raw(e0_base + "gate_proj.weight_scale_2") != nullptr ||
+                                   dir.find_raw(e0_base + "gate_proj.weight_global_scale") != nullptr);
+    const bool is_nvfp4 = (g0->dtype == StDtype::U8) || (dir.metadata_only() && has_nvfp4_scales);
+    if (!is_nvfp4 && !dir.metadata_only() && g0->dtype != StDtype::BF16) {
+        err = "safetensors_expert_source: unsupported expert dtype at " + prefix;
+        return false;
+    }
+    const uint64_t pc = (uint64_t) hidden_ * (uint64_t) ff_ / 2ull;
+    const uint64_t ps = (uint64_t) hidden_ * (uint64_t) ff_ / 16ull;
+    const uint64_t bf_mat = (uint64_t) hidden_ * (uint64_t) ff_ * 2ull;
+
+    meta.kind = is_nvfp4 ? ExpertLayoutKind::Nvfp4Split6 : ExpertLayoutKind::Bf16Split3;
+    if (is_nvfp4) {
+        meta.tail_offset = kernels::moe::tail_offset(kernels::moe::kTypeNvfp4Split, hidden_, ff_);
+        meta.blob_bytes = kernels::moe::blob_bytes(kernels::moe::kTypeNvfp4Split, hidden_, ff_);
+    } else {
+        meta.tail_offset = 3ull * bf_mat;
+        meta.blob_bytes = (meta.tail_offset + 15ull) & ~15ull;
+    }
+
+    int actual_e = 0;
+    for (int e = 0; e < max_experts_; ++e) {
+        const std::string ep = prefix + "mlp.experts." + std::to_string(e) + ".";
+        const ShardTensor* gw = find_w(ep + "gate_proj");
+        const ShardTensor* uw = find_w(ep + "up_proj");
+        const ShardTensor* dw = find_w(ep + "down_proj");
+        if (!gw || !uw || !dw) break;
+
+        ExpertEntry ent;
+        ent.kind = meta.kind;
+        if (is_nvfp4) {
+            const ShardTensor* gs = dir.find_raw(ep + "gate_proj.weight_scale");
+            const ShardTensor* us = dir.find_raw(ep + "up_proj.weight_scale");
+            const ShardTensor* ds = dir.find_raw(ep + "down_proj.weight_scale");
+            if (!gs || !us || !ds) {
+                err = "safetensors_expert_source: missing NVFP4 weight_scale at " + ep;
+                return false;
+            }
+            // Flat split slab: [dw | gw | uw | ds | gs | us | tail]
+            ent.n_slices = 6;
+            ent.slices[0] = {dw->shard_idx, dw->data_offset, 0, pc};
+            ent.slices[1] = {gw->shard_idx, gw->data_offset, pc, pc};
+            ent.slices[2] = {uw->shard_idx, uw->data_offset, 2 * pc, pc};
+            ent.slices[3] = {ds->shard_idx, ds->data_offset, 3 * pc, ps};
+            ent.slices[4] = {gs->shard_idx, gs->data_offset, 3 * pc + ps, ps};
+            ent.slices[5] = {us->shard_idx, us->data_offset, 3 * pc + 2 * ps, ps};
+            if (!dir.metadata_only()) {
+                const char* roles[3] = {"gate_proj", "up_proj", "down_proj"};
+                for (int m = 0; m < 3; ++m) {
+                    const std::string k2 = ep + roles[m] + ".weight_scale_2";
+                    const std::string kg = ep + roles[m] + ".weight_global_scale";
+                    float v = 1.0f;
+                    if (dir.find_raw(k2)) {
+                        if (!dir.read_raw_scalar_f32(k2, v, err)) return false;
+                    } else if (dir.find_raw(kg)) {
+                        if (!dir.read_raw_scalar_f32(kg, v, err)) return false;
+                        v = v != 0.0f ? (float) (1.0 / (double) v) : 0.0f;
+                    }
+                    ent.ws2[m] = v;
+                }
+                ent.ws2[3] = 0.0f;
+            }
+        } else {
+            ent.n_slices = 3;
+            ent.slices[0] = {dw->shard_idx, dw->data_offset, 0, bf_mat};
+            ent.slices[1] = {gw->shard_idx, gw->data_offset, bf_mat, bf_mat};
+            ent.slices[2] = {uw->shard_idx, uw->data_offset, 2 * bf_mat, bf_mat};
+        }
+        list.push_back(ent);
+        ++actual_e;
+    }
+    if (actual_e == 0) {
+        err = "safetensors_expert_source: layer " + std::to_string(layer_id) + " has 0 experts";
+        return false;
+    }
+    meta.n_experts = actual_e;
+    layers_.push_back(meta);
+    entries_.push_back(std::move(list));
+    return true;
+}
+
+int SafetensorsExpertSource::layer_expert_count(int layer) const {
+    const LayerExpertsMeta* m = layer_meta(layer);
+    return m ? m->n_experts : 0;
+}
+
+const LayerExpertsMeta* SafetensorsExpertSource::layer_meta(int layer) const {
+    if (layer < 0 || (size_t) layer >= layers_.size()) return nullptr;
+    return &layers_[(size_t) layer];
+}
+
+const ExpertEntry* SafetensorsExpertSource::expert(int layer, int e) const {
+    if (layer < 0 || (size_t) layer >= entries_.size()) return nullptr;
+    if (e < 0 || (size_t) e >= entries_[(size_t) layer].size()) return nullptr;
+    return &entries_[(size_t) layer][(size_t) e];
+}
+
+uint64_t SafetensorsExpertSource::blob_bytes(int layer) const {
+    const LayerExpertsMeta* m = layer_meta(layer);
+    return m ? m->blob_bytes : 0;
+}
+
+bool SafetensorsExpertSource::read_expert_blob(int layer, int e, uint8_t* dst, std::string& err) const {
+    const LayerExpertsMeta* meta = layer_meta(layer);
+    const ExpertEntry* ent = expert(layer, e);
+    if (!dir_ || !meta || !ent || !dst) {
+        err = "safetensors_expert_source: invalid expert read request";
+        return false;
+    }
+    if (dir_->metadata_only()) {
+        err = "safetensors_expert_source: cannot read blob from metadata-only checkpoint";
+        return false;
+    }
+    std::memset(dst, 0, (size_t) meta->blob_bytes);
+    const auto& shards = dir_->shard_paths();
+    for (uint8_t si = 0; si < ent->n_slices; ++si) {
+        const SliceSpec& s = ent->slices[si];
+        if (s.shard_idx < 0 || (size_t) s.shard_idx >= shards.size()) {
+            err = "safetensors_expert_source: invalid shard index";
+            return false;
+        }
+        const int fd = platform::open_fd_utf8(shards[(size_t) s.shard_idx]);
+        if (fd < 0) { err = "cannot open shard " + shards[(size_t) s.shard_idx]; return false; }
+        const bool ok = platform::pread_all(fd, dst + s.dst_offset, s.bytes, s.file_offset);
+        platform::close_fd(fd);
+        if (!ok) { err = "short read on expert slice"; return false; }
+    }
+    if (ent->kind == ExpertLayoutKind::Nvfp4Split6)
+        std::memcpy(dst + meta->tail_offset, ent->ws2, 16);
+    return true;
+}
+
+bool SafetensorsExpertSource::queue_layer_to_device(int layer, uint8_t* dev_base, int device, LoadPlan& plan,
+                                                    std::string& err) const {
+    const LayerExpertsMeta* meta = layer_meta(layer);
+    if (!dir_ || !meta || !dev_base) {
+        err = "safetensors_expert_source: invalid layer queue request";
+        return false;
+    }
+    if (dir_->metadata_only()) {
+        err = "safetensors_expert_source: metadata-only checkpoint has no shard weights";
+        return false;
+    }
+    const auto& shards = dir_->shard_paths();
+    std::vector<int> fids(shards.size(), -1);
+    for (size_t i = 0; i < shards.size(); ++i) fids[i] = plan.file(shards[i]);
+
+    const auto& list = entries_[(size_t) layer];
+    auto tails = std::make_shared<std::vector<float>>((size_t) meta->n_experts * 4ull, 0.0f);
+    for (int e = 0; e < meta->n_experts; ++e) {
+        const ExpertEntry& ent = list[(size_t) e];
+        uint8_t* eb = dev_base + (uint64_t) e * meta->blob_bytes;
+        for (uint8_t si = 0; si < ent.n_slices; ++si) {
+            const SliceSpec& s = ent.slices[si];
+            LoadItem it;
+            it.file = fids[(size_t) s.shard_idx];
+            it.off = s.file_offset;
+            it.bytes = s.bytes;
+            it.dev = eb + s.dst_offset;
+            it.device = device;
+            plan.add(it);
+        }
+        if (ent.kind == ExpertLayoutKind::Nvfp4Split6)
+            std::memcpy(tails->data() + (size_t) e * 4ull, ent.ws2, 16);
+    }
+    if (meta->kind == ExpertLayoutKind::Nvfp4Split6) {
+        const uint64_t bsz = meta->blob_bytes, toff = meta->tail_offset;
+        const int ne = meta->n_experts;
+        plan.after_reads([dev_base, device, bsz, toff, ne, tails](std::string& e_out) -> bool {
+            int prev_dev = -1;
+            const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+            struct Restore { int d; ~Restore() { if (d >= 0) (void) cudaSetDevice(d); } } guard{have_prev ? prev_dev : -1};
+            if (cudaSetDevice(device) != cudaSuccess) { e_out = "cudaSetDevice failed for expert tails"; return false; }
+            for (int e = 0; e < ne; ++e) {
+                if (cudaMemcpy(dev_base + (uint64_t) e * bsz + toff, tails->data() + (size_t) e * 4ull, 16,
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    e_out = "cudaMemcpy failed for expert ws2 tail";
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+    return true;
+}
+
+}  // namespace basalt::core

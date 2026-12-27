@@ -114,10 +114,10 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
     };
     std::vector<Shape> shapes = {{{2 * AQ, KV, KV}, 3, H, wg::Epilogue::Store}, {{2 * AQ}, 1, H, wg::Epilogue::Store},
                                  {{KV}, 1, H, wg::Epilogue::Store},          {{H}, 1, AQ, wg::Epilogue::Add},
-                                 {{F, F}, 2, H, wg::Epilogue::SwiGLU},       {{F}, 1, H, wg::Epilogue::Store},
-                                 {{H}, 1, F, wg::Epilogue::Add},             {{g.n_vocab}, 1, H, wg::Epilogue::Store},
-                                 {{256}, 1, H, wg::Epilogue::Store},   // the block drafter's selector (its rank)
-                                 {{kDraftVocab}, 1, H, wg::Epilogue::Store}};   // and its head's rows
+                                 {{F, F}, 2, H, wg::Epilogue::SwiGLU},       {{F, F}, 2, H, wg::Epilogue::Store},
+                                 {{F}, 1, H, wg::Epilogue::Store},           {{H}, 1, F, wg::Epilogue::Add},
+                                 {{H}, 1, 2 * H, wg::Epilogue::Store},       {{g.n_vocab}, 1, H, wg::Epilogue::Store},
+                                 {{256}, 1, H, wg::Epilogue::Store},         {{kDraftVocab}, 1, H, wg::Epilogue::Store}};
     if (g.gdn_layers() > 0) {
         shapes.push_back({{C, VD}, 2, H, wg::Epilogue::Store});
         shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
@@ -136,7 +136,7 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
             bool ok = true;
             for (int i = 0; i < sh.n; ++i) {
                 c.m[i].rows = sh.rows[i];
-                ok = ok && sh.rows[i] > 0 && (f == wg::Format::F8 || sh.rows[i] % 128 == 0);
+                ok = ok && sh.rows[i] > 0 && (f != wg::Format::Nvfp4 || sh.rows[i] % 128 == 0);
             }
             if (!ok || (f != wg::Format::Nvfp4 && sh.epi == wg::Epilogue::SwiGLU)) continue;
             size_t p, t;
@@ -158,16 +158,17 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += block_scratch_floats(g, bd, rows);
     size_t wp, wt;
     wgemm_need(g, rows, wp, wt);
-    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
+    const size_t widest_dec = std::max<size_t>({2 * H, (size_t) g.n_ff, (size_t) g.value_width(), AQ});
+    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + (size_t) kDequantSliceRows * widest_dec * 2 + W * 4 * 6 + 79 * 256;
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
-    const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
-    const size_t keep = 6 * T * H * 4 + H * 4 +
-                        std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
-                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
+    const size_t widest = std::max<size_t>({2 * H, (size_t) g.n_ff, VD, AQ});
+    const size_t xq_b = std::max({prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest), T * widest * 2});
+    const size_t keep = 6 * T * H * 4 + H * 4 + xq_b + (size_t) kDequantSliceRows * widest * 2 +
+                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 6 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
@@ -278,6 +279,7 @@ Model::~Model() {
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
     for (void* p : owned) cudaFree(p);
+    destroy_cublas(*this);
     vision_detach();
     if (ws_done) cudaEventDestroy(ws_done);
     for (cudaEvent_t e : commit_ev)
@@ -346,7 +348,7 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeBf16 || l->type == kTypeNvfp4Split) continue;
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;
@@ -381,12 +383,13 @@ bool Model::ensure_chunk(std::string& err) {
     chunk = rows;
     const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;
-    const size_t widest = std::max<size_t>({H, (size_t) gg.n_ff, VD, AQ});
+    const size_t widest = std::max<size_t>({2 * H, (size_t) gg.n_ff, VD, AQ});
     ChunkScratch& b = cs;
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
-    b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
+    b.xq = pre_arena.take_bytes(std::max({prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest), T * widest * 2}));
+    b.bf16_w = pre_arena.take<uint16_t>((size_t) kDequantSliceRows * widest);
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);
@@ -444,8 +447,10 @@ size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t a4x = grouped ? std::max(prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H),
+                                          prefill::fp4::ozaki_a4_bytes((int64_t) R, (int64_t) H)) : 0;
+    const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
+                                          prefill::fp4::ozaki_a4_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
     return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
@@ -456,8 +461,10 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const Geometry& g = m.g;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t a4x = grouped ? std::max(prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H),
+                                          prefill::fp4::ozaki_a4_bytes((int64_t) R, (int64_t) H)) : 0;
+    const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
+                                          prefill::fp4::ozaki_a4_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
@@ -748,7 +755,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     b.btab = a.take<BatchTable>(1);
     b.attn_kv = a.take<kernels::AttnSegKv>(std::max<size_t>(1, (size_t) m->n_attn) * W);
-    if (!b.bounds || !b.btab || !b.attn_kv) {
+    b.bf16_w = a.take<uint16_t>((size_t) kDequantSliceRows * std::max<size_t>({2 * H, (size_t) g.n_ff, (size_t) g.value_width(), AQ}));
+    if (!b.bounds || !b.btab || !b.attn_kv || !b.bf16_w) {
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;
     }
@@ -796,7 +804,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.ks = (uint16_t*) (m->kv8.v + cells);
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
-    if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
+    if (!init_cublas(*m, err) || !decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;

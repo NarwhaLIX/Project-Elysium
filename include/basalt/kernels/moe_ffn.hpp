@@ -16,23 +16,26 @@ struct NativeExpertLayout;
 
 namespace basalt::kernels::moe {
 
+constexpr int kTypeNvfp4 = 40, kTypeMxfp8 = 46, kTypeNvfp4Split = 47;
+
 /// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device). `type`: the blobs' format,
-/// NVFP4 (40, as above) or MXFP8 (46: per 128 values four UE8M0 scales of 32, then 128 E4M3 codes; no tail), gate, up
-/// and down alike.
+/// NVFP4 (40), MXFP8 (46), or split-plane NVFP4_SPLIT (47: [dw|gw|uw|ds|gs|us|tail]), gate, up and down alike.
 struct Experts {
     const uint8_t* base = nullptr;
     size_t blob = 0;
     int n_expert = 0, hidden = 0, ff = 0;
-    int type = 40;
+    int type = kTypeNvfp4;
 };
 
-/// Where an expert's FP32 tail {s_gate, s_up, s_down, 0} lies in its blob, and the blob's bytes (the tail rounded up to a
-/// multiple of 144: MMQ strides experts in whole 36-byte blocks, 16-byte aligned) for these widths (multiples of 64).
+/// Where an expert's FP32 tail {s_gate, s_up, s_down, 0} lies in its blob, and the blob's bytes (type 40 default, or
+/// type-aware for 40 / 46 / 47) for these widths (multiples of 64).
 size_t tail_offset(int hidden, int ff);
+size_t tail_offset(int type, int hidden, int ff);
 size_t blob_bytes(int hidden, int ff);
+size_t blob_bytes(int type, int hidden, int ff);
 
 /// logits[t][r] = x_t . w_r for the `rows` rows of w (BF16 [rows][hidden]: the router's, then the shared expert's gate), x
-/// FP32 [T][hidden]; hidden 2048.  Rows of logits are `ld` floats apart.
+/// FP32 [T][hidden]; hidden 2048 or 3072.  Rows of logits are `ld` floats apart.
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream);
 
 /// For each of T tokens (rows of `logits`, `ld` floats apart; the router's `n_expert` outputs come first): softmax over the

@@ -196,6 +196,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
 
 bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
     const std::string& path = req.paths.front();
+    if (core::is_safetensors_path(path) && (!st_file_.open(path, err) || !st_file_.register_gguf_view(err))) return false;
     const GgufFile gg(path);
     desc_ = describe_meta(gg);
     dense::Geometry g = geometry(gg, err);
@@ -217,6 +218,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    o.lossy_fp8_prefill = req.lossy_fp8_prefill;
+    o.lossy_fp4_prefill = req.lossy_fp4_prefill;
+    o.lossy_gdn_tc = req.lossy_gdn_tc;
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -226,13 +230,15 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         basalt::log::info("basalt qwen35", "--kv-pool %s: with %s every slot's cells for the whole --max-context are allocated at start and "
                           "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
                           req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
-    const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
+    const bool want_block = o.drafter == dense::Drafter::Block;
+    bool want_mtp = o.drafter == dense::Drafter::Mtp;
     if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
         err = "qwen35moe: one card and the pack's MTP drafter only";
         return false;
     }
     plan_file_ = plan_.file(path);
     if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
+    if (o.drafter == dense::Drafter::Mtp && !want_mtp) o.drafter = dense::Drafter::None;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
     if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
@@ -264,7 +270,14 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
-    plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
+    if (st_file_.source_kind() == core::ModelSourceKind::Safetensors) {
+        const auto* st = st_file_.safetensors(); void* dh = embd.host; void* dd = embd_dev_; int did = embd.device;
+        plan_.after_reads([st, dh, dd, did](std::string& e) -> bool {
+            std::vector<uint8_t> raw; if (!st->read_tensor_bytes("token_embd.weight", raw, e)) return false;
+            if (dh) { std::memcpy(dh, raw.data(), raw.size()); return true; }
+            const core::OnDevice on(did); return cudaMemcpy(dd, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess || ((e = "token_embd upload failed"), false);
+        });
+    } else plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
@@ -592,12 +605,29 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
     L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    L.experts_type = experts_type_;
     return L.router != nullptr;
 }
 
 // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
 // `experts` and `mtp/experts` sections in the start's pass
-bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
+bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool& mtp, std::string& err) {
+    if (st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
+        st_exp_ = std::make_unique<core::SafetensorsExpertSource>();
+        if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: safetensors routed experts must be NVFP4_SPLIT"; return false; }
+        if (mtp && (!st_exp_->layer_meta(g.n_layers) || st_exp_->layer_meta(g.n_layers)->kind != core::ExpertLayoutKind::Nvfp4Split6)) { basalt::log::warn("basalt qwen35", "safetensors: MTP experts are non-NVFP4; disabling MTP drafter"); mtp = false; }
+        experts_type_ = kernels::moe::kTypeNvfp4Split;
+        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(experts_type_, g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        const int n_exp_layers = g.n_layers + (mtp ? 1 : 0);
+        const uint64_t total = layer_bytes_ * (uint64_t) n_exp_layers;
+        if (cudaMalloc((void**) &experts_dev_, total) != cudaSuccess) { (void) cudaGetLastError(); err = "qwen35moe: OOM for safetensors experts"; return false; }
+        int dev = 0; cudaGetDevice(&dev);
+        for (int l = 0; l < n_exp_layers; ++l)
+            if (!st_exp_->queue_layer_to_device(l, experts_dev_ + (uint64_t) l * layer_bytes_, dev, plan_, err)) return false;
+        dev_bytes_ += total; return true;
+    }
     core::ModelFile file;
     core::ModelSources srcs;
     if (!file.open(path, err)) return false;
@@ -769,12 +799,21 @@ void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) 
 
 // `t`'s bytes to device memory `dst` on the current device, read in the start's one pass
 void Loaded::queue(const GgufFile& gg, const TensorInfo& t, void* dst) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
+        const auto* st = st_file_.safetensors(); const std::string name = t.name;
+        queue_to_->after_reads([st, name, dst, dev](std::string& e) -> bool {
+            std::vector<uint8_t> raw; if (!st->read_tensor_bytes(name, raw, e)) return false;
+            const core::OnDevice on(dev); return raw.empty() || cudaMemcpy(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess || ((e = "safetensors upload failed for " + name), false);
+        }); return;
+    }
     core::LoadItem it;
     it.file = queue_to_ == &plan_ ? plan_file_ : stage_file_;
     it.off = gg.data_start() + t.offset;
     it.bytes = tensor_payload_bytes(t);
     it.dev = dst;
-    cudaGetDevice(&it.device);
+    it.device = dev;
     queue_to_->add(it);
 }
 
@@ -819,7 +858,7 @@ bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, i
     l.cols = cols;
     l.w = upload(gg, *t, err);
     if (!l.w) return false;
-    if (type == kTypeNvfp4Planes || type == kTypeF8) {
+    if (type == kTypeNvfp4Planes || type == kTypeNvfp4Split || type == kTypeF8) {
         auto sc = tensors_.find(base + ".scale");
         if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
             l.row_scales = floats(gg, base + ".scale", rows, err);

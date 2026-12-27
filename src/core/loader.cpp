@@ -1,5 +1,6 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
+#include "basalt/core/safetensors_reader.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -80,6 +81,18 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::F8E4M3ToBf16:
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint16_t h = f32_to_bf16_rn(f8_e4m3_to_f32(src[i]));
+                std::memcpy(out + i * 2, &h, 2);
+            }
+            break;
+        case Conv::Bf16NormOnePlus:
+            for (uint64_t i = 0; i < n / 2; ++i) { uint16_t h; std::memcpy(&h, src + i * 2, 2); const float v = bf16_bits_to_f32(h) + 1.0f; std::memcpy(out + i * 4, &v, 4); }
+            break;
+        case Conv::Bf16NegExpALog:
+            for (uint64_t i = 0; i < n / 2; ++i) { uint16_t h; std::memcpy(&h, src + i * 2, 2); const float v = (float) (-std::exp((double) bf16_bits_to_f32(h))); std::memcpy(out + i * 4, &v, 4); }
+            break;
     }
 }
 
@@ -88,7 +101,9 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16High:
         case Conv::ToF16: return 4;
         case Conv::WidenF16:
-        case Conv::Bf16ToF32: return 2;
+        case Conv::Bf16ToF32:
+        case Conv::Bf16NormOnePlus:
+        case Conv::Bf16NegExpALog: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
         default: return 1;
@@ -102,7 +117,10 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16High:
         case Conv::ToF16: return in / 2;
         case Conv::WidenF16:
-        case Conv::Bf16ToF32: return in * 2;
+        case Conv::Bf16ToF32:
+        case Conv::F8E4M3ToBf16:
+        case Conv::Bf16NormOnePlus:
+        case Conv::Bf16NegExpALog: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
         default: return in;

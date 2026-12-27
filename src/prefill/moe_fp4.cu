@@ -356,5 +356,6 @@ void warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
     (void) cudaGetLastError();
+    ozaki_warm();
 }
 }  // namespace basalt::prefill::fp4

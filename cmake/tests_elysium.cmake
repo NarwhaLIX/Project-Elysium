@@ -1,0 +1,27 @@
+# cmake/tests_elysium.cmake - Stage 1+ Elysium parity, quality, and unit tests (included inside if(BUILD_TESTING)).
+
+add_executable(safetensors_reader_test tests/core/safetensors_reader_test.cpp)
+target_include_directories(safetensors_reader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(safetensors_reader_test PRIVATE tiers core model_file platform warnings ${_gpu_runtime_target})
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+  target_compile_definitions(safetensors_reader_test PRIVATE BASALT_HAS_QWEN35=1)
+  target_link_libraries(safetensors_reader_test PRIVATE model_qwen35)
+endif()
+basalt_embed_manifest(safetensors_reader_test)
+basalt_cpu_test(NAME safetensors_reader_test COMMAND safetensors_reader_test)
+set_tests_properties(safetensors_reader_test PROPERTIES TIMEOUT 120)
+
+add_executable(nvfp4_split_ozaki_parity tests/kernels/nvfp4_split_ozaki_parity.cu)
+set_target_properties(nvfp4_split_ozaki_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(nvfp4_split_ozaki_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(nvfp4_split_ozaki_parity PRIVATE prefill_fp4 kernels window_gemm tiers core cublas_library warnings ${_gpu_runtime_target})
+basalt_embed_manifest(nvfp4_split_ozaki_parity)
+basalt_gpu_test(NAME nvfp4_split_ozaki_parity COMMAND nvfp4_split_ozaki_parity)
+set_tests_properties(nvfp4_split_ozaki_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+add_executable(gdn_prompt_fp32_parity tests/kernels/gdn_prompt_fp32_parity.cu)
+target_include_directories(gdn_prompt_fp32_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(gdn_prompt_fp32_parity PRIVATE kernels core warnings ${_gpu_runtime_target})
+basalt_embed_manifest(gdn_prompt_fp32_parity)
+basalt_gpu_test(NAME gdn_prompt_fp32_parity COMMAND gdn_prompt_fp32_parity)
+set_tests_properties(gdn_prompt_fp32_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

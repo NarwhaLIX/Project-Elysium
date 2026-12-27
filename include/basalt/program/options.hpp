@@ -239,6 +239,9 @@ struct CommonOptions {
     };
     /// Filled by the model's finish_flags; the start warns about each and --serve reports them (INFO lossy=).
     std::vector<LossyFlag> lossy;
+    bool lossy_fp8_prefill = false;    ///< --lossy-fp8-prefill (default off: lossless W8A16 BF16 prefill)
+    bool lossy_fp4_prefill = false;    ///< --lossy-fp4-prefill (default off: lossless W4A16 / Ozaki-S3 prefill)
+    bool lossy_gdn_tc = false;         ///< --lossy-gdn-tc (default off: pure-FP32 GDN prefill)
 };
 
 }  // namespace basalt::program

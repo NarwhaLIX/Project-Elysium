@@ -452,6 +452,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv_resident = o.kv_resident;
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
+    lreq.lossy_fp8_prefill = o.lossy_fp8_prefill;
+    lreq.lossy_fp4_prefill = o.lossy_fp4_prefill;
+    lreq.lossy_gdn_tc = o.lossy_gdn_tc;
     return true;
 }
 

@@ -231,6 +231,9 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `relaxed-drafting` | entry or engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
 | `route-tail-skip` | entry or engine (`[R]`) | `true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next and Qwen4-35B-A3B) | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 | `route-prior` | entry or engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `lossy-fp8-prefill` | entry or engine | switch | off | Opt-in lossy W8A8 FP8 activation quantization during prompt prefill. **Changes output.** Off by default (uses lossless W8A16 BF16). |
+| `lossy-fp4-prefill` | entry or engine | switch | off | Opt-in lossy S=1/S=2 FP4 activation quantization during prompt prefill. **Changes output.** Off by default (uses lossless W4A16 / Ozaki-S3). |
+| `lossy-gdn-tc` | entry or engine | switch | off | Opt-in lossy TF32/BF16 tensor-core GDN prefill recurrence. **Changes output.** Off by default (uses exact pure-FP32 GDN prefill). |
 
 ## Slots
 

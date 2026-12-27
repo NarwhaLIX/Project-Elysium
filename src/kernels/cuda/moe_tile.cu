@@ -25,7 +25,7 @@ namespace {
 
 namespace xt = basalt::kernels::xt;
 
-constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
+constexpr int kHidden = 2048, kFf = 512, kHidden122 = 3072, kFf122 = 1024;   // flagship widths (35B & 122B)
 constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
@@ -62,6 +62,16 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// contiguous BF16 rows without xh_pos permutation (kNvfp4Split activations)
+template<bool PDL>
+__global__ void rows_bf16_plain_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
+    if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) 2 * i], x[(size_t) 2 * i + 1]);
+    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
+
 // Gate/up: up to kSmallGateUp pairs on discrete GPUs stages FP32 rows directly (32 gate + 32 up rows by 8 entries over
 // 4 stages, skipping rows_kernel); above that, rows_kernel packs f16 rows first. Discrete GPUs use full-K bulk CTA copies
 // (16 + 16 rows by 8 entries, 1 stage) up to kBulkGateUp pairs, 32 + 32 rows by 16 entries (KS=512, 2 stages, 4 producer
@@ -91,6 +101,13 @@ using DownBulk64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
+// Split-plane NVFP4_SPLIT (47) TMA configs for 2048x512 and 3072x1024 (BF16 MMA, adjacent nibbles, 16B-aligned bulk_g2s)
+template<int K> using SplitGuSmall = xt::TmaCfg<K, 4, 8, 2, true, 256, 4, xt::kNvfp4Split>;
+template<int K> using SplitGuMid = xt::TmaCfg<K, 4, 16, 2, false, 512, 4, xt::kNvfp4Split>;
+template<int K> using SplitGuWide = xt::TmaCfg<K, 8, 32, 2, false, 256, 4, xt::kNvfp4Split>;
+using SplitGuBulk2k = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1, xt::kNvfp4Split>;
+template<int K, int CW, int TT> using SplitDnBulk = xt::TmaCfg<K, CW, TT, 2, false, K, 1, xt::kNvfp4Split>;
+using SplitDnMid1k = xt::TmaCfg<kFf122, 4, 16, 2, false, 256, 4, xt::kNvfp4Split>;
 constexpr int kSmallDown = 16;
 constexpr int kMidDown = 128;
 constexpr int kCompactDown = 1024;
@@ -127,15 +144,20 @@ xt::Plan plan_of(const TilePlan& p) {
 
 NativeExpertLayout layout_of(const Experts& e) {
     NativeExpertLayout L;
-    const bool mx = e.type == xt::kMxfp8;
-    L.gu_type = L.d_type = L.up_type = mx ? xt::kMxfp8 : xt::kNvfp4;
+    const bool mx = e.type == xt::kMxfp8, sp = e.type == xt::kNvfp4Split;
+    L.gu_type = L.d_type = L.up_type = sp ? xt::kNvfp4Split : mx ? xt::kMxfp8 : xt::kNvfp4;
     L.n_embd = e.hidden;
     L.n_ff = e.ff;
+    if (sp) {
+        L.gu_row = L.up_row = (size_t) e.hidden / 2; L.d_row = (size_t) e.ff / 2;
+        L.down_off = 0; L.up_off = (size_t) e.hidden * (size_t) e.ff;
+        L.bytes = tail_offset(xt::kNvfp4Split, e.hidden, e.ff) + 16;
+        return L;
+    }
     L.gu_row = L.up_row = mx ? (size_t) e.hidden / 128 * 132 : (size_t) e.hidden / 64 * 36;
     L.d_row = mx ? (size_t) e.ff / 128 * 132 : (size_t) e.ff / 64 * 36;
     L.up_off = (size_t) e.ff * L.gu_row;
     L.down_off = 2 * L.up_off;
-    // NVFP4: expert_scale reads the FP32 tail (moe_ffn.hpp's tail_offset) at bytes - 16; MXFP8 has none
     L.bytes = L.down_off + (size_t) e.hidden * L.d_row + (mx ? 0 : 16);
     return L;
 }
@@ -262,35 +284,45 @@ int persistent_grid(int items, bool pdl) {
 template<class C>
 int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS); }
 
+template<int K, class C>
+void gate_up_one_k(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
+    auto* kt = xt::gate_up_tma<K, C, true>;
+    auto* kf = xt::gate_up_tma<K, C, false>;
+    const bool pdl = pdl_will_launch((const void*) kt);
+    const int grid = persistent_grid<C, xt::gate_up_tma<K, C, true>, xt::gate_up_tma<K, C, false>>(gate_up_items<C>(e, p), pdl);
+    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+}
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
-    auto* kt = xt::gate_up_tma<kHidden, C, true>;
-    auto* kf = xt::gate_up_tma<kHidden, C, false>;
-    const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::gate_up_tma<kHidden, C, true>, xt::gate_up_tma<kHidden, C, false>>(
-        gate_up_items<C>(e, p), pdl);
-    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
-                       xh, h);
+    gate_up_one_k<kHidden, C>(e, p, xh, h, s);
 }
 
 template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     auto* kt = xt::down_tma<K, C, true>;
     auto* kf = xt::down_tma<K, C, false>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS);
     const bool pdl = pdl_will_launch((const void*) kt);
     const int grid = persistent_grid<C, xt::down_tma<K, C, true>, xt::down_tma<K, C, false>>(items, pdl);
-    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
-                       h, y);
+    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
-        p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
-        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
-                           "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+    const bool ok_dim = (e.hidden == kHidden && (e.ff == kFf || e.ff == 256)) ||
+                        (e.type == xt::kNvfp4Split && e.hidden == kHidden122 && (e.ff == kFf122 || e.ff == kFf));
+    const bool ok_ty = e.type == xt::kNvfp4 || e.type == xt::kMxfp8 || e.type == xt::kNvfp4Split;
+    if (!ok_dim || !ok_ty || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
+        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs", what, e.type, e.hidden, e.ff,
+                           e.n_expert, p.pairs);
         std::abort();
     }
+}
+
+void launch_rows_bf16_plain(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
+    const int words = rows * hidden / 2;
+    if (words > 0)
+        launch_tile(rows_bf16_plain_kernel<true>, rows_bf16_plain_kernel<false>, dim3((unsigned) ((words + 255) / 256)),
+                    dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
 }
 
 }  // namespace
@@ -299,6 +331,17 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if (e.type == xt::kNvfp4Split) {
+        if (p.pairs <= kSmallGateUp) { e.hidden == kHidden122 ? gate_up_one_k<kHidden122, SplitGuSmall<kHidden122>>(e, p, x, h, s) : gate_up_one_k<kHidden, SplitGuSmall<kHidden>>(e, p, x, h, s); }
+        else {
+            launch_rows_bf16_plain(x, rows, e.hidden, xh, s);
+            if (e.hidden == kHidden122) p.pairs <= kMidGateUp ? gate_up_one_k<kHidden122, SplitGuMid<kHidden122>>(e, p, xh, h, s) : gate_up_one_k<kHidden122, SplitGuWide<kHidden122>>(e, p, xh, h, s);
+            else if (p.pairs <= kBulkGateUp) gate_up_one_k<kHidden, SplitGuBulk2k>(e, p, xh, h, s);
+            else if (p.pairs <= kMidGateUp) gate_up_one_k<kHidden, SplitGuMid<kHidden>>(e, p, xh, h, s);
+            else gate_up_one_k<kHidden, SplitGuWide<kHidden>>(e, p, xh, h, s);
+        }
+        check("moe gate_up_tile"); return;
+    }
     if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
@@ -330,6 +373,12 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if (e.type == xt::kNvfp4Split) {
+        if (e.ff == 256) down_one<256, SplitDnBulk<256, 4, 8>>(e, p, h, y, s);
+        else if (e.ff == kFf122) p.pairs <= kMidDown ? down_one<kFf122, SplitDnBulk<kFf122, 2, 8>>(e, p, h, y, s) : down_one<kFf122, SplitDnMid1k>(e, p, h, y, s);
+        else p.pairs <= kMidDown ? down_one<kFf, SplitDnBulk<kFf, 4, 8>>(e, p, h, y, s) : down_one<kFf, SplitDnBulk<kFf, 4, 16>>(e, p, h, y, s);
+        check("moe down_tile"); return;
+    }
     if (e.type == xt::kMxfp8) {
         if (e.ff == 256) {
             if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
@@ -439,14 +488,21 @@ __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsi
 }
 
 bool layout_dims_ok(const NativeExpertLayout& L) {
+    if (L.gu_type == xt::kNvfp4Split) return (L.n_embd == kHidden && L.n_ff == kFf) || (L.n_embd == kHidden122 && L.n_ff == kFf122);
     return (L.n_embd == kHidden && L.n_ff == kFf) || (L.n_embd == kInkWidth && L.n_ff == kInkFf);
 }
 
 }  // namespace
 
 bool tile_layout_ok(const NativeExpertLayout& L) {
-    if ((L.gu_type != xt::kNvfp4 && L.gu_type != xt::kMxfp8) || L.up_type != L.gu_type || L.d_type != L.gu_type) return false;
+    if ((L.gu_type != xt::kNvfp4 && L.gu_type != xt::kMxfp8 && L.gu_type != xt::kNvfp4Split) ||
+        L.up_type != L.gu_type || L.d_type != L.gu_type) return false;
     if (!layout_dims_ok(L) || L.gelu) return false;
+    if (L.gu_type == xt::kNvfp4Split) {
+        const size_t pc = (size_t) L.n_embd * (size_t) L.n_ff / 2;
+        return L.gu_row == (size_t) L.n_embd / 2 && L.up_row == L.gu_row && L.d_row == (size_t) L.n_ff / 2 &&
+               L.down_off == 0 && L.up_off == 2 * pc;
+    }
     const bool mx = L.gu_type == xt::kMxfp8;
     const size_t gu = mx ? (size_t) L.n_embd / 128 * 132 : (size_t) L.n_embd / 64 * 36;
     const size_t d = mx ? (size_t) L.n_ff / 128 * 132 : (size_t) L.n_ff / 64 * 36;
@@ -461,7 +517,10 @@ void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh
     const unsigned rblocks = (unsigned) ((words + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (rblocks + cblocks == 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (L.gu_type == xt::kMxfp8)
+    if (L.gu_type == xt::kNvfp4Split) {
+        if (words > 0) rows_bf16_plain_kernel<false><<<rblocks, 256, 0, s>>>(x, words, reinterpret_cast<uint32_t*>(xh));
+        if (n_words > 0 && cudaMemcpyAsync(dst, src, (size_t) n_words * 4, cudaMemcpyDefault, s) != cudaSuccess) { basalt::log::error("basalt", "moe rows_xh memcpy failed"); std::abort(); }
+    } else if (L.gu_type == xt::kMxfp8)
         rows_xh_copy_kernel<true><<<rblocks + cblocks, 256, 0, s>>>(x, words, rblocks, (const uint32_t*) src, (uint32_t*) dst,
                                                                     n_words, reinterpret_cast<uint32_t*>(xh));
     else
@@ -472,29 +531,18 @@ void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh
 
 void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
-    const cudaStream_t s = (cudaStream_t) stream;
-    const bool mx = L.gu_type == xt::kMxfp8, ink = L.n_embd == kInkWidth;
-    if (mx) {
-        if (ink) layout_gate_up_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
-        else layout_gate_up_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, xh, h, s);
-    } else {
-        if (ink) layout_gate_up_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
-        else layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, xh, h, s);
-    }
+    const auto s = (cudaStream_t) stream;
+    if (L.gu_type == xt::kNvfp4Split) { if (L.n_embd == kHidden122) layout_gate_up_by_pairs<xt::kNvfp4Split, kHidden122, kFf122>(L, n_expert, p, xh, h, s); else layout_gate_up_by_pairs<xt::kNvfp4Split, kHidden, kFf>(L, n_expert, p, xh, h, s); }
+    else if (L.gu_type == xt::kMxfp8) { if (L.n_embd == kInkWidth) layout_gate_up_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s); else layout_gate_up_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, xh, h, s); }
+    else { if (L.n_embd == kInkWidth) layout_gate_up_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s); else layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, xh, h, s); }
     check("moe gate_up_layout");
 }
-
 void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
-    const cudaStream_t s = (cudaStream_t) stream;
-    const bool mx = L.gu_type == xt::kMxfp8, ink = L.n_embd == kInkWidth;
-    if (mx) {
-        if (ink) layout_down_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
-        else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s);
-    } else {
-        if (ink) layout_down_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
-        else layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, h, y, s);
-    }
+    const auto s = (cudaStream_t) stream;
+    if (L.gu_type == xt::kNvfp4Split) { if (L.n_embd == kHidden122) layout_down_by_pairs<xt::kNvfp4Split, kHidden122, kFf122>(L, n_expert, p, h, y, s); else layout_down_by_pairs<xt::kNvfp4Split, kHidden, kFf>(L, n_expert, p, h, y, s); }
+    else if (L.gu_type == xt::kMxfp8) { if (L.n_embd == kInkWidth) layout_down_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, h, y, s); else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s); }
+    else { if (L.n_embd == kInkWidth) layout_down_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, h, y, s); else layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, h, y, s); }
     check("moe down_layout");
 }
 

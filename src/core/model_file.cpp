@@ -1,6 +1,7 @@
 // src/core/model_file.cpp - the .basalt reader, the byte ranges the loaders share, a small JSON parser and the
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/safetensors_reader.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
@@ -127,6 +128,7 @@ struct JsonParser {
     const char* end;
     const char* begin;
     std::string err;
+    bool keep_all = false;
 
     bool fail(const char* what) {
         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
@@ -269,7 +271,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
+                if (keep_all || v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -288,8 +290,8 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool keep_all_arrays) {
+    JsonParser ps{text, text + n, text, {}, keep_all_arrays};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();
@@ -333,6 +335,24 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     part_paths_.clear();
     meta_ = Json{};
     meta_loaded_ = false;
+    source_kind_ = ModelSourceKind::Basalt;
+    safetensors_.reset();
+    if (is_safetensors_path(path)) {
+        auto st = std::make_shared<SafetensorsDir>();
+        if (!st->open(path, err)) return false;
+        source_kind_ = ModelSourceKind::Safetensors;
+        safetensors_ = std::move(st);
+        part_paths_ = safetensors_->shard_paths();
+        pack_bytes_ = 0;
+        for (const std::string& sp : part_paths_) {
+            uint64_t sb = 0;
+            if (platform::file_size(sp, sb)) pack_bytes_ += sb;
+        }
+        file_bytes_ = pack_bytes_;
+        safetensors_->build_model_meta(meta_);
+        meta_loaded_ = true;
+        return true;
+    }
     const std::string name = base_name(path);
     uint64_t actual = 0;
     if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
@@ -480,6 +500,12 @@ MetaValue meta_value(const Json& j) {
 }  // namespace
 
 bool ModelFile::register_gguf_view(std::string& err) const {
+    if (source_kind_ == ModelSourceKind::Safetensors && safetensors_) {
+        auto view = safetensors_->build_virtual_gguf(err);
+        if (!view) return false;
+        gguf_register_virtual(path_, std::move(view));
+        return true;
+    }
     const Json* kv = meta_.get("gguf_kv");
     const Json* tensors = meta_.get("tensors");
     const Section* gg = find("gguf");

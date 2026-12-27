@@ -68,6 +68,7 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    int experts_type = 40;                              ///< ggml expert type: 40=NVFP4, 46=MXFP8, 47=NVFP4_SPLIT
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -162,6 +163,9 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+    bool lossy_fp8_prefill = false;     ///< opt-in lossy W8A8 FP8 prefill (default off)
+    bool lossy_fp4_prefill = false;     ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
+    bool lossy_gdn_tc = false;          ///< opt-in lossy TF32/BF16 GDN prefill (default off)
 };
 
 class Model;

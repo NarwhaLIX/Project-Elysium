@@ -28,27 +28,7 @@ namespace cg = cooperative_groups;
 namespace basalt::kernels {
 namespace {
 
-constexpr int S = 128;   // state size
-constexpr int RG = 4;    // row groups
-constexpr int RPG = S / RG;
-
-struct Q81 {
-    half2 ds;
-    int8_t qs[32];
-};
-
-__device__ __forceinline__ float div_approx_ftz(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
-}
-
-// q8_1_quant with native_mmvq.cu's division
-__device__ __forceinline__ int8_t q8_1_quant_fm(const float xi, const float d, const float amax) {
-    if (amax == 0.0f) return 0;
-    const float q = roundf(div_approx_ftz(xi, d));
-    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
-}
+#include "gdn_window_helpers.cuh"
 
 // conv1d over [hist(3) | x_0 .. x_t] of one channel (xv[t] = its raw projection of token t), then SiLU:
 // gdn_conv_l2_multi_kernel's expression
@@ -77,44 +57,6 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
     return sum / (1.0f + __expf(-sum));
 }
-
-// per-phase %globaltimer of each block's thread 0 (a bench hook; null in the engine)
-__device__ __forceinline__ void stamp(const DecRecArgs& a, int i) {
-    if (a.stamps == nullptr || threadIdx.x != 0) return;
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    a.stamps[blockIdx.x * 10 + i] = t;
-}
-
-// the rows a kernel of MAXT rows keeps in shared memory: 8 up to 8 rows (one layout for every narrow window), else MAXT
-__host__ __device__ constexpr int rec_rows(int maxt) { return maxt <= 8 ? 8 : maxt; }
-
-template<int M>
-struct RecSmemCore {
-    float qn[M][S], kn[M][S];
-    float v[M][32];
-    float red_kv[RG][32], red_o[RG][32];
-    float part[2][M][RG];   // the q/k L2 partials
-    float g[M], b[M];
-};
-
-// The paired cluster uses this part twice, without staging the two heads' gate weights.
-template<int M>
-struct RecResultSmem : RecSmemCore<M> {
-    float oc[M][32];
-    float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
-};
-
-// NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256). M: rows (rec_rows).
-template<int NJ, int M = 8, bool SPLIT = false>
-struct RecSmem : RecResultSmem<M> {
-    uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
-};
-
-template<int NJ, int M>
-struct RecSmem<NJ, M, true> : RecSmemCore<M> {
-    uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
-};
 
 // alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
 // of the token's activations. The paired path reads weights directly and limits unrolling to bound register use.
@@ -147,23 +89,6 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const Weights& weig
     alpha = sp * sa;
 }
 
-// The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq
-// the card's key head, nkl / nvl the card's key and value heads, cl the card's qkv channels.
-struct HeadMap {
-    int gh, qh, lq, nkl, nvl, cl;
-};
-__device__ __forceinline__ HeadMap head_map(const DecRecArgs& a, int head) {
-    HeadMap m;
-    if (a.nk > 0) {
-        m.nkl = a.nk; m.nvl = a.nk * (a.h_v / a.h_k); m.lq = head % a.nk;
-        m.gh = (head / a.nk) * a.h_k + a.k0 + m.lq; m.qh = a.k0 + m.lq;
-        m.cl = (2 * m.nkl + m.nvl) * S;
-    } else {
-        m.nkl = a.h_k; m.nvl = a.h_v; m.lq = head % a.h_k; m.gh = head; m.qh = m.lq; m.cl = a.C;
-    }
-    return m;
-}
-
 // The gated RMS norm of one lane's value (ss: the head's sum of squares) and the q8_1 of its 32-value block; head
 // and nvl are the card's (packed) value head and value-head count.
 __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, int nvl, int rank, int lane, float oc,
@@ -185,30 +110,6 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
     blk->qs[lane] = q8_1_quant_fm(yv, d, amax);
     if (lane == 0) blk->ds = q8_1_ds(d, sum);
 }
-
-// sum of squares over the warp's 32 values, the recurrence's butterfly
-__device__ __forceinline__ float sq32(float v) {
-    float q = v * v;
-    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
-    return q;
-}
-
-// The block's barrier.  SUB: only threads [0, S) of a larger block run the head (named barrier 1).
-template<bool SUB>
-__device__ __forceinline__ void rec_sync() {
-    if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
-    else __syncthreads();
-}
-
-// Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
-// instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-#define DM_REC_NO_CLUSTERS 1
-using DmRecClusterPtr = void*;
-#else
-#define DM_REC_NO_CLUSTERS 0
-using DmRecClusterPtr = cg::cluster_group*;
-#endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.
@@ -539,31 +440,6 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
-// A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
-__device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
-                                               size_t off_c, size_t off_hv) {
-    DecRecArgs a = a0;
-    const size_t vd = (size_t) S * a.h_v, r0 = (size_t) r.row0;
-    a.state = r.gdn + state_off;
-    a.tree_parent = r.tree_parent;
-    a.qkv += r0 * a.C; a.x += r0 * a.n_embd; a.z += r0 * vd;
-    if (!dst) {
-        a.h += r0 * a.C;
-        a.gate += r0 * a.h_v; a.beta += r0 * a.h_v;
-    } else {   // the segment's own rows in its sequence
-        const SegDst d = dst[blockIdx.y];
-        a.h = d.h + off_c;
-        a.gate = d.gate + off_hv;
-        a.beta = d.beta + off_hv;
-        a.qkv_out = d.qkv + off_c;
-    }
-    if (a.y) a.y += r0 * vd;
-    if (a.y16) a.y16 += r0 * vd;
-    if (a.o) a.o += r0 * vd;
-    a.yq = static_cast<char*>(a.yq) + r0 * (vd / 32) * sizeof(Q81);
-    return a;
-}
-
 // rec_kernel over a segmented window: cluster row y is a window row, of which only a segment's first works, on the
 // segment's rows and state
 #if !DM_REC_NO_CLUSTERS
@@ -578,25 +454,11 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 
-// a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
-__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_all;" ::: "memory");
-}
-
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and
 // rec_block's writes before its recurrence (h, the raw channels with dst, the gates for the commit).  Block x < h_k: the
 // q and k channels of key head x (thread tid = channel tid of the head, as rec_block's cq / ck); else value head
 // x - h_k's v channels (thread tid = column tid, as rec_block's cv).  The raw rows sit in shared memory, so a tree's
 // parent rows are read by index.
-template<int MAXT>
-struct SegConvSmem {
-    float x[2][MAXT][S];
-    float part[2][MAXT][RG];
-};
 template<int MAXT>
 __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                      const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
@@ -691,13 +553,6 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
 // dec_gdn_rec_seg_split's recurrence: rec_block's sums (SPLIT) for block (value head x / 4, column group x % 4) of
 // segment row y, on the normalized q/k and conv'd v seg_conv_kernel left in h and the gates of dec_gdn_gates.  The
 // state is loaded before the wait; one barrier a chain row (the reductions alternate between two buffers).
-template<int MAXT>
-struct SegRecSmem {
-    float qn[MAXT][S], kn[MAXT][S];
-    float v[MAXT][32];
-    float red_kv[2][RG][32], red_o[2][RG][32];
-    float g[MAXT], b[MAXT], gt[MAXT];
-};
 template<int MAXT>
 __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                              const SegDst* dst, size_t off_c, size_t off_hv,
@@ -861,7 +716,7 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
@@ -872,6 +727,7 @@ static void by_rows(int max_t, L launch) {
 template<template<int, int> class K, class L>
 static void by_width(int n_embd, int max_t, L launch) {
     if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
+    else if (n_embd == 3072) by_rows<K, 12>(max_t, launch);
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
@@ -919,6 +775,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok > kSegMaxT) {
         if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
         else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
+        else if (a.n_embd == 3072) launch_tree32<12>(a, n_tok, grid, block, s);
         else launch_tree32<20>(a, n_tok, grid, block, s);
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
@@ -951,6 +808,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
     if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else if (a.n_embd == 3072) launch_pdl(gates_kernel<12>, grid, dim3(128), 0, s, a, n_tok, gates);
     else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
     else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");

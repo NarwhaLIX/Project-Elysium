@@ -1,8 +1,135 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/log.hpp"
+#include <cublas_v2.h>
+#include <cstdlib>
 
 namespace basalt::dense {
+
+namespace {
+void cublas_bf16_gemm(cublasHandle_t h, const uint16_t* w_bf16, int64_t rows, int64_t cols, const uint16_t* x_bf16,
+                      int T, float* y, int64_t ld_y) {
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) rows, T, (int) cols, &alpha,
+                                           w_bf16, CUDA_R_16BF, (int) cols, x_bf16, CUDA_R_16BF, (int) cols,
+                                           &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) { basalt::log::error("basalt", "dense: cublasGemmEx failed (%d)", (int) st); std::abort(); }
+}
+}  // namespace
+
+bool init_cublas(Model& m, std::string& err) {
+    const core::OnDevice on(m.dev);
+    auto mk = [&](void*& slot) -> bool {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
+        slot = h; return true;
+    };
+    if (!mk(m.cublas_dec) || !mk(m.cublas_pre)) { destroy_cublas(m); err = m.o.arch + ": cublasCreate failed"; return false; }
+    return true;
+}
+
+void destroy_cublas(Model& m) {
+    const core::OnDevice on(m.dev);
+    if (m.cublas_dec) { cublasDestroy(static_cast<cublasHandle_t>(m.cublas_dec)); m.cublas_dec = nullptr; }
+    if (m.cublas_pre) { cublasDestroy(static_cast<cublasHandle_t>(m.cublas_pre)); m.cublas_pre = nullptr; }
+}
+
+void lossless_chunk_act(Model& m, const float* x, int, int64_t cols, int T, cudaStream_t s) {
+    kernels::to_bf16(x, static_cast<uint16_t*>(m.cs.xq), (int64_t) T * cols, s);
+}
+
+void lossless_gemm(Model& m, const Linear& l, const void* x_bf16, float* y, int T, cudaStream_t s, bool prefill) {
+    auto h = static_cast<cublasHandle_t>(prefill ? m.cublas_pre : m.cublas_dec);
+    cublasSetStream(h, s);
+    const auto* x16 = static_cast<const uint16_t*>(x_bf16);
+    if (l.type == kTypeBf16) {
+        cublas_bf16_gemm(h, static_cast<const uint16_t*>(l.w), l.rows, l.cols, x16, T, y, l.rows);
+        return;
+    }
+    // Bounded transient row-slice dequant in pre-allocated arena scratch (graph-capture safe, 0 persistent VRAM)
+    const int64_t step = std::min<int64_t>(l.rows, kDequantSliceRows);
+    uint16_t* buf = prefill ? m.cs.bf16_w : m.ws.bf16_w;
+    const auto* w_u8 = static_cast<const uint8_t*>(l.w);
+    const uint8_t* w_sc = w_u8 + (size_t) l.rows * (size_t) l.cols / 2;
+    const bool tiled = (l.type == kTypeNvfp4Planes);
+    for (int64_t r0 = 0; r0 < l.rows; r0 += step) {
+        const int64_t rn = std::min<int64_t>(step, l.rows - r0);
+        if (l.type == kTypeF8) kernels::dequant_f8_to_bf16(w_u8, l.scale, l.row_scales, r0, rn, l.cols, buf, s);
+        else kernels::dequant_nvfp4_split_to_bf16(w_u8, w_sc, l.scale, r0, rn, l.cols, buf, s, tiled);
+        cublas_bf16_gemm(h, buf, rn, l.cols, x16, T, y + r0, l.rows);
+    }
+}
+
+void lossless_prod_add(Model& m, const Linear& l, const void* y_bf16, uint16_t* resid, int T, cudaStream_t s) {
+    lossless_gemm(m, l, y_bf16, m.ws.tmp, T, s, false);
+    kernels::add_scaled(resid, m.ws.tmp, nullptr, (int64_t) T * l.rows, s);
+}
+
+void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T,
+                     cudaStream_t s, cudaEvent_t shared_ready) {
+    namespace fp4 = prefill::fp4;
+    const Geometry& g = m.g;
+    MoeScratch& ms = m.moe;
+    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
+    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
+    const int tile_cap = (L.experts_type != kTypeNvfp4Split && !m.o.lossy_fp4_prefill)
+                             ? std::min(kMoeTile, std::max(1, kernels::kPlanMaxPairs / K)) : kMoeTile;
+    for (int t0 = 0; t0 < T; t0 += tile_cap) {
+        const int n = std::min(tile_cap, T - t0), pairs = n * K;
+        const float* x = xn + (size_t) t0 * H;
+        kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);
+        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        if (L.experts_type == kTypeNvfp4Split) {
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            const bool small_m = n <= 8;
+            fp4::ozaki_plan_blocks(ms.bounds, E, ms.blk_off, small_m, s);
+            fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
+            auto* h_bf16 = reinterpret_cast<uint16_t*>(ms.gu);
+            fp4::OzakiMoeArgs p{};
+            p.base = L.experts; p.stride = ex.blob; p.bounds = ms.bounds; p.blk_off = ms.blk_off;
+            p.ids = ms.tok; p.n_experts = E; p.hidden = H; p.ff = F; p.blocks = fp4::ozaki_max_blocks(pairs, E, small_m);
+            p.w_rows = 2 * F; p.w_cols = H; p.a4 = ms.a4x; p.a4_rows = n; p.dst_bf16 = h_bf16; p.ld_dst = F;
+            p.swiglu = true; p.small_m = small_m;
+            fp4::ozaki_moe_split(p, s);
+            fp4::ozaki_quantize_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
+            fp4::OzakiMoeArgs d = p;
+            d.swiglu = false; d.ids = nullptr; d.dst_ids = ms.dst; d.w_rows = H; d.w_cols = F;
+            d.a4 = ms.a4h; d.a4_rows = pairs; d.dst_bf16 = nullptr; d.dst_f32 = ms.y; d.ld_dst = H;
+            fp4::ozaki_moe_split(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (!m.o.lossy_fp4_prefill) {
+            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, pairs};
+            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
+            kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else {
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+            fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
+            auto* h16 = reinterpret_cast<uint16_t*>(ms.gu);
+            fp4::Product p{};
+            p.base = L.experts; p.stride = ex.blob; p.blk_off = ms.blk_off; p.blocks = fp4::max_blocks(pairs, E);
+            p.n = E; p.w_rows = 2 * F; p.w_cols = H; p.a4 = ms.a4x; p.gs = ms.gsx; p.bounds = ms.bounds; p.ids = ms.tok;
+            p.tokens = n; p.swiglu = true; p.tail_off = kernels::moe::tail_offset(H, F); p.dst_f16 = h16; p.ld_dst = F; p.two = true;
+            fp4::run(p, s);
+            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
+            fp4::Product d = p;
+            d.swiglu = false; d.ids = nullptr; d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36); d.w_rows = H; d.w_cols = F;
+            d.a4 = ms.a4h; d.gs = ms.gsh; d.tile_off = ms.tile_off; d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);
+            d.dst = nullptr; d.dst_ids = ms.dst; d.ld_dst = H;
+            fp4::run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        }
+    }
+}
 
 void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
                  const int32_t* bounds) {

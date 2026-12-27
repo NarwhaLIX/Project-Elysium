@@ -79,7 +79,15 @@ struct Json {
 };
 
 /// Parses `text`.  False with `err` (and the position) on a syntax error.
-bool parse_json(const char* text, size_t n, Json& out, std::string& err);
+/// When `keep_all_arrays` is true, arrays keep every element instead of truncating at `Json::kJsonArrayKeep`.
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool keep_all_arrays = false);
+
+class SafetensorsDir;
+
+enum class ModelSourceKind : uint8_t {
+    Basalt = 0,
+    Safetensors = 1,
+};
 
 class ModelFile {
 public:
@@ -96,6 +104,8 @@ public:
     /// A loader that reads every tensor at an offset of one file (not each section from its own part) leaves
     /// `allow_parts` false and a pack of several parts is refused; the ranges of `range()` name each section's own file.
     bool open(const std::string& path, std::string& err, bool allow_parts = false);
+    ModelSourceKind source_kind() const { return source_kind_; }
+    const SafetensorsDir* safetensors() const { return safetensors_.get(); }
     const std::string& path() const { return path_; }
     uint64_t file_bytes() const { return file_bytes_; }   ///< part 1's size
     uint64_t pack_bytes() const { return pack_bytes_; }   ///< every part's size together
@@ -122,6 +132,8 @@ private:
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
+    ModelSourceKind source_kind_ = ModelSourceKind::Basalt;
+    std::shared_ptr<SafetensorsDir> safetensors_;
 };
 
 /// Where each loader reads from: the sections of the .basalt.

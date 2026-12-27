@@ -24,4 +24,13 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
 
+/// Transient lossless FP8 E4M3FN -> BF16 slice dequant (0-ULP vs FP64; scalar `*scale` or per-row `row_scales[row0+r]`).
+void dequant_f8_to_bf16(const uint8_t* codes, const float* scale, const float* row_scales,
+                        int64_t row0, int64_t rows, int64_t cols, uint16_t* out, void* stream);
+
+/// Transient lossless NVFP4_SPLIT / NVFP4_PLANES -> BF16 slice dequant (adjacent nibbles + signed E4M3FN + `*scale`).
+void dequant_nvfp4_split_to_bf16(const uint8_t* codes, const uint8_t* scales, const float* scale,
+                                 int64_t row0, int64_t rows, int64_t cols, uint16_t* out, void* stream,
+                                 bool tiled_scales = false);
+
 }  // namespace basalt::kernels

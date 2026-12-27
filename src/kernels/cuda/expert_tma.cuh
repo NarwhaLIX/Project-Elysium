@@ -24,12 +24,13 @@ constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 
 /// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
 /// expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the order a row's products
 /// are summed in).
-template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1>
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1, int TY_ = kNvfp4>
 struct TmaCfg {
-    static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, PW = PW_, NT = 32 * (CW_ + PW_);
-    static constexpr bool F32 = F32_;
+    static constexpr int TY = TY_, CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, PW = PW_, NT = 32 * (CW_ + PW_);
+    static constexpr bool F32 = F32_, SPLIT = (TY_ == kNvfp4Split);
     static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
-    static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
+    static constexpr int ROWB = SPLIT ? K / 2 : K / 64 * 36;
+    static constexpr int W_CODE_SLOT = ROWS * (KS_ / 2);
     static constexpr int KC = K / KS_;
     /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
     static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
@@ -89,21 +90,32 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 #pragma unroll
         for (int h = 0; h < C::KS / 64; ++h) {
             uint32_t pa[8], pb[8];
-            decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
-            decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
+            if constexpr (C::SPLIT) {
+                const uint8_t* WS = W + C::W_CODE_SLOT;
+                decode_split_planes(W + ra * (C::KS / 2), WS + ra * (C::KS / 16), h, c, pa);
+                decode_split_planes(W + rb * (C::KS / 2), WS + rb * (C::KS / 16), h, c, pb);
+            } else {
+                decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
+                decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
+            }
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
-                if constexpr (C::F32) {   // group 4 h + c: word j = (value j, value j + 8), as expert_rows packs it
+                if constexpr (C::F32) {
                     const uint8_t* ar = A + (nb * 8 + g) * C::AST + (4 * h + c) * kTmaGroupF32;
                     const float4 v0 = *reinterpret_cast<const float4*>(ar), v1 = *reinterpret_cast<const float4*>(ar + 16);
                     const float4 v2 = *reinterpret_cast<const float4*>(ar + 32), v3 = *reinterpret_cast<const float4*>(ar + 48);
                     const auto pk = [](float lo, float hi) {
-                        const __half2 x = __floats2half2_rn(lo, hi);
-                        return *reinterpret_cast<const uint32_t*>(&x);
+                        if constexpr (C::SPLIT) { const __nv_bfloat162 x = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&x); }
+                        const __half2 x = __floats2half2_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&x);
                     };
-                    b[nb][0] = make_uint4(pk(v0.x, v2.x), pk(v0.y, v2.y), pk(v0.z, v2.z), pk(v0.w, v2.w));
-                    b[nb][1] = make_uint4(pk(v1.x, v3.x), pk(v1.y, v3.y), pk(v1.z, v3.z), pk(v1.w, v3.w));
+                    if constexpr (C::SPLIT) {
+                        b[nb][0] = make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
+                        b[nb][1] = make_uint4(pk(v2.x, v2.y), pk(v2.z, v2.w), pk(v3.x, v3.y), pk(v3.z, v3.w));
+                    } else {
+                        b[nb][0] = make_uint4(pk(v0.x, v2.x), pk(v0.y, v2.y), pk(v0.z, v2.z), pk(v0.w, v2.w));
+                        b[nb][1] = make_uint4(pk(v1.x, v3.x), pk(v1.y, v3.y), pk(v1.z, v3.z), pk(v1.w, v3.w));
+                    }
                 } else {
                     const uint8_t* ar = A + (nb * 8 + g) * C::AST + 128 * h + 32 * c;
                     b[nb][0] = *reinterpret_cast<const uint4*>(ar);
@@ -116,8 +128,8 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 #pragma unroll
                 for (int nb = 0; nb < NB; ++nb) {
                     const uint4& bb = b[nb][m >> 1];
-                    if (m & 1) mma16816<false>(acc[nb][m], a, bb.z, bb.w);
-                    else mma16816<false>(acc[nb][m], a, bb.x, bb.y);
+                    if (m & 1) mma16816<C::SPLIT>(acc[nb][m], a, bb.z, bb.w);
+                    else mma16816<C::SPLIT>(acc[nb][m], a, bb.x, bb.y);
                 }
             }
         }
@@ -151,13 +163,20 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         return -1;
     }
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const size_t pc = (size_t) L.n_embd * (size_t) L.n_ff / 2, ps = (size_t) L.n_embd * (size_t) L.n_ff / 16;
     const auto rowbase = [&](int r) -> const uint8_t* {
         if (GU) {
             const bool up = r >= C::ROWS / 2;
             const int i = rblk * C::ROWS / 2 + (up ? r - C::ROWS / 2 : r);
-            return blob + (up ? L.up_off : 0) + (size_t) i * C::ROWB;
+            return blob + (C::SPLIT ? (up ? 2 * pc : pc) : (up ? L.up_off : 0)) + (size_t) i * C::ROWB;
         }
         return blob + L.down_off + (size_t) (rblk * C::ROWS + r) * C::ROWB;
+    };
+    const auto srowbase = [&](int r) -> const uint8_t* {
+        const size_t srow = (size_t) (C::KC * C::KS) / 16;
+        const bool up = GU && r >= C::ROWS / 2;
+        const size_t ri = (size_t) (GU ? rblk * C::ROWS / 2 + (up ? r - C::ROWS / 2 : r) : rblk * C::ROWS + r);
+        return blob + 3 * pc + (GU ? (up ? 2 * ps : ps) : 0) + ri * srow;
     };
     const auto arow_of = [&](int t) { return GU ? P.tok[e0 + t] : e0 + t; };
     for (int q = 0; q < C::KC; ++q) {
@@ -171,7 +190,21 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 const uint64_t pol = evict_first_policy();
-                if constexpr (GU) {
+                if constexpr (C::SPLIT) {
+                    uint8_t* WS = W + C::W_CODE_SLOT;
+                    if constexpr (GU) {
+                        constexpr uint32_t hc = (C::ROWS / 2) * (C::KS / 2), hs = (C::ROWS / 2) * (C::KS / 16);
+                        const size_t rc = (size_t) (rblk * C::ROWS / 2) * C::ROWB, rs = (size_t) (rblk * C::ROWS / 2) * (C::KS / 16);
+                        bar_expect_tx(full + s, 2 * (hc + hs));
+                        bulk_g2s(W, blob + pc + rc, hc, full + s, pol); bulk_g2s(W + hc, blob + 2 * pc + rc, hc, full + s, pol);
+                        bulk_g2s(WS, blob + 3 * pc + ps + rs, hs, full + s, pol); bulk_g2s(WS + hs, blob + 3 * pc + 2 * ps + rs, hs, full + s, pol);
+                    } else {
+                        constexpr uint32_t tc = C::W_CODE_SLOT, ts = C::ROWS * (C::KS / 16);
+                        bar_expect_tx(full + s, tc + ts);
+                        bulk_g2s(W, blob + (size_t) (rblk * C::ROWS) * C::ROWB, tc, full + s, pol);
+                        bulk_g2s(WS, blob + 3 * pc + (size_t) (rblk * C::ROWS) * (C::KS / 16), ts, full + s, pol);
+                    }
+                } else if constexpr (GU) {
                     constexpr uint32_t half_b = (C::ROWS / 2) * C::RS;
                     const size_t row_off = (size_t) (rblk * C::ROWS / 2) * C::ROWB;
                     bar_expect_tx(full + s, 2 * half_b);
@@ -190,12 +223,19 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 bar_arrive(full + s);
             }
-            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
-            constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
+            if constexpr (C::SPLIT) {
+                constexpr int CP = C::KS / 32, SP = C::KS / 256;
+                uint8_t* WS = W + C::W_CODE_SLOT;
+                for (int id = lane + 32 * pw; id < C::ROWS * CP; id += 32 * C::PW) { const int r = id / CP, pi = id - r * CP; cp_async16(W + r * (C::KS / 2) + 16 * pi, rowbase(r) + q * (C::KS / 2) + 16 * pi); }
+                for (int id = lane + 32 * pw; id < C::ROWS * SP; id += 32 * C::PW) { const int r = id / SP, pi = id - r * SP; cp_async16(WS + r * (C::KS / 16) + 16 * pi, srowbase(r) + q * (C::KS / 16) + 16 * pi); }
+            } else {
+                // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
+                constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
-            for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
-                const int r = id / WP, pc = id - r * WP;
-                cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+                for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
+                    const int r = id / WP, pc_i = id - r * WP;
+                    cp_async16(W + r * C::RS + 16 * pc_i, rowbase(r) + q * C::RS + 16 * pc_i);
+                }
             }
         }
         if (q == 0) before_act(gi);
@@ -255,8 +295,9 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
     const int gi = hd[0], e0 = hd[1], n = hd[2];
     if (gi < 0) return -1;   // the end mark
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-    const float s0 = expert_scale<kNvfp4>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<kNvfp4>(blob, L, 1) : 0.0f;
-    const int pos = GU ? xh_pos(rblk * C::ROWS / 2 + 8 * w + g) : rblk * C::ROWS + 16 * w + 2 * g;
+    const float s0 = expert_scale<C::TY>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<C::TY>(blob, L, 1) : 0.0f;
+    const int gi_row = rblk * C::ROWS / 2 + 8 * w + g;
+    const int pos = GU ? (C::SPLIT ? gi_row : xh_pos(gi_row)) : rblk * C::ROWS + 16 * w + 2 * g;
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
         float acc[NB][4][4];
@@ -269,7 +310,8 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
                 if (t >= n) continue;
                 if constexpr (GU) {
                     const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s1));
-                    H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
+                    H[(size_t) (e0 + t) * L.n_ff + pos] = C::SPLIT ? __bfloat16_as_ushort(__float2bfloat16_rn(hv))
+                                                                   : __half_as_ushort(__float2half_rn(hv));
                 } else {
                     const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s0));
                     *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + pos) = v;

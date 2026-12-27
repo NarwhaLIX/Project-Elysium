@@ -1,0 +1,364 @@
+// src/prefill/moe_fp4_ozaki.cuh - Dead-Lane T_SUB=5 Ozaki-FP4 (S=3) split-plane Blackwell GEMM & MoE SwiGLU kernels.
+// Exact IEEE expf in SwiGLU (zero __expf / fast-math), XOR-swizzled <= 73,728 B SMEM, signed-E4M3FN bit-7 XOR,
+// adjacent (2j, 2j+1) nibble order, flat multi-expert blk_off[] launch, kRowsN=128 for N<=1024, 0-ULP row-independent.
+#pragma once
+
+#include "moe_fp4_ozaki_quant.cuh"
+
+#include <cmath>
+
+namespace basalt::prefill::fp4::oz {
+
+struct OzakiKernelArgs {
+    const uint8_t *w_codes = nullptr, *w_scales = nullptr, *base = nullptr;
+    float w_ws2 = 1.0f;
+    size_t stride = 0;
+    const unsigned long long* blobs = nullptr;
+    const int32_t *bounds = nullptr, *blk_off = nullptr, *ids = nullptr, *dst_ids = nullptr;
+    int n_experts = 0, hidden = 0, ff = 0;
+    const uint8_t *a_codes = nullptr, *a_scales = nullptr;
+    const float* a_gs = nullptr;
+    float* dst_f32 = nullptr;
+    uint16_t* dst_bf16 = nullptr;
+    int64_t M = 0, N = 0, K = 0, ld_dst = 0;
+    float gate_softcap = 0.0f, up_softcap = 0.0f, swiglu_limit = 0.0f;
+    int gelu = 0;
+};
+
+__device__ __forceinline__ float oz_gate_act(const OzakiKernelArgs& a, float g, float u) {
+    if (a.gelu) return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
+    if (a.swiglu_limit > 0.0f) {
+        const float gl = fminf(g, a.swiglu_limit), ul = fmaxf(fminf(u, a.swiglu_limit), -a.swiglu_limit);
+        return (gl / (1.0f + expf(-gl))) * ul;
+    }
+    if (a.gate_softcap > 0.0f || a.up_softcap > 0.0f) {
+        const float gc = a.gate_softcap > 0.0f ? a.gate_softcap * tanhf(g / a.gate_softcap) : g;
+        const float uc = a.up_softcap > 0.0f ? a.up_softcap * tanhf(u / a.up_softcap) : u;
+        return (gc / (1.0f + expf(-g))) * uc;
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) { return (uint16_t) (f32x2_to_bf16x2_rn(v, 0.0f) & 0xFFFFu); }
+
+template <bool SWIGLU, bool FLAT>
+__device__ __forceinline__ void resolve_weights(const OzakiKernelArgs& a, int j,
+                                                const uint8_t*& w0_c, const uint8_t*& w0_s, float& ws2_0,
+                                                const uint8_t*& w1_c, const uint8_t*& w1_s, float& ws2_1) {
+    if constexpr (!FLAT) { w0_c = a.w_codes; w0_s = a.w_scales; ws2_0 = a.w_ws2; w1_c = w1_s = nullptr; ws2_1 = 0.0f; }
+    else {
+        const uint8_t* blob = a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride;
+        const size_t pc = (size_t) a.hidden * (size_t) a.ff / 2, ps = (size_t) a.hidden * (size_t) a.ff / 16;
+        const float* tail = reinterpret_cast<const float*>(blob + 3 * pc + 3 * ps);
+        if constexpr (SWIGLU) {
+            w0_c = blob + pc; w0_s = blob + 3 * pc + ps; ws2_0 = tail[0];
+            w1_c = blob + 2 * pc; w1_s = blob + 3 * pc + 2 * ps; ws2_1 = tail[1];
+        } else {
+            w0_c = blob; w0_s = blob + 3 * pc; ws2_0 = tail[2]; w1_c = w1_s = nullptr; ws2_1 = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void find_expert_block(const int32_t* blk_off, int n, int y, int& j, int& tp) {
+    int lo = 0, hi = n;
+    while (hi - lo > 1) { const int mid = (lo + hi) >> 1; if (blk_off[mid] <= y) lo = mid; else hi = mid; }
+    j = lo; tp = y - blk_off[lo];
+}
+
+__device__ __forceinline__ void load_b_frag(const uint8_t* bs_code, const uint8_t* bs_scale, int sr, int s, int tig,
+                                            uint32_t& b0, uint32_t& b1, uint32_t& sb) {
+    const int c0 = (2 * s) ^ ((sr >> 1) & 3), c1 = (2 * s + 1) ^ ((sr >> 1) & 3);
+    b0 = *reinterpret_cast<const uint32_t*>(bs_code + sr * 64 + (c0 << 4) + 4 * tig);
+    b1 = *reinterpret_cast<const uint32_t*>(bs_code + sr * 64 + (c1 << 4) + 4 * tig);
+    const uint32_t raw_sb = *reinterpret_cast<const uint32_t*>(bs_scale + sr * 8 + 4 * s);
+    if (raw_sb & 0x80808080u) {
+        const uint32_t sh = (tig & 2) << 2;
+        if ((raw_sb >> sh) & 0x80u) b0 ^= 0x88888888u;
+        if ((raw_sb >> (sh + 16u)) & 0x80u) b1 ^= 0x88888888u;
+    }
+    const uint32_t v = raw_sb & 0x7F7F7F7Fu;
+    sb = v & ~vcmpeq4_u32(v, 0x7F7F7F7Fu);
+}
+
+template <bool SWIGLU, int ROWS_N>
+__device__ __forceinline__ void load_b_stage(uint8_t* bs_code, uint8_t* bs_scale, const uint8_t* w0_c, const uint8_t* w0_s,
+                                             const uint8_t* w1_c, const uint8_t* w1_s, int nb_blk, int N_out, int kt,
+                                             bool half_k, size_t w_c_stride, size_t w_s_stride) {
+    constexpr int HALF_N = ROWS_N / 2, PASSES = ROWS_N / 64;
+    const int tid = threadIdx.x, c = tid & 3, base_r = tid >> 2;
+#pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int sr = p * 64 + base_r;
+        const bool is_up = SWIGLU && (sr >= HALF_N);
+        const int gr = SWIGLU ? min(nb_blk * HALF_N + (sr % HALF_N), N_out - 1) : min(nb_blk * ROWS_N + sr, N_out - 1);
+        uint8_t* dst = bs_code + sr * 64 + ((c ^ ((sr >> 1) & 3)) << 4);
+        if (!half_k || c < 2) cp_async16(dst, (is_up ? w1_c : w0_c) + (size_t) gr * w_c_stride + (size_t) kt * 64 + (c << 4));
+        else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < ROWS_N) {
+        const int sr = tid;
+        const bool is_up = SWIGLU && (sr >= HALF_N);
+        const int gr = SWIGLU ? min(nb_blk * HALF_N + (sr % HALF_N), N_out - 1) : min(nb_blk * ROWS_N + sr, N_out - 1);
+        const uint8_t* src = (is_up ? w1_s : w0_s) + (size_t) gr * w_s_stride + (size_t) kt * 8;
+        if (!half_k) {
+            if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) cp_async8(bs_scale + sr * 8, src);
+            else { cp_async4(bs_scale + sr * 8, src); cp_async4(bs_scale + sr * 8 + 4, src + 4); }
+        } else { *reinterpret_cast<uint32_t*>(bs_scale + sr * 8) = *reinterpret_cast<const uint32_t*>(src); *reinterpret_cast<uint32_t*>(bs_scale + sr * 8 + 4) = 0u; }
+    }
+}
+
+__device__ __forceinline__ void load_a_scale_row(uint8_t* dst, const uint8_t* src, bool live, bool half_k) {
+    if (!live) { *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u); return; }
+    if (!half_k) {
+        if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) cp_async8(dst, src);
+        else { cp_async4(dst, src); cp_async4(dst + 4, src + 4); }
+    } else { *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src); *reinterpret_cast<uint32_t*>(dst + 4) = 0u; }
+}
+
+// Shared deferred SMEM epilogue: sums 3 EFT slices in fixed sl=0,1,2 order (0-ULP row-independent).
+template <bool SWIGLU, bool FLAT, int ROWS_N, int WARP_COLS, int WARP_R>
+__device__ __forceinline__ void oz_epilogue_subtile(const OzakiKernelArgs& a, float* w_ep, const float (&acc)[WARP_R][4],
+                                                    const int64_t* tok_s, int t_off, int tok_cnt, int64_t row_base,
+                                                    int nb_blk, int warp_n, int N_out, float ws2_0, float ws2_1, int lane) {
+    const int group = lane >> 2, tig = lane & 3;
+#pragma unroll
+    for (int r = 0; r < WARP_R; ++r) {
+        const int col0 = r * 8 + 2 * tig;
+        w_ep[group * WARP_COLS + col0] = acc[r][0];
+        w_ep[group * WARP_COLS + col0 + 1] = acc[r][1];
+        w_ep[(group + 8) * WARP_COLS + col0] = acc[r][2];
+        w_ep[(group + 8) * WARP_COLS + col0 + 1] = acc[r][3];
+    }
+    __syncwarp();
+    if constexpr (SWIGLU) {
+        constexpr int kHalfW = WARP_COLS / 2;
+        for (int l = lane; l < kHalfW; l += 32) {
+            const int gcol = nb_blk * (ROWS_N / 2) + warp_n * kHalfW + l;
+            if (gcol >= N_out) continue;
+            for (int t = 0; t < tok_cnt; ++t) {
+                const int64_t atok = tok_s[t_off + t];
+                float gv = 0.0f, uv = 0.0f;
+#pragma unroll
+                for (int sl = 0; sl < kSlices; ++sl) {
+                    const float gs = a.a_gs[atok * kSlices + sl];
+                    const int ar = t * kSlices + sl;
+                    gv = fmaf(w_ep[ar * WARP_COLS + l], gs * ws2_0, gv);
+                    uv = fmaf(w_ep[ar * WARP_COLS + kHalfW + l], gs * ws2_1, uv);
+                }
+                const float out_v = oz_gate_act(a, gv, uv);
+                const int64_t orow = row_base + t;
+                if (a.dst_bf16) a.dst_bf16[orow * a.ld_dst + gcol] = f32_to_bf16_bits(out_v);
+                if (a.dst_f32) a.dst_f32[orow * a.ld_dst + gcol] = out_v;
+            }
+        }
+    } else {
+        for (int l = lane; l < WARP_COLS; l += 32) {
+            const int gcol = nb_blk * ROWS_N + warp_n * WARP_COLS + l;
+            if (gcol >= N_out) continue;
+            for (int t = 0; t < tok_cnt; ++t) {
+                const int64_t atok = tok_s[t_off + t];
+                float sum = 0.0f;
+#pragma unroll
+                for (int sl = 0; sl < kSlices; ++sl)
+                    sum = fmaf(w_ep[(t * kSlices + sl) * WARP_COLS + l], a.a_gs[atok * kSlices + sl] * ws2_0, sum);
+                const int64_t r = row_base + t;
+                const int64_t orow = (FLAT && a.dst_ids) ? (int64_t) a.dst_ids[r] : r;
+                if (a.dst_f32) a.dst_f32[orow * a.ld_dst + gcol] = sum;
+                if (a.dst_bf16) a.dst_bf16[orow * a.ld_dst + gcol] = f32_to_bf16_bits(sum);
+            }
+        }
+    }
+    __syncwarp();
+}
+
+// Small-M Dead-Lane T_SUB=5 (5 tokens x 3 slices = 15/16 MMA rows, 8 N-warps, 0 idle warps).
+template <bool SWIGLU, bool FLAT, int ROWS_N>
+__global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArgs a) {
+    constexpr int kACodeB = 1024, kAStage = 1152, kBCodeB = ROWS_N * 64, kBStage = ROWS_N * 72;
+    constexpr int kWarpCols = ROWS_N / 8, kWarpR = kWarpCols / 8;
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ int64_t tok_s[kTSub];
+
+    const int nb_blk = blockIdx.x;
+    int j = 0, tp = blockIdx.y;
+    int64_t row0 = 0, cnt = a.M;
+    if constexpr (FLAT) {
+        if ((int) blockIdx.y >= a.blk_off[a.n_experts]) return;
+        find_expert_block(a.blk_off, a.n_experts, blockIdx.y, j, tp);
+        row0 = a.bounds[j]; cnt = a.bounds[j + 1] - row0;
+    }
+    const int64_t first = (int64_t) tp * kTSub;
+    if (first >= cnt) return;
+    const int tok_cnt = (int) min((int64_t) kTSub, cnt - first), active_ar = tok_cnt * kSlices;
+    if (threadIdx.x < kTSub) {
+        const int64_t r = row0 + first + ((int) threadIdx.x < tok_cnt ? (int) threadIdx.x : 0);
+        tok_s[threadIdx.x] = (FLAT && SWIGLU && a.ids) ? (int64_t) a.ids[r] : r;
+    }
+    __syncthreads();
+
+    const uint8_t *w0_c, *w0_s, *w1_c, *w1_s;
+    float ws2_0, ws2_1;
+    resolve_weights<SWIGLU, FLAT>(a, j, w0_c, w0_s, ws2_0, w1_c, w1_s, ws2_1);
+    const int nkt = (int) ((a.K + kKTile - 1) >> 7), N_out = SWIGLU ? (int) (a.N / 2) : (int) a.N;
+    const size_t c_stride = (size_t) (a.K >> 1), s_stride = (size_t) (a.K >> 4);
+
+    auto load_stage = [&](int stage, int kt) {
+        const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
+        uint8_t *as_code = smem + stage * kAStage, *as_scale = as_code + kACodeB;
+        uint8_t *bs_code = smem + 2 * kAStage + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        if (threadIdx.x < 64) {
+            const int r = threadIdx.x >> 2, q = threadIdx.x & 3;
+            uint8_t* dst = as_code + r * 64 + ((q ^ ((r >> 1) & 3)) << 4);
+            if (r < active_ar && (!half_k || q < 2)) {
+                const int64_t gr = tok_s[r / kSlices] * kSlices + (r % kSlices);
+                cp_async16(dst, a.a_codes + (size_t) gr * c_stride + (size_t) kt * 64 + (q << 4));
+            } else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (threadIdx.x < 16) {
+            const int r = threadIdx.x;
+            const int64_t gr = r < active_ar ? tok_s[r / kSlices] * kSlices + (r % kSlices) : 0;
+            load_a_scale_row(as_scale + r * 8, a.a_scales + (size_t) gr * s_stride + (size_t) kt * 8, r < active_ar, half_k);
+        }
+        load_b_stage<SWIGLU, ROWS_N>(bs_code, bs_scale, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+    };
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3), a_col = (lane >> 4) * 16, sfa_row = ((lane & 1) << 3) | group;
+    float acc[kWarpR][4] = {};
+    load_stage(0, 0); cp_commit();
+    for (int kt = 0; kt < nkt; ++kt) {
+        const bool has_next = kt + 1 < nkt;
+        if (has_next) { load_stage((kt + 1) & 1, kt + 1); cp_commit(); cp_wait<1>(); }
+        else cp_wait<0>();
+        __syncthreads();
+        const int stage = kt & 1;
+        const uint8_t *as_code = smem + stage * kAStage, *as_scale = as_code + kACodeB;
+        const uint8_t *bs_code = smem + 2 * kAStage + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            if (s == 1 && half_k) break;
+            uint32_t af[4];
+            ldmatrix_x4(af[0], af[1], af[2], af[3], smem_addr(as_code + a_row * 64 + swz64(a_row, s * 32 + a_col)));
+            const uint32_t asc = *reinterpret_cast<const uint32_t*>(as_scale + sfa_row * 8 + 4 * s);
+#pragma unroll
+            for (int r = 0; r < kWarpR; ++r) {
+                const int sr = (SWIGLU ? (r < kWarpR / 2 ? warp * (kWarpCols / 2) + r * 8
+                                                         : ROWS_N / 2 + warp * (kWarpCols / 2) + (r - kWarpR / 2) * 8)
+                                       : warp * kWarpCols + r * 8) + group;
+                uint32_t b0, b1, sb;
+                load_b_frag(bs_code, bs_scale, sr, s, tig, b0, b1, sb);
+                mma_fp4_m16n8k64(acc[r], af, b0, b1, asc, sb);
+            }
+        }
+        if (has_next) __syncthreads();
+    }
+    __syncthreads();
+    oz_epilogue_subtile<SWIGLU, FLAT, ROWS_N, kWarpCols, kWarpR>(
+        a, reinterpret_cast<float*>(smem) + warp * (16 * kWarpCols), acc, tok_s, 0, tok_cnt, row0 + first,
+        nb_blk, warp, N_out, ws2_0, ws2_1, lane);
+}
+
+// Large-M Prefill Dead-Lane T_SUB=5 (2 M-groups x 4 subtiles = 40 tokens/CTA x ROWS_N cols, <= 55,296 B SMEM).
+constexpr int kLargeMt = 4, kLargeBlkTokens = 2 * kLargeMt * kTSub;
+
+template <bool SWIGLU, bool FLAT, int ROWS_N>
+__global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelArgs a) {
+    constexpr int kACodeB = 1024, kAStage = 1152, kASlot = 8 * kAStage;
+    constexpr int kBCodeB = ROWS_N * 64, kBStage = ROWS_N * 72, kWarpCols = ROWS_N / 4, kWarpR = kWarpCols / 8;
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ int64_t tok_s[kLargeBlkTokens];
+
+    const int nb_blk = blockIdx.x;
+    int j = 0, tp = blockIdx.y;
+    int64_t row0 = 0, cnt = a.M;
+    if constexpr (FLAT) {
+        if ((int) blockIdx.y >= a.blk_off[a.n_experts]) return;
+        find_expert_block(a.blk_off, a.n_experts, blockIdx.y, j, tp);
+        row0 = a.bounds[j]; cnt = a.bounds[j + 1] - row0;
+    }
+    const int64_t first = (int64_t) tp * kLargeBlkTokens;
+    if (first >= cnt) return;
+    const int blk_toks = (int) min((int64_t) kLargeBlkTokens, cnt - first);
+    if (threadIdx.x < kLargeBlkTokens) {
+        const int64_t r = row0 + first + ((int) threadIdx.x < blk_toks ? (int) threadIdx.x : 0);
+        tok_s[threadIdx.x] = (FLAT && SWIGLU && a.ids) ? (int64_t) a.ids[r] : r;
+    }
+    __syncthreads();
+
+    const uint8_t *w0_c, *w0_s, *w1_c, *w1_s;
+    float ws2_0, ws2_1;
+    resolve_weights<SWIGLU, FLAT>(a, j, w0_c, w0_s, ws2_0, w1_c, w1_s, ws2_1);
+    const int nkt = (int) ((a.K + kKTile - 1) >> 7), N_out = SWIGLU ? (int) (a.N / 2) : (int) a.N;
+    const size_t c_stride = (size_t) (a.K >> 1), s_stride = (size_t) (a.K >> 4);
+
+    auto load_stage = [&](int stage, int kt) {
+        const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
+        uint8_t *as_base = smem + stage * kASlot, *bs_code = smem + 2 * kASlot + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = p * 256 + threadIdx.x, st = idx >> 6, rr = (idx >> 2) & 15, q = idx & 3;
+            const int t_blk = st * kTSub + (rr / kSlices);
+            uint8_t* dst = as_base + st * kAStage + rr * 64 + ((q ^ ((rr >> 1) & 3)) << 4);
+            if (rr < kTSub * kSlices && t_blk < blk_toks && (!half_k || q < 2)) {
+                const int64_t gr = tok_s[t_blk] * kSlices + (rr % kSlices);
+                cp_async16(dst, a.a_codes + (size_t) gr * c_stride + (size_t) kt * 64 + (q << 4));
+            } else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (threadIdx.x < 128) {
+            const int st = threadIdx.x >> 4, rr = threadIdx.x & 15, t_blk = st * kTSub + (rr / kSlices);
+            const bool live = rr < kTSub * kSlices && t_blk < blk_toks;
+            const int64_t gr = live ? tok_s[t_blk] * kSlices + (rr % kSlices) : 0;
+            load_a_scale_row(as_base + st * kAStage + kACodeB + rr * 8, a.a_scales + (size_t) gr * s_stride + (size_t) kt * 8, live, half_k);
+        }
+        load_b_stage<SWIGLU, ROWS_N>(bs_code, bs_scale, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+    };
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warp_m = warp >> 2, warp_n = warp & 3;
+    const int group = lane >> 2, tig = lane & 3, a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_col = (lane >> 4) * 16, sfa_row = ((lane & 1) << 3) | group;
+    float acc[kLargeMt][kWarpR][4] = {};
+    load_stage(0, 0); cp_commit();
+    for (int kt = 0; kt < nkt; ++kt) {
+        const bool has_next = kt + 1 < nkt;
+        if (has_next) { load_stage((kt + 1) & 1, kt + 1); cp_commit(); cp_wait<1>(); }
+        else cp_wait<0>();
+        __syncthreads();
+        const int stage = kt & 1;
+        const uint8_t *as_base = smem + stage * kASlot, *bs_code = smem + 2 * kASlot + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            if (s == 1 && half_k) break;
+            uint32_t b0[kWarpR], b1[kWarpR], sb[kWarpR];
+#pragma unroll
+            for (int r = 0; r < kWarpR; ++r) {
+                const int sr = (SWIGLU ? (r < kWarpR / 2 ? warp_n * (kWarpCols / 2) + r * 8
+                                                         : ROWS_N / 2 + warp_n * (kWarpCols / 2) + (r - kWarpR / 2) * 8)
+                                       : warp_n * kWarpCols + r * 8) + group;
+                load_b_frag(bs_code, bs_scale, sr, s, tig, b0[r], b1[r], sb[r]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < kLargeMt; ++mt) {
+                const uint8_t *as_code = as_base + (warp_m * kLargeMt + mt) * kAStage, *as_scale = as_code + kACodeB;
+                uint32_t af[4];
+                ldmatrix_x4(af[0], af[1], af[2], af[3], smem_addr(as_code + a_row * 64 + swz64(a_row, s * 32 + a_col)));
+                const uint32_t asc = *reinterpret_cast<const uint32_t*>(as_scale + sfa_row * 8 + 4 * s);
+#pragma unroll
+                for (int r = 0; r < kWarpR; ++r) mma_fp4_m16n8k64(acc[mt][r], af, b0[r], b1[r], asc, sb[r]);
+            }
+        }
+        if (has_next) __syncthreads();
+    }
+    __syncthreads();
+    float* w_ep = reinterpret_cast<float*>(smem) + warp * (16 * kWarpCols);
+    for (int mt = 0; mt < kLargeMt; ++mt) {
+        const int t0 = (warp_m * kLargeMt + mt) * kTSub;
+        if (t0 >= blk_toks) break;
+        oz_epilogue_subtile<SWIGLU, FLAT, ROWS_N, kWarpCols, kWarpR>(
+            a, w_ep, acc[mt], tok_s, t0, min(kTSub, blk_toks - t0), row0 + first + t0,
+            nb_blk, warp_n, N_out, ws2_0, ws2_1, lane);
+    }
+}
+
+}  // namespace basalt::prefill::fp4::oz

@@ -173,21 +173,38 @@ void check(const char* what) {
 
 }  // namespace
 
-size_t tail_offset(int hidden, int ff) {
+size_t tail_offset(int type, int hidden, int ff) {
+    if (type == kTypeMxfp8) return 0;
+    if (type == kTypeNvfp4Split) {
+        const size_t pc = (size_t) hidden * (size_t) ff / 2;
+        const size_t ps = (size_t) hidden * (size_t) ff / 16;
+        return 3 * pc + 3 * ps;
+    }
     return 2 * (size_t) ff * (size_t) (hidden / 64) * 36 + (size_t) hidden * (size_t) (ff / 64) * 36;
 }
 
-size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 143) / 144 * 144; }
+size_t tail_offset(int hidden, int ff) { return tail_offset(kTypeNvfp4, hidden, ff); }
+
+size_t blob_bytes(int type, int hidden, int ff) {
+    if (type == kTypeMxfp8)
+        return 2 * (size_t) ff * (size_t) (hidden / 128) * 132 + (size_t) hidden * (size_t) (ff / 128) * 132;
+    if (type == kTypeNvfp4Split) return (tail_offset(type, hidden, ff) + 16 + 15) & ~(size_t) 15;
+    return (tail_offset(type, hidden, ff) + 16 + 143) / 144 * 144;
+}
+
+size_t blob_bytes(int hidden, int ff) { return blob_bytes(kTypeNvfp4, hidden, ff); }
 
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
-    if (hidden != 2048) {
-        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
+    const dim3 grid((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4));
+    if (hidden == 2048) {
+        launch_pdl(router_kernel<8>, grid, dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    } else if (hidden == 3072) {
+        launch_pdl(router_kernel<12>, grid, dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    } else {
+        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048 or 3072)", hidden);
         std::abort();
     }
-    // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
-               rows, logits, ld);
     check("moe router");
 }
 
