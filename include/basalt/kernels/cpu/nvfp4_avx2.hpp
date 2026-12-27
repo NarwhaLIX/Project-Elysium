@@ -35,4 +35,15 @@ void nvfp4_256_down_rows_dpbusd(const uint8_t* w, size_t row_bytes, int n, float
 void nvfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 
+/// Per-token FP32 outlier bitmask (bit t set when amax > 64, amax > 12*rms, or non-finite).
+uint32_t nvfp4_outlier_mask_f32(const float* const* x, int nt, int n) noexcept;
+/// Split-slab NVFP4 (type 47) & GGML NVFP4 (type 40) lossless FP32 AVX2 kernels (opt-in lossy Q8 + outlier bypass).
+void nvfp4_split_f32_256_gu_rows(const uint8_t* blob, int n_embd, int n_ff, const SwiGlu& glu, const float* const* act, int nt, float* const* ff, int r0, int r1, bool lossy_q8 = false);
+void nvfp4_split_f32_256_down_rows(const uint8_t* blob, int n_embd, int n_ff, const float* const* h, int nt, float* const* out, int r0, int r1, bool lossy_q8 = false);
+void nvfp4_split_f32_256_gu_swiglu(const uint8_t* blob, int n_embd, int n_ff, const SwiGlu& glu, const float* const* x, int nt, float* const* h, bool lossy_q8 = false);
+void nvfp4_split_f32_256_down(const uint8_t* blob, int n_embd, int n_ff, const float* const* h, int nt, float* const* out, bool lossy_q8 = false);
+void nvfp4_split_f32_256_expert(const uint8_t* blob, int n_embd, int n_ff, const SwiGlu& glu, const float* const* x, int nt, float* const* out, bool lossy_q8 = false);
+void nvfp4_blk_f32_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu, const float* const* act, int nt, float* const* ff, int r0, int r1, bool lossy_q8 = false);
+void nvfp4_blk_f32_256_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, const float* const* h, int nt, float* const* out, int r0, int r1, bool lossy_q8 = false);
+
 }  // namespace basalt::kernels::cpu

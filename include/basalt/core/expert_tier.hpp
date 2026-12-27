@@ -40,6 +40,9 @@
 
 namespace basalt::core {
 
+struct ExpertTierAliasState;
+class SafetensorsExpertSource;
+
 /// What a model tells the tier about its routed experts and the flags that size it.
 struct ExpertTierSpec {
     /// One layer's experts: a blob is [gate | up | down] and the layers' blobs are laid out one expert after another from
@@ -163,6 +166,13 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
+    /// Opt-in lossy Q8 CPU activation quantization for NVFP4 experts (with per-token FP32 outlier bypass); default OFF.
+    bool lossy_cpu_act_quant = false;
+    /// Optional raw HF multi-shard safetensors source (enqueues SliceSpec[2..6] directly into LoadPlan).
+    const SafetensorsExpertSource* safetensors_source = nullptr;
+    /// RAM preload policy (0=auto, 1=on, 2=off) and whether the model supports lazy RAM preload with file==0.
+    uint8_t preload_mode = 0;
+    bool supports_lazy_ram = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -284,7 +294,12 @@ public:
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
     uint64_t lent_bytes() const { return lent_bytes_; }
-    uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
+    uint8_t* lent_data() {
+        return lent_ptr_ ? lent_ptr_
+                         : (lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr);
+    }
+    /// Releases an active zero-remap compute-buffer alias (ext_ or cache_ tail) and restores evicted homes/copies.
+    bool reclaim_alias(std::string& err, bool restore_lent = true);
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
     int64_t mapped_base() const { return cache_.mapped_bytes(); }
@@ -387,6 +402,8 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.
     const uint8_t* pinned_blob(int layer, int e) const;
+    const uint8_t* alias_backed_blob(int layer, int e) const;   ///< D2H backup of evicted home during active alias
+    const uint8_t* host_backing_blob(int layer, int e) const;   ///< alias backup, RAM, or safe mapped-file backing
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -412,6 +429,10 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
+    int ram_homes() const { return homes_.ram; }
+    int file_homes() const { return homes_.file; }
+    bool ram_preloaded() const { return !lazy_ram_preload_; }
+    const SafetensorsExpertSource* safetensors_source() const { return s_.safetensors_source; }
     /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
@@ -600,6 +621,8 @@ private:
     void plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
     /// Total 256B-aligned VRAM bytes of a multi-class base arena with `per_layer` average slots per layer.
     uint64_t tiered_base_bytes(int64_t per_layer, bool allow_weighted = true) const;
+    bool has_tma_experts() const;
+    uint64_t seg_slot_bytes(uint64_t aligned_blob) const;
     /// True iff any layer in this tier has per-expert v8 sizes.
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
@@ -655,6 +678,8 @@ private:
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
     uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
+    uint8_t* lent_ptr_ = nullptr;          ///< non-null when ext_ is aliased directly as scratch (zero-remap)
+    std::unique_ptr<ExpertTierAliasState> alias_;   ///< lazy state for ext_ and homes_.main > 0 aliasing
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
@@ -745,6 +770,8 @@ private:
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
+    bool lazy_ram_preload_ = false;
+    uint64_t ram_headroom_bytes_ = 0;
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

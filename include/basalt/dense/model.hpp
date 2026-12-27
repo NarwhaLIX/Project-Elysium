@@ -23,6 +23,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class ExpertTier;
+}
+
 namespace basalt::dense {
 
 // the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
@@ -69,6 +73,7 @@ struct Layer {
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
     int experts_type = 40;                              ///< ggml expert type: 40=NVFP4, 46=MXFP8, 47=NVFP4_SPLIT
+    int layer_id = -1;                                  ///< 0..n_layers-1 for main layers, n_layers for MTP
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -166,6 +171,7 @@ struct Options {
     bool lossy_fp8_prefill = false;     ///< opt-in lossy W8A8 FP8 prefill (default off)
     bool lossy_fp4_prefill = false;     ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
     bool lossy_gdn_tc = false;          ///< opt-in lossy TF32/BF16 GDN prefill (default off)
+    std::shared_ptr<core::ExpertTier> expert_tier;      ///< optional offloaded routed-expert tier
 };
 
 class Model;

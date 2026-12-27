@@ -3,6 +3,7 @@
 #pragma once
 
 #include "internal.hpp"
+#include "moe_tier.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -360,23 +361,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
 static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
-    if (chunk) { moe_apply_chunk(m, L, resid, xn, shared, T, s, shared_ready); return; }
-    const Geometry& g = m.g;
-    MoeScratch& ms = m.wmoe;
-    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
-    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
-        const float* x = xn + (size_t) t0 * H;
-        kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
-        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
-        const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-        kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
-        kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
-        if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-        kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-    }
+    moe_apply_dispatch(m, L, resid, xn, shared, T, chunk, s, shared_ready);
 }
 
 static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {

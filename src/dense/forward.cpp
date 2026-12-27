@@ -108,7 +108,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     const uint32_t tail_only = (T >= 2 && T <= 32) ? ((1u << (T - 1)) - 1u) : 0u;
     const bool use_tail_wg = head_skip_mask != 0u && head_skip_mask == tail_only && tree == nullptr && m.lb == 0;
     const bool uncaptured_skip = head_skip_mask != 0u && !use_tail_wg && tree == nullptr && m.lb == 0 && m.hand == nullptr;
-    if (uncaptured_skip) {
+    if (m.tier != nullptr || uncaptured_skip) {
         window_body(m, st, T, pos, nullptr, head_skip_mask);
         return cuda_ok("dense window", err);
     }

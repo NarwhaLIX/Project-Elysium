@@ -122,13 +122,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (on_card(t.name, o, 0, g.n_layers)) c.weights += weight_bytes(t);
     c.weights = core::cuda_malloc_bytes(c.weights);
     const bool mtp = o.drafter == dense::Drafter::Mtp;
+    const uint64_t dense_w = c.weights;
+    uint64_t exp_total = 0;
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
     if (moe) {
-        // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
+        // every routed expert on the card (resident) or tiered via ExpertTier (offloaded), plus address tables
         const int ety = is_st ? kernels::moe::kTypeNvfp4Split : kernels::moe::kTypeNvfp4;
         const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(ety, g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
+        exp_total = core::cuda_malloc_bytes(layer * layers);
+        c.weights += exp_total;
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
@@ -172,7 +175,25 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += copies;
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
-    if (loaded + reserve > c.free) {
+    const bool offload_moe = moe && (loaded + reserve > c.free || !session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights).empty() ||
+                                     req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0 || req.expert_cache > 0 ||
+                                     req.resident_budget > 0 || req.preload_mode != program::PreloadMode::Auto);
+    if (offload_moe) {
+        const uint64_t ws_off = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+        const uint64_t kv_need = o.kv_pool ? full_s + dense::kSessionGraphs + c.reserve : (uint64_t) o.sessions * full_s + reserve;
+        const uint64_t fixed = dense_w + copies + ws_off + kv_need + (256ull << 20);
+        c.workspace = ws_off;
+        if (dense_w + copies + ws_off + reserve > c.free) {
+            p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) ((dense_w + copies) >> 20)) + " MiB of dense weights";
+        } else {
+            const uint64_t vram_exp = std::min(exp_total, c.free > fixed ? c.free - fixed : 0);
+            const uint64_t ram_exp = exp_total - vram_exp;
+            c.weights = dense_w + copies + vram_exp;
+            const uint64_t host_left = ask.host_available > p.host.pinned ? ask.host_available - p.host.pinned : 0;
+            p.host.pinned += std::min(ram_exp, host_left);
+            p.why.clear();
+        }
+    } else if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
     } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {
         p.why = why;

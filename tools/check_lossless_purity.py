@@ -35,7 +35,7 @@ LOSSY_TEXT_PHRASES = (
     "approximate", "trades accuracy", "precision-trading", "breaks lossless",
     "non-lossless", "disables lossless", "allow_tf32", "w8a8", "w4a4", "fast_math", "fast-math",
 )
-OFF_DEFAULTS = frozenset({"", "off", "none", "false", "0"})
+OFF_DEFAULTS = frozenset({"", "off", "none", "false", "0", "f32"})
 CPP_EXTS = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc"})
 
 

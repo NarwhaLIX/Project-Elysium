@@ -139,6 +139,8 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
+    tier_.reset();
+    if (pack_fd_ >= 0) platform::close_fd(pack_fd_);
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -237,7 +239,13 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     plan_file_ = plan_.file(path);
-    if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
+    if (moe_ && st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
+        st_exp_ = std::make_unique<core::SafetensorsExpertSource>();
+        if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: safetensors routed experts must be NVFP4_SPLIT"; return false; }
+        if (want_mtp && (!st_exp_->layer_meta(g.n_layers) || st_exp_->layer_meta(g.n_layers)->kind != core::ExpertLayoutKind::Nvfp4Split6)) { basalt::log::warn("basalt qwen35", "safetensors: MTP experts are non-NVFP4; disabling MTP drafter"); want_mtp = false; }
+    }
     if (o.drafter == dense::Drafter::Mtp && !want_mtp) o.drafter = dense::Drafter::None;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
@@ -279,7 +287,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         });
     } else plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
-    if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
+    if (!moe_ && req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
     const bool many = bounds_.size() > 2;
@@ -299,8 +307,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             }
         }
     }
+    if (moe_ && !plan_experts(gg, path, g, o, bd_meta, req, want_mtp, err)) return false;
     // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
-    if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+    if (!moe_ && split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
     w.out_norm = floats(gg, "output_norm.weight", H, err);
     if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
     const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -412,10 +421,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                           (double) host_b / 1073741824.0);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-    if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
-        err = basalt::core::refuse_settings(why);
-        return false;
-    }
+    if (!tier_)
+        if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
+            err = basalt::core::refuse_settings(why); return false;
+        }
     model_ = dense::make_model(g, w, o, err);
     if (!model_) return false;
     if (many) {
@@ -604,60 +613,88 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    L.layer_id = il;
+    L.experts = experts_dev_ ? experts_dev_ + (uint64_t) il * layer_bytes_ : nullptr;
     L.experts_type = experts_type_;
     return L.router != nullptr;
 }
 
-// every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
-// `experts` and `mtp/experts` sections in the start's pass
-bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool& mtp, std::string& err) {
-    if (st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
-        st_exp_ = std::make_unique<core::SafetensorsExpertSource>();
-        if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
-        for (int l = 0; l < g.n_layers; ++l)
-            if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: safetensors routed experts must be NVFP4_SPLIT"; return false; }
-        if (mtp && (!st_exp_->layer_meta(g.n_layers) || st_exp_->layer_meta(g.n_layers)->kind != core::ExpertLayoutKind::Nvfp4Split6)) { basalt::log::warn("basalt qwen35", "safetensors: MTP experts are non-NVFP4; disabling MTP drafter"); mtp = false; }
-        experts_type_ = kernels::moe::kTypeNvfp4Split;
-        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(experts_type_, g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const int n_exp_layers = g.n_layers + (mtp ? 1 : 0);
-        const uint64_t total = layer_bytes_ * (uint64_t) n_exp_layers;
-        if (cudaMalloc((void**) &experts_dev_, total) != cudaSuccess) { (void) cudaGetLastError(); err = "qwen35moe: OOM for safetensors experts"; return false; }
+// Routed experts: 100% GPU-resident when they fit beside peak prefill + KV + reserve (0% decode regression),
+// else offloaded cleanly via core::ExpertTier (main-card VRAM homes/copies + peer GPUs + RAM + file).
+bool Loaded::plan_experts(const GgufFile& gg, const std::string& path, const dense::Geometry& g, dense::Options& o,
+                          const dense::BlockDrafter& bd, const model::LoadRequest& req, bool& mtp, std::string& err) {
+    const bool is_st = st_exp_ != nullptr;
+    const int n_exp_layers = g.n_layers + (mtp ? 1 : 0);
+    core::ModelSources srcs;
+    experts_type_ = is_st ? kernels::moe::kTypeNvfp4Split : kernels::moe::kTypeNvfp4;
+    layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(experts_type_, g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+    if (!is_st) {
+        core::ModelFile file;
+        if (!file.open(path, err)) return false;
+        core::model_sources(file, srcs);
+        if (srcs.experts.bytes != layer_bytes_ * (uint64_t) g.n_layers || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
+            err = "qwen35moe: the pack's experts size does not match the model geometry"; return false;
+        }
+    }
+    const uint64_t total = layer_bytes_ * (uint64_t) n_exp_layers;
+    const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
+    const uint64_t need_res = total + dense::start_scratch_bytes(g, o, bd) +
+                              (o.kv_pool ? full_s + dense::pool_spare_bytes(o) : (uint64_t) o.sessions * full_s) +
+                              ((uint64_t) vram_reserve(req).mib << 20);
+    size_t free_b = 0, total_b = 0;
+    core::gpu_mem_info(&free_b, &total_b);
+    const bool want_res = free_b >= need_res && req.diag_tier_vram < 0 && req.diag_tier_ram < 0 && req.expert_cache <= 0 &&
+                          req.resident_budget == 0 && req.gpus.cards.size() <= 1 && req.preload_mode == program::PreloadMode::Auto;
+    if (want_res) {
+        if (cudaMalloc((void**) &experts_dev_, total) != cudaSuccess) {
+            (void) cudaGetLastError(); err = "qwen35moe: out of device memory for experts"; return false;
+        }
         int dev = 0; cudaGetDevice(&dev);
-        for (int l = 0; l < n_exp_layers; ++l)
-            if (!st_exp_->queue_layer_to_device(l, experts_dev_ + (uint64_t) l * layer_bytes_, dev, plan_, err)) return false;
+        if (is_st) {
+            for (int l = 0; l < n_exp_layers; ++l)
+                if (!st_exp_->queue_layer_to_device(l, experts_dev_ + (uint64_t) l * layer_bytes_, dev, plan_, err)) return false;
+        } else {
+            const auto add = [&](const core::FileRange& r, uint64_t at) {
+                core::LoadItem it; it.file = plan_file_; it.off = r.offset; it.bytes = r.bytes; it.dev = experts_dev_ + at; it.device = dev; plan_.add(it);
+            };
+            add(srcs.experts, 0);
+            if (mtp) add(srcs.mtp_experts, layer_bytes_ * (uint64_t) g.n_layers);
+        }
         dev_bytes_ += total; return true;
     }
-    core::ModelFile file;
-    core::ModelSources srcs;
-    if (!file.open(path, err)) return false;
-    core::model_sources(file, srcs);
-    layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
-    if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
-        err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
-              std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
-              std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
-        return false;
+    core::ExpertTierSpec sp;
+    sp.area = "basalt qwen35"; sp.name = "qwen35moe"; sp.path = path;
+    sp.n_layers = n_exp_layers; sp.n_expert = g.moe_experts; sp.top_k = g.moe_used; sp.n_embd = g.n_embd; sp.n_ff = g.moe_ff;
+    sp.lend_segment = 128ull << 20; sp.fetch_scratch = 8; sp.vram_reserve_mib = vram_reserve(req).mib; sp.gpus = req.gpus;
+    sp.diag_tier_ram = req.diag_tier_ram; sp.diag_tier_vram = req.diag_tier_vram; sp.diag_tier_frozen = req.diag_tier_frozen;
+    sp.expert_cache = req.expert_cache; sp.resident_budget = req.resident_budget; sp.expert_profile = req.expert_profile;
+    sp.pool_workers = req.pool_workers; sp.pool_affinity = req.pool_affinity; sp.pool_affinity_given = req.pool_affinity_given;
+    sp.lossy_cpu_act_quant = req.lossy_cpu_act_quant; sp.preload_mode = static_cast<uint8_t>(req.preload_mode);
+    sp.supports_lazy_ram = true;
+    if (is_st) {
+        sp.safetensors_source = st_exp_.get(); sp.fd = -1;
+        for (int l = 0; l < n_exp_layers; ++l) sp.layers.push_back({experts_type_, experts_type_, 0, st_exp_->blob_bytes(l)});
+    } else {
+        pack_fd_ = platform::open_fd_utf8(path); uint64_t fsz = 0;
+        if (pack_fd_ < 0 || !platform::file_size(path, fsz)) { err = "qwen35moe: cannot open pack for expert tier"; return false; }
+        sp.fd = pack_fd_; sp.range = core::FileRange(path, 0, fsz);
+        const uint64_t bb = kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+        for (int l = 0; l < n_exp_layers; ++l)
+            sp.layers.push_back({experts_type_, experts_type_, l < g.n_layers ? srcs.experts.offset + (uint64_t) l * layer_bytes_ : srcs.mtp_experts.offset, bb});
     }
-    if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
-              " MiB of experts";
-        return false;
-    }
-    const auto add = [&](const core::FileRange& r, uint64_t at) {
-        core::LoadItem it;
-        it.file = plan_file_;
-        it.off = r.offset;
-        it.bytes = r.bytes;
-        it.dev = experts_dev_ + at;
-        cudaGetDevice(&it.device);
-        plan_.add(it);
-    };
-    add(srcs.experts, 0);
-    if (mtp) add(srcs.mtp_experts, main_bytes);
-    dev_bytes_ += main_bytes + mtp_bytes;
+    uint64_t q8_est = 0;
+    for (const TensorInfo& t : gg.tensors())
+        if ((t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."))) && t.shape.size() == 2)
+            q8_est += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
+    const uint64_t kv_need = o.kv_pool ? full_s + dense::kSessionGraphs + dense::pool_spare_bytes(o) : (uint64_t) o.sessions * full_s + (512ull << 20);
+    const uint64_t dec_ws = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) + q8_est;
+    core::ExpertTier::Reserve res;
+    res.homes = kv_need + dec_ws + (384ull << 20); res.copies = kv_need + dec_ws;
+    res.beside_homes = kv_need + (384ull << 20); res.modules = 192ull << 20;
+    tier_ = std::make_shared<core::ExpertTier>(std::move(sp));
+    if (!tier_->open(res, nullptr, plan_, err)) return false;
+    o.expert_tier = tier_;
+    if (const auto cs = tier_->slots_by_card(); !cs.empty()) dev_bytes_ += cs[0].bytes;
     return true;
 }
 

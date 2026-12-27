@@ -1,6 +1,7 @@
 // src/dense/session.cpp - a dense session's state on its cards (init_state, drop_graphs, free_state), the session's start,
 // and make_session.
 #include "session_internal.hpp"
+#include "basalt/core/tier_reports.hpp"
 
 namespace basalt::dense {
 
@@ -142,8 +143,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dconf = st.arena.take<float>(kWindow);
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
         st.dq_p = st.arena.take<float>((size_t) kWindow * kDraftQ);
-        st.dtree = st.arena.take<kernels::DraftTree>(1);
-        st.dtree_out = st.arena.take<kernels::TreeVerifyOut>(1);
+        st.dtree = m.tier ? nullptr : st.arena.take<kernels::DraftTree>(1);
+        st.dtree_out = m.tier ? nullptr : st.arena.take<kernels::TreeVerifyOut>(1);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the block drafter's buffers do not fit the session's arena";
@@ -248,6 +249,18 @@ bool Session::init(std::string& err) {
 int Session::block_width(int n) const {
     if (m_.w.dflash.sel_u_scale) return m_.w.dflash.block;
     return wide_ ? std::clamp(n + 1, m_.w.dflash.block, kWindow) : m_.w.dflash.block;
+}
+
+model::ModelSession::ExpertCounts Session::expert_counts() const {
+    if (!m_.tier) return {};
+    core::ExpertTier* t = m_.tier.get();
+    return core::tier_counts({&t, 1});
+}
+
+std::vector<model::ModelSession::CardExperts> Session::experts_by_card() const {
+    if (!m_.tier) return {};
+    core::ExpertTier* t = m_.tier.get();
+    return core::tier_cards({&t, 1});
 }
 
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err) {

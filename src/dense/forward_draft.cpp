@@ -384,6 +384,7 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
     // the first run goes as launched (kernels load lazily), then the step is captured for the next ones
     mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);
     if (!cuda_ok("drafter", err)) return false;
+    if (m.tier != nullptr) { if (m.ws_done) cudaEventRecord(m.ws_done, s); return true; }
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) return cuda_ok("drafter capture", err);
     mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);

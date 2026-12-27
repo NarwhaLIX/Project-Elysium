@@ -5,6 +5,8 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -304,7 +306,7 @@ bool ExpertTier::restore(bool ranked_too) {
 }
 
 void ExpertTier::shrink() {
-    if (ext_per_layer_ == 0) return;
+    if (ext_per_layer_ == 0 || lent_ptr_ != nullptr) return;
     settle();
     const int64_t nb = base_slots();
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
@@ -320,8 +322,16 @@ void ExpertTier::shrink() {
 }
 
 void ExpertTier::lend_all() {
+    if (homes_.main > 0) {
+        shrink();
+        return;
+    }
+    if (lent_ptr_ != nullptr) {
+        std::string e;
+        (void) reclaim_alias(e, false);
+    }
     shrink();
-    if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
+    if (lent_per_layer_ > 0 || !cache_.valid()) return;
     settle();
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
@@ -354,6 +364,25 @@ bool ExpertTier::reopen_base(int64_t n, std::string& err) {
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     return true;
+}
+
+bool ExpertTier::has_tma_experts() const {
+    auto is_tma = [](int t) { return t == GGML_TYPE_NVFP4 || t == kernels::cpu::kNativeTypeNvfp4Split; };
+    for (const ExpertTierSpec::Layer& el : s_.layers) {
+        if (is_tma(el.gu_type) || is_tma(el.d_type)) return true;
+        for (int t : el.expert_gu_type) if (is_tma(t)) return true;
+        for (int t : el.expert_d_type) if (is_tma(t)) return true;
+    }
+    return false;
+}
+
+uint64_t ExpertTier::seg_slot_bytes(uint64_t aligned_blob) const {
+    if (aligned_blob == 0 || s_.lend_segment == 0 || !core::vmm::supported() || !has_tma_experts()) return aligned_blob;
+    const uint64_t g = core::vmm::granularity();
+    const uint64_t seg_b = g > 0 ? ((s_.lend_segment + g - 1) / g * g) : 0;
+    if (seg_b == 0 || aligned_blob > seg_b) return aligned_blob;
+    const uint64_t per_seg = seg_b / aligned_blob;
+    return per_seg > 0 ? (seg_b + per_seg - 1) / per_seg : aligned_blob;
 }
 
 bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
@@ -400,7 +429,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
-    const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
+    const bool seg = s_.lend_segment > 0 && nb > 0 && core::vmm::supported();
     if (seg) {
         // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
         // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
@@ -416,6 +445,22 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     slot_bytes.reserve((size_t) nb);
     for (int32_t s : order)
         slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
+    if (seg && has_tma_experts()) {
+        const uint64_t g = core::vmm::granularity();
+        const uint64_t seg_b = g > 0 ? ((s_.lend_segment + g - 1) / g * g) : 0;
+        if (seg_b > 0) {
+            uint64_t at = 0;
+            for (size_t i = 0; i < slot_bytes.size(); ++i) {
+                const uint64_t sz = ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
+                const uint64_t rem = seg_b - (at % seg_b);
+                if (i > 0 && sz <= seg_b && rem < sz) {
+                    slot_bytes[i - 1] = (int64_t) (((uint64_t) slot_bytes[i - 1] + 255) / 256 * 256 + rem);
+                    at += rem;
+                }
+                at += sz;
+            }
+        }
+    }
     cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         phys_.clear();
@@ -628,71 +673,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
     }
 }
 
-const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {
-    if (!untouched || untouched > lent_bytes_ || tier_failed_) return nullptr;
-    const uint8_t* p = lent_copies_[(size_t) layer * n_expert_ + expert];
-    if (!p) return nullptr;
-    // A segment boundary can cut a slot. Check both ends against the final loan after all retries.
-    const uint8_t* base = cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_);
-    return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
-}
-
-bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
-    free_b += lent_bytes_;
-    if (free_b >= bytes + free_floor_) return true;
-    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
-}
-
-bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid() || miss > INT64_MAX)
-        return false;
-    if (!miss) return true;
-    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
-    const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
-    int64_t keep_b = mapped;
-    if (miss > beside) {   // whole segments of the arena's tail
-        const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
-        keep_b = (mapped - more) / seg * seg;
-    }
-    std::vector<int64_t> keep((size_t) n_layers_);
-    const int64_t kept_slots = cache_.slots_within(keep_b);
-    for (int l = 0; l < n_layers_; ++l) {
-        int64_t k = 0;
-        while (k < live_n(l) && phys_[(size_t) (base_lo_[(size_t) l] + k)] < kept_slots) ++k;
-        keep[(size_t) l] = k;
-    }
-    settle();
-    const int64_t had = slots();
-    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
-    const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
-    keep_hottest(keep, save_end, staged_layers);
-    if (tier_failed_) return false;
-    shrink();
-    if (reuse) {
-        // The caller can write the very same pages. keep_hottest has removed the owners in the
-        // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
-        live_ = std::move(keep);
-        lent_bytes_ += (uint64_t) (mapped - keep_b);
-    } else if (keep_b < mapped) {
-        std::string e;
-        const bool ok = cache_.shrink(keep_b, e);
-        count_live();
-        if (!ok) {
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its slots: %s", e.c_str());
-            return false;
-        }
-    }
-    const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
-    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
-                      (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
-    return true;
-}
-
 bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
     if (tier_failed_ || lent_bytes_ || !partial_lend() || boundary < mapped_base()) {
         err = s_.name + ": invalid expert cache boundary";
@@ -715,12 +695,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
-    if (lent_bytes_) {
-        lent_bytes_ = 0;
-        count_live();
-        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
-        return true;
-    }
+    if (lent_bytes_) return reclaim_alias(err, restore_lent);
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started

@@ -4,11 +4,13 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
@@ -189,7 +191,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
             // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
-            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
+            if (!lazy_ram_preload_ && (has_per_expert(l) || lead_on_) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
                 uint64_t off = 0;
@@ -220,6 +222,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
+    int main_device = 0;
+    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
+    char pci_bus[64] = {};
+    const int numa_node = cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), main_device) == cudaSuccess
+                              ? platform::pci_device_numa_node(pci_bus) : -1;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
@@ -229,12 +236,33 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        if (numa_node >= 0 && !ram_allocations_[(size_t) l].allocation_pinned())
+            (void) platform::bind_numa_memory(ram_[(size_t) l], span, numa_node);
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
-    // share is not read)
+    // share is not read; when lazy_ram_preload_ is active, RAM slots stay vacant for demand reads)
+    if (lazy_ram_preload_ && cover_ > 0) {
+        vacant_ram_.assign((size_t) n_layers_, {});
+        for (int l = 0; l < n_layers_; ++l) {
+            for (int e = 0; e < n_expert_; ++e) ram_idx_[(size_t) l * n_expert_ + (size_t) e] = -1;
+            for (int s = cover_ - 1; s >= 0; --s) vacant_ram_[(size_t) l].push_back(s);
+        }
+    }
+    if (s_.safetensors_source != nullptr) {
+        return s_.safetensors_source->queue_tier_experts(
+            n_layers_, n_expert_,
+            [&](int l, int e, uint8_t*& host_dst, uint8_t*& dev_dst, int& dev_id) {
+                const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+                if (!lazy_ram_preload_ && ram_idx_[idx] >= 0) host_dst = ram_ptr(l, e);
+                if (!device_home.empty() && device_home[idx] >= 0) {
+                    const int32_t home = device_home[idx];
+                    if (res_[idx] >= 0) { dev_dst = const_cast<uint8_t*>(slot_ptr(home)); dev_id = main_device; }
+                    else { core::PeerExperts* pc = peers_[(size_t) home_card(l, e)].get(); dev_dst = pc->slot_ptr(home); dev_id = pc->device(); }
+                }
+            },
+            plan, err);
+    }
     const int experts_file = plan.file_fd(s_.fd);
-    int main_device = 0;
-    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
@@ -242,7 +270,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.file = experts_file;
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
-            if (ram_idx_[idx] >= 0) {
+            if (!lazy_ram_preload_ && ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
                 plan.add(it);
                 it.host = nullptr;
@@ -346,7 +374,7 @@ bool ExpertTier::attach(std::string& err) {
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
-    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
+    if (lazy_ram_preload_ || homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
@@ -544,7 +572,7 @@ bool ExpertTier::land_ram(std::string& err) {
         }
     }
     // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
-    if (!should_keep_page_cache(s_.range.size()))
+    if (s_.fd >= 0 && !should_keep_page_cache(s_.range.size()))
         platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
@@ -745,7 +773,7 @@ uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) c
     uint64_t total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         plan_layer_classes(l, counts[(size_t) l], cls);
-        for (const SlotClass& sc : cls) total += (uint64_t) sc.count * sc.cap;
+        for (const SlotClass& sc : cls) total += (uint64_t) sc.count * seg_slot_bytes(sc.cap);
     }
     return total;
 }

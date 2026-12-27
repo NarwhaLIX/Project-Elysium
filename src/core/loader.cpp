@@ -303,10 +303,8 @@ struct Worker {
     Slot slot[2];
 };
 
-struct Task {
-    uint32_t item;
-    uint64_t off, len;   // the piece of the item's file bytes
-};
+struct Task { uint32_t item; uint64_t off, len; int span = -1; };
+struct Span { uint64_t len; std::vector<uint32_t> idx; };
 
 // A host range may be a run of whole device reads. Share their staging buffers
 // only when they cover it exactly. Partial hits keep the original host read.
@@ -359,7 +357,8 @@ struct Loader::Impl {
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
-    bool fail_pinned = false;
+    bool fail_pinned = false, coalesce_spans = true;
+    uint64_t last_coalesced_spans = 0;
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -547,6 +546,9 @@ void Loader::release_staging() {
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
+void Loader::set_coalesce_spans(bool on) { impl_->coalesce_spans = on; }
+bool Loader::coalesce_spans() const { return impl_->coalesce_spans; }
+uint64_t Loader::last_coalesced_spans() const { return impl_->last_coalesced_spans; }
 
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
                      uint64_t available_bytes, uint64_t cgroup_limit_bytes) {
@@ -614,6 +616,7 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
 
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
+    m.last_coalesced_spans = 0;
     if (plan.empty()) return true;
     const auto& items = plan.items();
 
@@ -665,19 +668,38 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
     for (size_t i = 0; i < items.size(); ++i)
         if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
+    std::vector<int> span_at(items.size(), -1);
+    std::vector<Span> spans;
+    if (m.coalesce_spans) {
+        auto key = [&](uint32_t i) { const auto& it = items[i]; return std::pair<std::pair<int, int>, std::string_view>{{it.host ? (i < last_card_item ? -2 : -1) : it.device, it.file}, it.part ? it.part : ""}; };
+        std::vector<uint32_t> v;
+        for (uint32_t i = 0; i < (uint32_t) items.size(); ++i)
+            if (const auto& it = items[i]; !it.from && it.conv == Conv::Copy && it.bytes && it.bytes < kCoalesceMaxSpan && it.off <= UINT64_MAX - it.bytes && !(it.host && mirror[i].dst)) v.push_back(i);
+        std::sort(v.begin(), v.end(), [&](uint32_t a, uint32_t b) { auto ka = key(a), kb = key(b); return ka != kb ? ka < kb : items[a].off < items[b].off; });
+        for (size_t a = 0, b = 1; a < v.size(); a = b, b = a + 1) {
+            uint64_t s0 = items[v[a]].off, s1 = s0 + items[v[a]].bytes;
+            for (auto ka = key(v[a]); b < v.size() && key(v[b]) == ka && (items[v[b]].off <= s1 || items[v[b]].off - s1 <= kCoalesceMaxGap) && std::max(s1, items[v[b]].off + items[v[b]].bytes) - s0 <= kCoalesceMaxSpan; ++b)
+                s1 = std::max(s1, items[v[b]].off + items[v[b]].bytes);
+            if (b - a < 2) continue;
+            span_at[v[a]] = (int) spans.size(); for (size_t j = a + 1; j < b; ++j) span_at[v[j]] = -2;
+            spans.push_back({s1 - s0, {v.begin() + a, v.begin() + b}});
+        }
+        m.last_coalesced_spans = spans.size();
+    }
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
-        // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
         const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
+        if (span_at[i] == -2) continue;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
-        for (uint64_t off = 0; off < items[i].bytes; off += step) {
-            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off)});
+        for (uint64_t off = 0, end = span_at[i] >= 0 ? 1 : items[i].bytes; off < end; off += step) {
+            const uint64_t len = span_at[i] >= 0 ? spans[(size_t) span_at[i]].len : std::min<uint64_t>(step, items[i].bytes - off);
+            tasks.push_back(Task{(uint32_t) i, off, len, span_at[i]});
             if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
-            piece = std::max(piece, tasks.back().len);
-            if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
+            piece = std::max(piece, len);
+            if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, len));
         }
     }
     // one card after the other, in the engine's card order (the main card, the current device, then the others by
@@ -852,13 +874,17 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 const FileHandle& f = *handles[(size_t) it.file];
-                if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
+                if (t.span < 0 && it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();
                     const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
-                    convert(it.conv, src, t.len, dst);
+                    if (t.span >= 0) for (uint32_t si : spans[(size_t) t.span].idx) {
+                        if (failed.load()) break;
+                        std::memcpy(items[si].host, src + (items[si].off - pos), (size_t) items[si].bytes);
+                        LoadProgress::placed(items[si].count, share_of[si]);
+                    } else convert(it.conv, src, t.len, dst);
                 }
             } else {
                 DevState* ds = dev_state(it.device);
@@ -869,26 +895,24 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
-                if (it.conv != Conv::Copy) {
-                    convert(it.conv, src, t.len, w.slot[s].out);
-                    src = w.slot[s].out;
+                if (it.conv != Conv::Copy) { convert(it.conv, src, t.len, w.slot[s].out); src = w.slot[s].out; }
+                cudaError_t e = cudaSetDevice(it.device);
+                const uint32_t single = t.item, *ids = t.span >= 0 ? spans[(size_t) t.span].idx.data() : &single;
+                const size_t cnt = t.span >= 0 ? spans[(size_t) t.span].idx.size() : 1;
+                for (size_t k = 0; k < cnt && e == cudaSuccess && !failed.load(); ++k) {
+                    const LoadItem& sub = items[ids[k]];
+                    const uint64_t cp_len = t.span >= 0 ? sub.bytes : out_len;
+                    const uint8_t* p = t.span >= 0 ? src + (sub.off - pos) : src;
+                    e = cudaMemcpyAsync((uint8_t*) sub.dev + (t.span >= 0 ? 0 : out_off), p, (size_t) cp_len, cudaMemcpyHostToDevice, ds->stream);
+                    if (e != cudaSuccess) break;
+                    if (const auto& cp = mirror[ids[k]]; cp.dst) { std::memcpy(cp.dst + (t.span >= 0 ? 0 : t.off), p, (size_t) cp_len); LoadProgress::placed(cp_len, share_of[cp.item]); }
+                    if (t.span >= 0) LoadProgress::placed(sub.count, share_of[ids[k]]);
                 }
-                const cudaError_t e = cudaSetDevice(it.device) != cudaSuccess
-                                          ? cudaErrorInvalidDevice
-                                          : cudaMemcpyAsync((uint8_t*) it.dev + out_off, src, (size_t) out_len,
-                                                            cudaMemcpyHostToDevice, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + cudaGetErrorString(e)); break; }
-                (void) cudaEventRecord(ds->ev[s], ds->stream);
-                pending[s] = true;
-                pending_dev[s] = it.device;
-                if (const auto& copy = mirror[t.item]; copy.dst) {
-                    // The staged bytes stay immutable until the device copy completes.
-                    std::memcpy(copy.dst + t.off, src, (size_t) t.len);
-                    LoadProgress::placed(t.len, share_of[copy.item]);
-                }
+                (void) cudaEventRecord(ds->ev[s], ds->stream); pending[s] = true; pending_dev[s] = it.device;
             }
-            LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
-                                 share_of[t.item]);
+            if (failed.load()) break;
+            if (t.span < 0) LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes), share_of[t.item]);
             if (&tasks == &rounds[0] && ti < device_tasks) {
                 card_placed(it.device);
                 if (device_left.fetch_sub(1) == 1) device_done();

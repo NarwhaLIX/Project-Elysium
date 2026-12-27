@@ -96,6 +96,14 @@ void nvfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const 
 void nvfp4_256_down_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
     absent("nvfp4_256_down_rows");
 }
+uint32_t nvfp4_outlier_mask_f32(const float* const*, int, int) noexcept { return 0u; }
+void nvfp4_split_f32_256_gu_rows(const uint8_t*, int, int, const SwiGlu&, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_split_f32_256_gu_rows"); }
+void nvfp4_split_f32_256_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_split_f32_256_down_rows"); }
+void nvfp4_split_f32_256_gu_swiglu(const uint8_t*, int, int, const SwiGlu&, const float* const*, int, float* const*, bool) { absent("nvfp4_split_f32_256_gu_swiglu"); }
+void nvfp4_split_f32_256_down(const uint8_t*, int, int, const float* const*, int, float* const*, bool) { absent("nvfp4_split_f32_256_down"); }
+void nvfp4_split_f32_256_expert(const uint8_t*, int, int, const SwiGlu&, const float* const*, int, float* const*, bool) { absent("nvfp4_split_f32_256_expert"); }
+void nvfp4_blk_f32_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_blk_f32_256_gu_rows"); }
+void nvfp4_blk_f32_256_down_rows(const uint8_t*, size_t, int, float, const float* const*, int, float* const*, int, int, bool) { absent("nvfp4_blk_f32_256_down_rows"); }
 void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*, int,
                        int) {
     absent("mxfp4_512_gu_rows");

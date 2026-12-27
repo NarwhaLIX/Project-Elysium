@@ -4,8 +4,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/vmm.hpp"
 #include "internal.hpp"
+#include "moe_tier.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -181,17 +183,18 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 }  // namespace
 
 bool attach_drafter(Model& m, std::string& err) {
-    if (m.drafter_steps.empty()) return true;
-    void* tmp = nullptr;
-    bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
-    for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
-    if (tmp) cudaFree(tmp);
-    m.drafter_steps.clear();
-    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
-        return false;
+    if (!m.drafter_steps.empty()) {
+        void* tmp = nullptr;
+        bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
+        for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
+        if (tmp) cudaFree(tmp);
+        m.drafter_steps.clear();
+        if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+            err = m.o.arch + ": laying out the block drafter for decode windows failed";
+            return false;
+        }
     }
-    return true;
+    return !m.tier || m.tier->attach(err);
 }
 
 namespace {
@@ -361,24 +364,33 @@ bool Model::ready_products(std::string& err) {
 }
 
 bool Model::ensure_chunk(std::string& err) {
-    if (chunk_ready) return true;
+    return ensure_chunk_sized(tier ? std::clamp(lo_opts.tau, 64, kChunk) : kChunk, err);
+}
+
+bool Model::ensure_chunk_sized(int want_chunk, std::string& err) {
+    const int target = std::clamp(want_chunk, 64, kChunk);
+    if (chunk_ready && (!tier || chunk == target)) return !tier || ensure_moe_chunk(chunk, err);
+    if (chunk_ready) {
+        if (pre_stream) cudaStreamSynchronize(pre_stream);
+        chunk_ready = false;
+    }
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
-    int rows = kChunk;
+    int rows = target;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        const bool fixed = tier || split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
-        if (fixed) {
+        if (fixed && (!tier || rows <= 64)) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
         }
         pre_arena.reserve(0);
         rows /= 2;
     }
-    if (rows < kChunk)
+    if (!tier && rows < kChunk)
         basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
                           rows, kChunk);
     chunk = rows;
@@ -439,7 +451,7 @@ bool Model::ensure_chunk(std::string& err) {
         return false;
     }
     chunk_ready = true;
-    return true;
+    return !tier || ensure_moe_chunk(chunk, err);
 }
 
 namespace {
@@ -494,6 +506,19 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }
 }  // namespace
 
+bool Model::ensure_moe_chunk(int want_rows, std::string& err) {
+    if (g.moe_experts <= 0) return true;
+    const int r = std::clamp(want_rows, 1, kMoeTile);
+    if (moe_tile_rows >= r && moe.n_groups != nullptr) return true;
+    if (pre_stream) cudaStreamSynchronize(pre_stream);
+    if (!moe_scratch(*this, moe_arena, moe, (size_t) r, true)) {
+        err = o.arch + ": out of device memory for the prompt experts' scratch";
+        return false;
+    }
+    moe_tile_rows = r;
+    return true;
+}
+
 uint64_t position_bytes(const Geometry& g, const Options& o) {
     int n_attn = 0;
     for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
@@ -531,7 +556,8 @@ uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); 
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const size_t ct = m.tier ? (size_t) std::clamp(m.lo_opts.tau, 64, kChunk) : (size_t) kChunk;
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, ct));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -612,6 +638,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->g = g;
     m->w = w;
     m->o = o;
+    m->tier = o.expert_tier;
     m->rows = window_rows(o.sessions);
     m->batch.set_slots(o.sessions);
     if (const std::string e = g.check(); !e.empty()) {
@@ -673,10 +700,18 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           (double) m->encoder->weights_bytes() / 1073741824.0,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
-    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
-                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
-        err = o.arch + ": out of device memory for the routed experts' scratch";
-        return nullptr;
+    if (g.moe_experts > 0) {
+        if (m->tier) {
+            m->moe_tile_rows = 0;
+            if (!moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false) || !init_moe_tier_scratch(*m, err)) {
+                if (err.empty()) err = o.arch + ": out of device memory for the routed experts' scratch";
+                return nullptr;
+            }
+        } else if (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+                   !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false)) {
+            err = o.arch + ": out of device memory for the routed experts' scratch";
+            return nullptr;
+        }
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
         err = o.arch + ": out of device memory for the decode scratch";

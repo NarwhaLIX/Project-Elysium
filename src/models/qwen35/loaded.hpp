@@ -3,6 +3,7 @@
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
@@ -71,7 +72,8 @@ private:
     bool plan_stage_memory(const dense::Weights& sw, std::string& err);
     bool layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::Layer& L, std::string& err);
     bool moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err);
-    bool plan_experts(const std::string& path, const dense::Geometry& g, bool& mtp, std::string& err);
+    bool plan_experts(const GgufFile& gg, const std::string& path, const dense::Geometry& g, dense::Options& o,
+                      const dense::BlockDrafter& bd, const model::LoadRequest& req, bool& mtp, std::string& err);
     bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);
     const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
                                 std::string& err);
@@ -102,6 +104,8 @@ private:
     int experts_type_ = kernels::moe::kTypeNvfp4;
     core::ModelFile st_file_;            // opened when loading directly from raw HF .safetensors
     std::unique_ptr<core::SafetensorsExpertSource> st_exp_;
+    std::shared_ptr<core::ExpertTier> tier_;
+    int pack_fd_ = -1;
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass

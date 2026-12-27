@@ -119,6 +119,8 @@ private:
 class Loader {
 public:
     static constexpr uint64_t kChunk = 16ull << 20;   ///< what a thread reads at once
+    static constexpr uint64_t kCoalesceMaxGap = 256ull << 10;
+    static constexpr uint64_t kCoalesceMaxSpan = 32ull << 20;
 
     explicit Loader(int threads = 8);
     ~Loader();
@@ -143,6 +145,9 @@ public:
     bool staging_pinned() const;
     /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
     void set_fail_pinned_staging(bool fail);
+    void set_coalesce_spans(bool on);
+    bool coalesce_spans() const;
+    uint64_t last_coalesced_spans() const;
 
 private:
     struct Impl;

@@ -77,6 +77,18 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.lossy.push_back({"--lossy-gdn-tc", "--lossy-gdn-tc: TF32/BF16 tensor-core GDN prefill enabled"});
         basalt::log::warn("basalt elysium", "lossless purity disabled: --lossy-gdn-tc active");
         break;
+    case Flag::preload_mode:
+        o.preload_mode = text == "on" ? PreloadMode::On : text == "off" ? PreloadMode::Off : PreloadMode::Auto;
+        break;
+    case Flag::lossy_cpu_act_quant:
+        o.lossy.erase(std::remove_if(o.lossy.begin(), o.lossy.end(),
+                      [](const CommonOptions::LossyFlag& f) { return f.flag == "--lossy-cpu-act-quant"; }), o.lossy.end());
+        o.lossy_cpu_act_quant = (text == "q8");
+        if (o.lossy_cpu_act_quant) {
+            o.lossy.push_back({"--lossy-cpu-act-quant", "--lossy-cpu-act-quant q8: lossy Q8 CPU activation quantization on NVFP4 experts"});
+            basalt::log::warn("basalt elysium", "lossless purity disabled: --lossy-cpu-act-quant q8 active");
+        }
+        break;
     case Flag::image: o.images.push_back(text); break;
     case Flag::image_at: o.image_at.push_back(v.number); break;
     case Flag::image_pad_id: o.image_pad_id = v.number; o.image_pad_given = true; break;

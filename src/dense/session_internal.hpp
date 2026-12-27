@@ -83,8 +83,8 @@ protected:
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
-    // a layer split's forward runs its two cards' graphs itself (forward_batch)
-    bool batch_captured() const override { return !m_.split; }
+    // a layer split's forward runs its two cards' graphs itself (forward_batch); an offloaded tier runs uncaptured
+    bool batch_captured() const override { return !m_.split && !m_.tier; }
     bool batch_key_per_seg() const override { return false; }
     bool batch_key_sessions() const override { return false; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
@@ -96,7 +96,7 @@ protected:
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
 
 public:
-    int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.split || m_.prompt_split || m_.tier ? 0 : kChunk; }
     // session_prompt.cpp
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
@@ -146,6 +146,8 @@ public:
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     Result copy_logits(int row, float* out) override;
+    ExpertCounts expert_counts() const override;
+    std::vector<CardExperts> experts_by_card() const override;
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }

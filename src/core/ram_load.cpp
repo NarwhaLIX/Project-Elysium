@@ -500,6 +500,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.initial_budget = 0;
                     }
                 } else {
+                    (void) min_mapped_vram;
                     (void) vram_cap_from;
                     track.budget_known = known;
                     track.initial_budget = cur_safe;

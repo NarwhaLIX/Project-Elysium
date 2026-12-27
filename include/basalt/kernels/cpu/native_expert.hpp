@@ -26,6 +26,8 @@ inline constexpr int kNativeMaxFF = 4096;
 inline constexpr size_t kNativeHBytes = 4 * (size_t) kNativeMaxFF;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
+/// Split-slab NVFP4 expert format: [dw|gw|uw|ds|gs|us|tail] (matches kernels::moe::kTypeNvfp4Split).
+inline constexpr int kNativeTypeNvfp4Split = 47;
 
 /// One layer's native expert geometry.  Gate and up usually share a type; a layer whose up rows have their own type
 /// (Unsloth's UD-IQ1_S mixes IQ2_S gate with IQ2_XXS up on one layer) keeps it in `up_type` / `up_row`.
@@ -53,6 +55,7 @@ struct NativeFmt {
     /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
     /// the blobs after permuting them (AVX-512 only).
     bool sparse_down = false;
+    bool lossy_q8 = false;              ///< opt-in lossy Q8 activation quantization with per-token FP32 outlier bypass
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
@@ -63,6 +66,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 /// `f` (from native_fmt) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h = relu(cap tanh(u /
 /// cap))^2.
 void native_fmt_gateless(NativeFmt& f, float cap);
+/// Configures NVFP4 (type 40 / 47) layers to use FP32 activations (with optional lossy Q8 + outlier bypass).
+void native_fmt_set_nvfp4_act(NativeFmt& f, bool lossy_q8) noexcept;
+/// Portable scalar FP32 dot product fallback for NVFP4_SPLIT (split=true) and GGML NVFP4 (split=false).
+float nvfp4_f32_scalar_dot(bool split, const uint8_t* w, const uint8_t* sc, int n, const float* x) noexcept;
 
 /// The bytes between two tokens' activations where the loaded expert layout (expert_layout.hpp) decides them: kNativeActBytes,
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.
@@ -77,11 +84,16 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 inline constexpr size_t kNvfp4Tail = 16;
 
 constexpr size_t native_scale_bytes(int gu, int down) noexcept {
-    return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
+    return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 || gu == kNativeTypeNvfp4Split ||
+                   down == kNativeTypeNvfp4Split
+               ? kNvfp4Tail
+               : 0;
 }
 
 /// Gate and up share their activation format. A Q8_0 projection can coexist with a scaled NVFP4 projection.
 constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
+    if (gu == kNativeTypeNvfp4Split || up == kNativeTypeNvfp4Split || down == kNativeTypeNvfp4Split)
+        return gu == kNativeTypeNvfp4Split && (up < 0 || up == kNativeTypeNvfp4Split) && down == kNativeTypeNvfp4Split;
     if (!native_scale_bytes(gu, down)) return up != GGML_TYPE_NVFP4;
     return (up < 0 || up == gu) && (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
            (down == GGML_TYPE_NVFP4 || down == GGML_TYPE_Q8_0);

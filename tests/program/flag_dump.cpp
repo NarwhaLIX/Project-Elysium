@@ -39,6 +39,7 @@ using basalt::program::CommonOptions;
 [[maybe_unused]] void put(const char* name, CommonOptions::ScriptFilter v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ConversationEviction v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ConversationParkMode v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, basalt::program::PreloadMode v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, const std::pair<std::string, float>& v) {
     put((std::string(name) + ".file").c_str(), v.first);
     put((std::string(name) + ".scale").c_str(), v.second);
@@ -93,6 +94,7 @@ void dump_common(const CommonOptions& o) {
     put("rope.freq_scale", o.rope.freq_scale); put("rope.orig_ctx", o.rope.orig_ctx); put("rope.ext_factor", o.rope.ext_factor);
     put("rope.attn_factor", o.rope.attn_factor); put("rope.beta_fast", o.rope.beta_fast); put("rope.beta_slow", o.rope.beta_slow);
     put("route.tail_skip", o.route.tail_skip); put("route.prior", o.route.prior);
+    put("preload_mode", o.preload_mode); put("lossy_cpu_act_quant", o.lossy_cpu_act_quant);
     std::printf("lossy=[%zu]\n", o.lossy.size());
     for (size_t i = 0; i < o.lossy.size(); ++i)
         std::printf("lossy.%zu=\"%s\" \"%s\"\n", i, o.lossy[i].flag.c_str(), o.lossy[i].effect.c_str());

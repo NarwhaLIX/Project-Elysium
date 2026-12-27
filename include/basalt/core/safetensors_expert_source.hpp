@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,12 @@ public:
     /// Queue all E_l experts of `layer` directly into `plan` targeting device memory `dev_base` (`E_l * blob_bytes(layer)` bytes).
     /// Also queues an `after_reads` step to place the 16B FP32 `ws2` tails (and zeros any padding bytes).
     bool queue_layer_to_device(int layer, uint8_t* dev_base, int device, LoadPlan& plan, std::string& err) const;
+
+    /// Queue selected (layer, e) expert SliceSpec[2..6] reads into `plan` for ExpertTier RAM/GPU homes.
+    /// `resolve(layer, e, host_dst, dev_dst, dev_id)` sets non-null `host_dst` and/or `dev_dst` (null = skip / lazy).
+    bool queue_tier_experts(int n_layers, int n_experts,
+                            const std::function<void(int, int, uint8_t*&, uint8_t*&, int&)>& resolve,
+                            LoadPlan& plan, std::string& err) const;
 
 private:
     bool index_layer(const SafetensorsDir& dir, int layer_id, const std::string& prefix, bool is_mtp, std::string& err);

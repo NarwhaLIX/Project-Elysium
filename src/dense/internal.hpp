@@ -23,6 +23,17 @@ class CudaEncoder;
 
 namespace basalt::dense {
 
+struct MoeTierScratch;
+struct MoeTierScratchDeleter {
+    void operator()(MoeTierScratch* p) const;
+};
+struct LayerOuterOpts {
+    int tau = 256;
+    uint64_t tape_cap_bytes = 512ull << 20;
+    uint64_t stage_cap_bytes = 0;
+    bool force_chunk_outer = false;
+};
+
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
@@ -234,8 +245,16 @@ public:
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     void* cublas_dec = nullptr;                  // dedicated decode cublasHandle_t (BF16 inputs -> FP32 accumulate)
     void* cublas_pre = nullptr;                  // dedicated prefill cublasHandle_t (BF16 inputs -> FP32 accumulate)
+    std::shared_ptr<core::ExpertTier> tier;
+    std::unique_ptr<MoeTierScratch, MoeTierScratchDeleter> tier_scratch;
+    int moe_tile_rows = kMoeTile;
+    uint64_t last_prefill_expert_io_bytes = 0;
+    bool last_prefill_spilled = false;
+    LayerOuterOpts lo_opts;
     ~Model();
     bool ensure_chunk(std::string& err);
+    bool ensure_chunk_sized(int want_chunk, std::string& err);
+    bool ensure_moe_chunk(int want_rows, std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.

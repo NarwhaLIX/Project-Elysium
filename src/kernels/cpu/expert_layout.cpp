@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -370,7 +371,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
 static bool can_halve_ff() {
     if (!g_layout.native || g_layout.fmt.empty()) return false;
     for (const auto& f : g_layout.fmt) {
-        if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
+        if ((f.gu_type != 40 && f.gu_type != kNativeTypeNvfp4Split) || f.up_type != f.gu_type || f.d_type != f.gu_type)
+            return false;
         if (f.n_embd != 2048 || f.n_ff != 512) return false;
         if (f.tail != 16) return false;
     }
@@ -443,6 +445,30 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
             }
         }
     }
+}
+
+void native_fmt_set_nvfp4_act(NativeFmt& f, bool lossy_q8) noexcept {
+    f.lossy_q8 = lossy_q8;
+    if (f.gu_type == GGML_TYPE_NVFP4) { f.gu_act = kNativeActF32; f.act_bytes = sizeof(float) * (size_t) f.n_embd; }
+    if (f.d_type == GGML_TYPE_NVFP4) { f.d_act = kNativeActF32; f.h_bytes = sizeof(float) * (size_t) f.n_ff; }
+}
+
+float nvfp4_f32_scalar_dot(bool split, const uint8_t* w, const uint8_t* sc, int n, const float* x) noexcept {
+    static constexpr float kE[16] = {0,.5f,1,1.5f,2,3,4,6,0,-.5f,-1,-1.5f,-2,-3,-4,-6};
+    auto ef = [](uint8_t c, bool sg) {
+        const uint32_t e = (c >> 3) & 15u, m = c & 7u;
+        if (e == 15u && m == 7u) return 0.f;
+        const float v = e ? std::bit_cast<float>(((e + 120u) << 23) | (m << 20)) : (float) m * (1.f / 512.f);
+        return (sg && (c & 0x80u)) ? -v : v;
+    };
+    float sum = 0.f;
+    for (int g = 0; g < (n >> 4); ++g) {
+        const uint8_t* wb = split ? (w + (size_t) g * 8) : (w + (size_t) (g >> 2) * 36 + 4 + (g & 3) * 8);
+        const float s = split ? ef(sc[g], true) : ef(w[(size_t) (g >> 2) * 36 + (g & 3)] & 0x7Fu, false);
+        for (int j = 0; j < 8; ++j)
+            sum += s * (kE[wb[j] & 15] * x[g * 16 + (split ? 2 * j : j)] + kE[wb[j] >> 4] * x[g * 16 + (split ? 2 * j + 1 : j + 8)]);
+    }
+    return sum;
 }
 
 }  // namespace basalt::kernels::cpu

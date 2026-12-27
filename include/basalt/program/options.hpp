@@ -21,6 +21,9 @@ inline constexpr int64_t kDefaultContext = model::flag_default::max_context;
 static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::platform::kDefaultRamReserveBytes,
               "--ram-reserve-mib starts at the platform's own reserve");
 
+/// RAM expert tier preload policy (`--preload-mode`).
+enum class PreloadMode : uint8_t { Auto = 0, On = 1, Off = 2 };
+
 /// The flags every model takes.
 struct CommonOptions {
     virtual ~CommonOptions() = default;
@@ -242,6 +245,8 @@ struct CommonOptions {
     bool lossy_fp8_prefill = false;    ///< --lossy-fp8-prefill (default off: lossless W8A16 BF16 prefill)
     bool lossy_fp4_prefill = false;    ///< --lossy-fp4-prefill (default off: lossless W4A16 / Ozaki-S3 prefill)
     bool lossy_gdn_tc = false;         ///< --lossy-gdn-tc (default off: pure-FP32 GDN prefill)
+    PreloadMode preload_mode = PreloadMode::Auto; ///< --preload-mode auto|on|off
+    bool lossy_cpu_act_quant = false;  ///< --lossy-cpu-act-quant f32|q8 (default false: lossless FP32)
 };
 
 }  // namespace basalt::program

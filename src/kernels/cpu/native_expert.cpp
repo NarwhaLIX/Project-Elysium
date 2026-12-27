@@ -198,6 +198,18 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    if (gu_type == kNativeTypeNvfp4Split || d_type == kNativeTypeNvfp4Split || up_type == kNativeTypeNvfp4Split) {
+        if (gu_type != kNativeTypeNvfp4Split || d_type != kNativeTypeNvfp4Split || up_type != kNativeTypeNvfp4Split ||
+            n_embd <= 0 || n_ff <= 0 || (n_embd & 15) || (n_ff & 15) || n_ff > kNativeMaxFF)
+            return (err = "native experts: invalid NVFP4_SPLIT geometry or mixed types"), false;
+        const size_t pc = (size_t) n_embd * (size_t) n_ff / 2, ps = pc / 8;
+        f = {}; f.gu_type = f.up_type = f.d_type = kNativeTypeNvfp4Split; f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd; f.n_ff = f.n_ffk = n_ff; f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
+        f.gu_row = f.up_row = (size_t) n_embd / 2; f.d_row = (size_t) n_ff / 2; f.up_off = pc; f.down_off = 2 * pc;
+        f.bytes = (3 * pc + 3 * ps + kNvfp4Tail + 15) & ~(size_t) 15; f.tail = f.bytes - (3 * pc + 3 * ps);
+        f.act_bytes = sizeof(float) * (size_t) n_embd; f.h_bytes = sizeof(float) * (size_t) n_ff;
+        return f.h_bytes <= kNativeHBytes || ((err = "native experts: activation larger than the pool's buffers"), false);
+    }
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
@@ -473,9 +485,16 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     }
     const int n = (int) f.n_embd;
     float sg = 1.f, su = 1.f;
-    if (f.gu_type == GGML_TYPE_NVFP4) {
+    if (f.gu_type == GGML_TYPE_NVFP4 || f.gu_type == kNativeTypeNvfp4Split) {
         std::memcpy(&sg, blob + f.bytes - f.tail, 4);
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
+    }
+    if (f.gu_type == kNativeTypeNvfp4Split || (f.gu_type == GGML_TYPE_NVFP4 && f.gu_act == kNativeActF32)) {
+        const auto* xp = (const float* const*) act; const bool sp = f.gu_type == kNativeTypeNvfp4Split;
+        if (avx2) { sp ? nvfp4_split_f32_256_gu_rows(blob, n, (int) f.n_ff, glu_of(f), xp, nt, ff, r0, r1, f.lossy_q8) : nvfp4_blk_f32_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), xp, nt, ff, r0, r1, f.lossy_q8); return; }
+        const size_t pc = (size_t) n * (size_t) f.n_ff / 2, ps = pc / 8;
+        for (int r = r0; r < r1; ++r) for (int t = 0; t < nt; ++t) ff[t][r] = swiglu(glu_of(f), nvfp4_f32_scalar_dot(sp, sp ? blob + pc + (size_t) r * f.gu_row : blob + (size_t) r * f.gu_row, sp ? blob + 3 * pc + ps + (size_t) r * (size_t) (n >> 4) : nullptr, n, xp[t]) * sg, nvfp4_f32_scalar_dot(sp, sp ? blob + 2 * pc + (size_t) r * f.up_row : blob + f.up_off + (size_t) r * f.up_row, sp ? blob + 3 * pc + 2 * ps + (size_t) r * (size_t) (n >> 4) : nullptr, n, xp[t]) * su);
+        return;
     }
     // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
     if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
@@ -565,9 +584,16 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
-    if (f.d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
+    if (f.d_type == GGML_TYPE_NVFP4 || f.d_type == kNativeTypeNvfp4Split) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
+    if (f.d_type == kNativeTypeNvfp4Split || (f.d_type == GGML_TYPE_NVFP4 && f.d_act == kNativeActF32)) {
+        const auto* hp = (const float* const*) hq; const bool sp = f.d_type == kNativeTypeNvfp4Split;
+        if (avx2) { sp ? nvfp4_split_f32_256_down_rows(blob, (int) f.n_embd, n, hp, nt, out, r0, r1, f.lossy_q8) : nvfp4_blk_f32_256_down_rows(blob + f.down_off, f.d_row, n, sd, hp, nt, out, r0, r1, f.lossy_q8); return; }
+        const size_t pc = (size_t) f.n_embd * (size_t) n / 2;
+        for (int r = r0; r < r1; ++r) for (int t = 0; t < nt; ++t) out[t][r] = nvfp4_f32_scalar_dot(sp, sp ? blob + (size_t) r * f.d_row : blob + f.down_off + (size_t) r * f.d_row, sp ? blob + 3 * pc + (size_t) r * (size_t) (n >> 4) : nullptr, n, hp[t]) * sd;
+        return;
+    }
+    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;

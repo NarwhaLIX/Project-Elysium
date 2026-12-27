@@ -4,6 +4,8 @@
 #include <new>
 #if defined(_WIN32)
 #include <psapi.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 namespace basalt::platform {
@@ -684,5 +686,32 @@ void free_reclaimable(void* p, size_t bytes) noexcept {
 #endif
     ::operator delete(p);
 }
+
+#if defined(_WIN32)
+int pci_device_numa_node(const char*) { return -1; }
+bool bind_numa_memory(void*, uint64_t, int) { return false; }
+#else
+int pci_device_numa_node(const char* pci_bus_id) {
+    if (!pci_bus_id || !*pci_bus_id || std::strchr(pci_bus_id, '/') || std::strstr(pci_bus_id, "..")) return -1;
+    std::ifstream in(std::string("/sys/bus/pci/devices/") + pci_bus_id + "/numa_node");
+    int node = -1; return (in >> node) && node >= 0 ? node : -1;
+}
+bool bind_numa_memory(void* addr, uint64_t bytes, int numa_node) {
+#if defined(__linux__) && defined(SYS_mbind)
+    if (!addr || !bytes || numa_node < 0 || numa_node >= 64 || numa_node >= (int) (sizeof(unsigned long) * 8)) return false;
+    uint64_t free_b = 0;
+    if (std::ifstream in("/sys/devices/system/node/node" + std::to_string(numa_node) + "/meminfo"))
+        for (std::string l; std::getline(in, l);)
+            if (const size_t p = l.find("MemFree:"); p != std::string::npos) {
+                unsigned long long kb = 0; if (std::sscanf(l.c_str() + p + 8, "%llu", &kb) == 1) free_b = (uint64_t) kb * 1024ull; break;
+            }
+    const int mode = (free_b && bytes <= (free_b / 100ull) * 85ull + ((free_b % 100ull) * 85ull) / 100ull) ? 2 : 1;
+    unsigned long mask = 1UL << (unsigned) numa_node;
+    return ::syscall(SYS_mbind, addr, (unsigned long) bytes, mode, &mask, (unsigned long) (numa_node + 2), 0UL) == 0;
+#else
+    (void) addr; (void) bytes; (void) numa_node; return false;
+#endif
+}
+#endif
 
 }  // namespace basalt::platform

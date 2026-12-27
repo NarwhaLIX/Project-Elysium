@@ -213,17 +213,24 @@ bool SafetensorsExpertSource::read_expert_blob(int layer, int e, uint8_t* dst, s
     }
     std::memset(dst, 0, (size_t) meta->blob_bytes);
     const auto& shards = dir_->shard_paths();
+    int cur_shard = -1, cur_fd = -1;
+    struct FdGuard { int& fd; ~FdGuard() { if (fd >= 0) platform::close_fd(fd); } } guard{cur_fd};
     for (uint8_t si = 0; si < ent->n_slices; ++si) {
         const SliceSpec& s = ent->slices[si];
         if (s.shard_idx < 0 || (size_t) s.shard_idx >= shards.size()) {
             err = "safetensors_expert_source: invalid shard index";
             return false;
         }
-        const int fd = platform::open_fd_utf8(shards[(size_t) s.shard_idx]);
-        if (fd < 0) { err = "cannot open shard " + shards[(size_t) s.shard_idx]; return false; }
-        const bool ok = platform::pread_all(fd, dst + s.dst_offset, s.bytes, s.file_offset);
-        platform::close_fd(fd);
-        if (!ok) { err = "short read on expert slice"; return false; }
+        if (s.shard_idx != cur_shard) {
+            if (cur_fd >= 0) { platform::close_fd(cur_fd); cur_fd = -1; }
+            cur_fd = platform::open_fd_utf8(shards[(size_t) s.shard_idx]);
+            if (cur_fd < 0) { err = "cannot open shard " + shards[(size_t) s.shard_idx]; return false; }
+            cur_shard = s.shard_idx;
+        }
+        if (!platform::pread_all(cur_fd, dst + s.dst_offset, s.bytes, s.file_offset)) {
+            err = "short read on expert slice";
+            return false;
+        }
     }
     if (ent->kind == ExpertLayoutKind::Nvfp4Split6)
         std::memcpy(dst + meta->tail_offset, ent->ws2, 16);
@@ -274,6 +281,66 @@ bool SafetensorsExpertSource::queue_layer_to_device(int layer, uint8_t* dev_base
             for (int e = 0; e < ne; ++e) {
                 if (cudaMemcpy(dev_base + (uint64_t) e * bsz + toff, tails->data() + (size_t) e * 4ull, 16,
                                cudaMemcpyHostToDevice) != cudaSuccess) {
+                    e_out = "cudaMemcpy failed for expert ws2 tail";
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+    return true;
+}
+
+bool SafetensorsExpertSource::queue_tier_experts(
+    int n_layers, int n_experts,
+    const std::function<void(int, int, uint8_t*&, uint8_t*&, int&)>& resolve,
+    LoadPlan& plan, std::string& err) const {
+    if (!dir_) { err = "safetensors_expert_source: not opened"; return false; }
+    if (dir_->metadata_only()) { err = "safetensors_expert_source: metadata-only checkpoint has no shard weights"; return false; }
+    const auto& shards = dir_->shard_paths();
+    std::vector<int> fids(shards.size(), -1);
+    for (size_t i = 0; i < shards.size(); ++i) fids[i] = plan.file(shards[i]);
+    struct TailCopy { uint8_t* dst; int dev; float ws2[4]; };
+    auto dev_tails = std::make_shared<std::vector<TailCopy>>();
+    for (int l = 0; l < n_layers; ++l) {
+        const LayerExpertsMeta* meta = layer_meta(l);
+        if (!meta) continue;
+        for (int e = 0; e < n_experts; ++e) {
+            const ExpertEntry* ent = expert(l, e);
+            if (!ent) continue;
+            uint8_t *host_dst = nullptr, *dev_dst = nullptr;
+            int dev_id = 0;
+            resolve(l, e, host_dst, dev_dst, dev_id);
+            if (!host_dst && !dev_dst) continue;
+            auto enqueue = [&](uint8_t* h, uint8_t* d, int dev) {
+                for (uint8_t si = 0; si < ent->n_slices; ++si) {
+                    const SliceSpec& s = ent->slices[si];
+                    LoadItem it;
+                    it.file = fids[(size_t) s.shard_idx];
+                    it.off = s.file_offset;
+                    it.bytes = s.bytes;
+                    it.host = h ? h + s.dst_offset : nullptr;
+                    it.dev = d ? d + s.dst_offset : nullptr;
+                    it.device = dev;
+                    plan.add(it);
+                }
+                if (ent->kind == ExpertLayoutKind::Nvfp4Split6) {
+                    if (h) std::memcpy(h + meta->tail_offset, ent->ws2, 16);
+                    else dev_tails->push_back({d + meta->tail_offset, dev, {ent->ws2[0], ent->ws2[1], ent->ws2[2], ent->ws2[3]}});
+                }
+            };
+            if (host_dst) enqueue(host_dst, nullptr, 0);
+            if (dev_dst) enqueue(nullptr, dev_dst, dev_id);
+        }
+    }
+    if (!dev_tails->empty()) {
+        plan.after_reads([dev_tails](std::string& e_out) -> bool {
+            int prev_dev = -1;
+            const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+            struct Restore { int d; ~Restore() { if (d >= 0) (void) cudaSetDevice(d); } } guard{have_prev ? prev_dev : -1};
+            for (const TailCopy& tc : *dev_tails) {
+                if (cudaSetDevice(tc.dev) != cudaSuccess ||
+                    cudaMemcpy(tc.dst, tc.ws2, 16, cudaMemcpyHostToDevice) != cudaSuccess) {
                     e_out = "cudaMemcpy failed for expert ws2 tail";
                     return false;
                 }

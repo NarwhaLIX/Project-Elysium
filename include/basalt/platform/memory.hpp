@@ -167,8 +167,12 @@ inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
 #else
 inline constexpr bool kBoundHostRegistration = false;
-inline constexpr bool kPreferHostVmm = false;
+inline constexpr bool kPreferHostVmm = true;
 #endif
+/// NUMA node for a Linux PCI bus ID (e.g. "0000:01:00.0"), or -1 when unavailable/invalid.
+int pci_device_numa_node(const char* pci_bus_id);
+/// Bind host memory [addr, addr + bytes) to `numa_node` on Linux via SYS_mbind (false on Windows or failure).
+bool bind_numa_memory(void* addr, uint64_t bytes, int numa_node);
 uint64_t system_page_size();
 inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
 

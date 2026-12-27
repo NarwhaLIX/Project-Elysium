@@ -1,5 +1,8 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "moe_tier.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/layer_outer_prefill.hpp"
 
 namespace basalt::dense {
 
@@ -35,6 +38,15 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     } on_prompt{st_, m_, st_.stream, ps};
     st_.stream = ps;
+    m_.last_prefill_expert_io_bytes = 0;
+    m_.last_prefill_spilled = false;
+    const int lo_tau = m_.lo_opts.tau > 0 ? m_.lo_opts.tau : core::kLayerOuterTau;
+    if (m_.tier && !m_.tier->all_on_main() && !m_.split && !m_.prompt_split &&
+        !m_.lo_opts.force_chunk_outer && r.n_tokens > lo_tau) {
+        std::string err;
+        if (!prefill_layer_outer(m_, st_, r, err)) return fail(err);
+        return {};
+    }
     std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
     for (int at = 0; at < r.n_tokens;) {

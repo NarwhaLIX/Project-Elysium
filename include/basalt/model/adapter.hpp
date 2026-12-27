@@ -18,6 +18,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
+#include "basalt/program/options.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
@@ -131,6 +132,8 @@ struct LoadRequest {
     bool lossy_fp8_prefill = false;   ///< opt-in lossy W8A8 FP8 prefill (default off)
     bool lossy_fp4_prefill = false;   ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
     bool lossy_gdn_tc = false;        ///< opt-in lossy TF32/BF16 GDN prefill (default off)
+    program::PreloadMode preload_mode = program::PreloadMode::Auto; ///< --preload-mode auto|on|off
+    bool lossy_cpu_act_quant = false; ///< --lossy-cpu-act-quant f32|q8 (default off: lossless FP32)
 };
 
 struct DecodeRequest {
