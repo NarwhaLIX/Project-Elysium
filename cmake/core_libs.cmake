@@ -225,12 +225,16 @@ endif()
 add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/safetensors_expert_source.cpp src/core/certified_q8_vhead_cert.cpp src/core/layer_outer_prefill.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
+# pure-host RLS cache scorer (zero CUDA deps; shared by expert_tier and standalone host tests/models)
+add_library(rls_policy STATIC src/core/rls_cache_policy.cpp)
+target_include_directories(rls_policy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(rls_policy PUBLIC warnings)
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_alias.cpp src/core/expert_tier_direct.cpp
   src/core/expert_tier_lookup.cpp src/core/expert_tier_peer.cpp src/core/expert_tier_plan.cpp
-  src/core/expert_tier_ram.cpp src/core/rls_cache_policy.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
+target_link_libraries(expert_tier PUBLIC rls_policy model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()

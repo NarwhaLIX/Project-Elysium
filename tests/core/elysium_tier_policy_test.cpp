@@ -83,37 +83,6 @@ void test_coupled_imc_helpers() {
     CHECK(!coupled_imc_all_cpu_gate(1.0, 1, 6));
     CHECK(!coupled_imc_all_cpu_gate(0.75, 1, 6));
     CHECK(!coupled_imc_all_cpu_gate(1.25, 1, 0));
-
-    // Exact polytope bus cap (90 GB/s DDR5 IMC, 28 GB/s PCIe 4.0 x16 H2D).
-    const double b_imc = 90.0;
-    const double b_h2d = 28.0;
-    const float cap_100 = coupled_imc_bus_cap(1.0, b_imc, b_h2d);
-    const float cap_125 = coupled_imc_bus_cap(1.25, b_imc, b_h2d);
-    const float cap_200 = coupled_imc_bus_cap(2.0, b_imc, b_h2d);
-    CHECK(std::fabs(cap_100 - (28.0f / 90.0f)) < 1e-4f);   // ~0.3111
-    CHECK(std::fabs(cap_125 - (21.0f / 90.0f)) < 1e-4f);   // ~0.2333
-    CHECK(cap_200 == 0.0f);
-    CHECK(coupled_imc_bus_cap(3.5, b_imc, b_h2d) == 0.0f); // b_cpu_eff <= 0
-    CHECK(coupled_imc_bus_cap(0.0, 10.0, 64.0) == 0.85f);  // upper clamp [0.0f, 0.85f]
-    CHECK(coupled_imc_bus_cap(1.0, 0.0, b_h2d) == 0.0f);
-    CHECK(coupled_imc_bus_cap(1.0, b_imc, 0.0) == 0.0f);
-    CHECK(coupled_imc_bus_cap(-0.1, b_imc, b_h2d) == 0.0f);
-
-    // Monotone non-decreasing on independent/sub-linear [0.0, 1.0] as CPU effective BW drops,
-    // then monotone non-increasing on coupled-IMC contention [1.0, 3.0] down to 0 at alpha >= 2.0.
-    float prev = 0.0f;
-    for (int i = 0; i <= 10; ++i) {
-        const float cur = coupled_imc_bus_cap(0.1 * (double) i, b_imc, b_h2d);
-        CHECK(cur >= 0.0f && cur <= 0.85f);
-        CHECK(cur >= prev - 1e-6f);
-        prev = cur;
-    }
-    for (int i = 10; i <= 30; ++i) {
-        const float cur = coupled_imc_bus_cap(0.1 * (double) i, b_imc, b_h2d);
-        CHECK(cur >= 0.0f && cur <= 0.85f);
-        CHECK(cur <= prev + 1e-6f);
-        prev = cur;
-    }
 }
 
 void test_serve_admission_guard() {

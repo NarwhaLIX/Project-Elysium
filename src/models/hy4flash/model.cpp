@@ -187,6 +187,9 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.preload_mode = static_cast<uint8_t>(flags_.preload_mode);
+    s.supports_lazy_ram = (flags_.gpus.cards.size() <= 1);
+    s.lossy_cpu_act_quant = flags_.lossy_cpu_act_quant;
     if (n == 41 && s.n_expert == 512)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     else if (s.n_expert == 512 && g.n_layers - g.n_dense == 41 && n > 0 && n < 41)   // a split card: its slice of the weights

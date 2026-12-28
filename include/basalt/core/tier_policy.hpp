@@ -585,16 +585,6 @@ inline int adaptive_bus_reprobe(int left, int np, int nf, bool imc_off, NextTick
     return left;
 }
 
-/// Exact coupled-IMC H2D bus-share polytope cap (`B_cpu_eff = B_imc - alpha * B_h2d`), clamped to [0.0f, 0.85f].
-inline float coupled_imc_bus_cap(double alpha, double b_imc, double b_h2d) {
-    if (!(b_imc > 0.0) || !(b_h2d > 0.0) || !(alpha >= 0.0)) return 0.0f;
-    const double b_cpu_eff = b_imc - alpha * b_h2d;
-    if (b_cpu_eff <= 0.0) return 0.0f;
-    const double pen = alpha > 1.0 ? (alpha - 1.0) * b_h2d : 0.0;
-    const double cap = (b_h2d / (b_h2d + pen + b_cpu_eff)) * std::max(0.0, 1.0 - std::max(0.0, alpha - 1.0));
-    return (float) std::clamp(cap, 0.0, 0.85);
-}
-
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.

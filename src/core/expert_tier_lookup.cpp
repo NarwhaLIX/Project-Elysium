@@ -297,7 +297,7 @@ const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
+    if (pinned(layer, e) || homes_.file > 0 || lazy_ram_preload_) return blob_of(layer, e);
     return nullptr;
 }
 

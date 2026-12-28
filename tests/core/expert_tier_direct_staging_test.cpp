@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/region_copy.hpp"
+#include "basalt/core/rls_cache_policy.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -43,6 +44,19 @@ struct ExpertTierDirectTestAccess {
     static bool cuda_reg(const ExpertTier& t) { return t.stage_cuda_registered_; }
     static cudaEvent_t stage_ev(const ExpertTier& t, int i) { return t.stage_ev_[i]; }
     static void set_in_flight(ExpertTier& t, int i, bool v) { t.stage_in_flight_[i] = v; }
+    static void setup_rls_slots(ExpertTier& t, int nl, int ne, const std::vector<uint64_t>& caps,
+                                const std::vector<int32_t>& owners, const std::vector<uint64_t>& stamps, uint64_t tick) {
+        t.n_layers_ = nl; t.n_expert_ = ne; t.base_lo_ = {0, (int64_t) owners.size()};
+        t.base_cap_ = caps; t.owner_ = owners; t.busy_.assign(owners.size(), 0);
+        t.res_.assign((size_t) nl * (size_t) ne, -1);
+        for (size_t s = 0; s < owners.size(); ++s) if (owners[s] >= 0) t.res_[(size_t) owners[s]] = (int32_t) s;
+        t.stamp_ = stamps; t.tick_ = tick; t.homes_.main = 0; t.spare_.assign((size_t) nl, -1);
+    }
+    static RlsCachePolicy* ensure_rls(ExpertTier& t) { return t.ensure_rls(); }
+    static bool rls_allows_slot(const ExpertTier& t, int l, int inc, bool homes, double r) { return t.rls_allows_slot(l, inc, homes, r); }
+    static int32_t oldest_slot(const ExpertTier& t, int l, bool homes, uint64_t& best, uint64_t need) { return t.oldest_slot(l, homes, best, need); }
+    static void enable_direct_ssd(ExpertTier& t) { t.direct_vram_ssd_ = true; }
+    static int fetch_direct_ssd(ExpertTier& t, int l, ExpertTier::Lookup& lk) { return t.fetch_direct_ssd(l, lk, nullptr, nullptr); }
 };
 
 }  // namespace basalt::core
@@ -389,6 +403,51 @@ void test_multishard_and_causal_reads(const SafetensorsExpertSource& src, const 
     std::printf("ok   test_multishard_and_causal_reads\n");
 }
 
+// 2c. ExpertTier W4-C3(a) pre-touch anti-thrash, W4-C3(b) v8 mixed-size cold tie-break, and direct-SSD rls_blocked.
+void test_expert_tier_rls_pretouch_and_v8_tiebreak(const SafetensorsExpertSource& src) {
+    constexpr int kExperts = 4;
+    const uint64_t blob_bytes = src.blob_bytes(0);
+    ExpertTierSpec spec;
+    spec.area = "basalt test"; spec.name = "rls-pretouch-v8-test"; spec.n_layers = 1; spec.n_expert = kExperts;
+    spec.n_embd = src.hidden(); spec.n_ff = src.ff(); spec.rls_eviction = true; spec.admit_uses = 0;
+    spec.victim_half_life = 0; spec.safetensors_source = &src;
+    spec.layers.push_back({47, 47, 0, blob_bytes});
+    auto tier_p = std::make_unique<ExpertTier>(spec);
+    ExpertTier& tier = *tier_p;
+
+    // W4-C3(b): 8 MiB cold slot inserted FIRST (st=1), 4 MiB cold slot SECOND (st=2) under use_rls -> must pick 4 MiB!
+    const uint64_t cap8 = 8ull << 20, cap4 = 4ull << 20;
+    ExpertTierDirectTestAccess::setup_rls_slots(tier, 1, kExperts, {cap8, cap4}, {0, 1}, {1, 2, 0, 0}, /*tick=*/10);
+    auto* rls = ExpertTierDirectTestAccess::ensure_rls(tier);
+    CHECK(rls != nullptr);
+    uint64_t best = 0;
+    CHECK(ExpertTierDirectTestAccess::oldest_slot(tier, 0, /*homes=*/false, best, blob_bytes) == 1);
+
+    // W4-C3(a): warm resident B (expert 1) at step 0, decay 1 step via expert 3, unseen 1st-touch miss A (expert 2) at step 2 ->
+    // cold victim (expert 0) admits immediately, while warm resident B must block A in both rls_allows_slot & direct SSD.
+    const int32_t hit_b[1] = {1}, hit_other[1] = {3}, hit_a[1] = {2};
+    rls->update_layer(0, hit_b, nullptr, 1);
+    rls->update_layer(0, hit_other, nullptr, 1);
+    rls->update_layer(0, hit_a, nullptr, 1);
+    CHECK(rls->allows_admit(0, 2, 1, 1.10, /*pre_touch=*/false));
+    CHECK(ExpertTierDirectTestAccess::rls_allows_slot(tier, 0, 2, false, 1.10));
+    ExpertTierDirectTestAccess::setup_rls_slots(tier, 1, kExperts, {cap4}, {1}, {2, 2, 0, 0}, /*tick=*/10);
+    CHECK(!ExpertTierDirectTestAccess::rls_allows_slot(tier, 0, 2, false, 1.10));
+
+    // Direct-SSD W4-C3(a) (expert_tier_direct.cpp:328): unseen 1st-touch miss A against warm resident B sets rls_blocked!
+    std::string err;
+    CHECK(ExpertTierDirectTestAccess::open_direct_staging(tier, blob_bytes));
+    CHECK(ExpertTierDirectTestAccess::reads(tier).open_shards(src.shard_paths(), err, /*mapped_elsewhere=*/false));
+    ExpertTierDirectTestAccess::enable_direct_ssd(tier);
+    ExpertTier::Lookup lk{};
+    lk.k = 1; lk.experts[0] = 2;
+    CHECK(ExpertTierDirectTestAccess::fetch_direct_ssd(tier, 0, lk) == 0);
+    CHECK(lk.reading[0] && !lk.fetched[0]);
+    CHECK(ExpertTierDirectTestAccess::reads(tier).wait(err));
+    ExpertTierDirectTestAccess::close_direct_staging(tier);
+    std::printf("ok   test_expert_tier_rls_pretouch_and_v8_tiebreak\n");
+}
+
 // 3. Full GPU ExpertTier direct staging lifecycle:
 //    alloc_aligned(65536) -> register_staging_buffer -> cudaHostRegister(Mapped|Portable) ->
 //    stage_dev_ (copy_spans_sm) AND cudaMemcpyAsync(H2D) fallback -> strict reverse-order teardown.
@@ -518,6 +577,7 @@ int main() {
 
     test_direct_file_shards_and_staging(src.shard_paths());
     test_multishard_and_causal_reads(src, td.dir);
+    test_expert_tier_rls_pretouch_and_v8_tiebreak(src);
     const int gpu_rc = test_gpu_staging_lifecycle(src);
 
     if (g_fail) {

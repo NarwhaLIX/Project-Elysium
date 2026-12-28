@@ -30,9 +30,9 @@ public:
     void reset();
     void reset_layer(int layer);
 
-    /// Exact `RLS_ExactC_v05` per-layer update: forgetting applied ONCE per layer-step, active unique experts
-    /// (up to 32, y=1.0) + 4 deterministic negatives `(step * 13 + neg * 29) % E` (y=0.0), symmetric PSD
-    /// Joseph-form covariance update, then bias-corrected feature EWMA and score refresh.
+    /// Exact `RLS_ExactC_v05` per-layer update: snapshots pre-touch scores, applies forgetting ONCE per layer-step,
+    /// stride-rotates up to 32 active unique experts (y=1.0) across `[0, n_u)` + 4 deterministic negatives
+    /// `(step * 13 + neg * 29) % E` (y=0.0), symmetric PSD Joseph-form covariance update, then bias-corrected EWMA.
     void update_layer(int layer, const int32_t* experts, const float* weights, int n);
 
     /// Advances layer `layer`'s independent token clock (never a global step clock).
@@ -44,11 +44,15 @@ public:
     bool is_protected(int layer, int expert) const;
     int64_t protect_until(int layer, int expert) const;
 
-    /// Multiplicative admission hysteresis: empty slots (`victim < 0`) and cold layers (`step == 0`) admit;
-    /// Belady-shielded victims never evict; otherwise requires `score(incoming) > score(victim) * ratio`.
-    bool allows_admit(int layer, int incoming, int victim, double ratio = kDefaultAdmitRatio) const;
+    /// Multiplicative admission hysteresis: empty slots (`victim < 0`) and cold layers admit; Belady-shielded victims
+    /// never evict. With `pre_touch = false` (default), compares post-update `score()`. With `pre_touch = true`,
+    /// compares pre-update `score_before()` (admitting immediately on cold untouched victims `score_before <= 0.0` or
+    /// `step <= 1`, while blocking unseen 1st-touch misses from evicting warm residents).
+    bool allows_admit(int layer, int incoming, int victim, double ratio = kDefaultAdmitRatio,
+                      bool pre_touch = false) const;
 
     double score(int layer, int expert) const;
+    double score_before(int layer, int expert) const;
     int64_t step(int layer) const;
     const double* theta(int layer) const;
     const double* cov_p(int layer) const;
@@ -67,6 +71,9 @@ private:
     std::vector<double> fs_;
     std::vector<double> fw_;
     std::vector<double> score_;
+    std::vector<double> prev_score_;
+    std::vector<int32_t> uniq_e_;
+    std::vector<double> uniq_w_;
     std::vector<int64_t> protect_until_;
     std::vector<double> cf_;
     std::vector<double> cs_;

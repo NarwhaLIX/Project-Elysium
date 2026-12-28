@@ -294,6 +294,126 @@ void test_promote_ratio_and_belady_shield() {
     CHECK(pol.step(0) == 0 && pol.layer_clock(0) == 0 && !pol.is_protected(0, 2) && pol.score(0, 1) == 0.0);
 }
 
+void test_w1_2_rotated_positive_sampling() {
+    constexpr int E = 512;
+    // Sweep n_u in {0, 1, 31, 32, 33, 64, 128, 512} plus out-of-range bad IDs {-1, E, INT32_MAX}.
+    {
+        RlsCachePolicy sweep(1, E);
+        const int nus[] = {0, 1, 31, 32, 33, 64, 128, 512};
+        for (int nu : nus) {
+            std::vector<int32_t> ids;
+            ids.reserve((size_t) nu + 3);
+            ids.push_back(-1);
+            for (int i = 0; i < nu; ++i) ids.push_back(i);
+            ids.push_back(E);
+            ids.push_back(2147483647);
+            sweep.update_layer(0, ids.data(), nullptr, (int) ids.size());
+            const double* th = sweep.theta(0);
+            CHECK(std::fabs((th[0] + th[1] + th[2]) - 1.0) < 1e-9);
+            CHECK(is_spd_3x3(sweep.cov_p(0)));
+        }
+    }
+    // W1-2 bias proof (seed 0x41A20001u): identical [0..31] weights, distinct [32..63] weights.
+    // Unrotated [0..31] prefix sampling produces identical theta; rotated sampling must diverge > 1e-4.
+    RlsCachePolicy pol_uniform(1, E), pol_hi_skew(1, E);
+    Lcg rng{0x41A20001u};
+    std::vector<int32_t> ids(64);
+    std::vector<float> w_unif(64), w_skew(64);
+    for (int i = 0; i < 64; ++i) ids[(size_t) i] = i;
+    for (int step = 0; step < 48; ++step) {
+        for (int i = 0; i < 32; ++i) {
+            const float v = 0.004f + 0.001f * (float) (rng.next() % 5);
+            w_unif[(size_t) i] = v;
+            w_skew[(size_t) i] = v;
+        }
+        for (int i = 32; i < 64; ++i) {
+            w_unif[(size_t) i] = 0.005f;
+            w_skew[(size_t) i] = 0.95f + 0.01f * (float) (rng.next() % 5);
+        }
+        pol_uniform.update_layer(0, ids.data(), w_unif.data(), 64);
+        pol_hi_skew.update_layer(0, ids.data(), w_skew.data(), 64);
+    }
+    const double* ta = pol_uniform.theta(0);
+    const double* tb = pol_hi_skew.theta(0);
+    const double diff = std::fabs(ta[0] - tb[0]) + std::fabs(ta[1] - tb[1]) + std::fabs(ta[2] - tb[2]);
+    CHECK(diff > 1e-4);
+    CHECK(std::fabs((tb[0] + tb[1] + tb[2]) - 1.0) < 1e-9);
+    CHECK(is_spd_3x3(pol_hi_skew.cov_p(0)));
+}
+
+void test_r08_aged_domain_shift_soak() {
+    constexpr int E = 512, C = 64, K = 8;
+    RlsCachePolicy pol(1, E);
+    Lcg rng{0x41A20001u};
+    std::vector<int32_t> slots(C, -1);
+    std::vector<int64_t> stamp(E, 0);
+    int64_t tick = 0;
+    auto run_step = [&](int base_lo) -> int {
+        ++tick;
+        int32_t ids[K];
+        for (int i = 0; i < K; ++i) ids[i] = base_lo + (int32_t) (rng.next() % 64);
+        pol.advance_layer_clock(0, 1);
+        pol.update_layer(0, ids, nullptr, K);
+        for (int i = 0; i < K; ++i) stamp[(size_t) ids[i]] = tick;
+        int hits = 0;
+        for (int i = 0; i < K; ++i) {
+            const int32_t e = ids[i];
+            if (std::find(slots.begin(), slots.end(), e) != slots.end()) {
+                ++hits;
+                continue;
+            }
+            int v = -1;
+            for (int s = 0; s < C; ++s) {
+                if (slots[(size_t) s] < 0) { v = s; break; }
+                if (stamp[(size_t) slots[(size_t) s]] == tick) continue;
+                if (v < 0 || pol.score(0, slots[(size_t) s]) < pol.score(0, slots[(size_t) v])) v = s;
+            }
+            if (v >= 0 && pol.allows_admit(0, e, slots[(size_t) v], RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/true))
+                slots[(size_t) v] = e;
+        }
+        return hits;
+    };
+    for (int t = 0; t < 1000; ++t) {
+        (void) run_step(0);
+        if ((t & 63) == 0) CHECK(is_spd_3x3(pol.cov_p(0)));
+    }
+    int b_hits_win = 0, b_lookups_win = 0;
+    for (int t = 0; t < 1000; ++t) {
+        const int h = run_step(64);
+        if (t >= 120 && t < 240) {
+            b_hits_win += h;
+            b_lookups_win += K;
+        }
+        if ((t & 63) == 0) CHECK(is_spd_3x3(pol.cov_p(0)));
+    }
+    const double hit_rate = (double) b_hits_win / (double) b_lookups_win;
+    CHECK(hit_rate >= 0.75);
+}
+
+void test_w4_c3a_pre_touch_anti_thrash() {
+    constexpr int E = 64;
+    RlsCachePolicy pol(1, E);
+    // Warm resident B=1 at step 0; let B decay one step via expert 3; then unseen 1st-touch miss A=2 at step 2.
+    const int32_t b[1] = {1}, other[1] = {3}, a[1] = {2};
+    pol.update_layer(0, b, nullptr, 1);
+    pol.update_layer(0, other, nullptr, 1);
+    pol.update_layer(0, a, nullptr, 1);
+    // Legacy post-touch allows_admit(pre_touch=false) sees A boosted above decayed B; pre_touch=true blocks 1st-touch thrash!
+    CHECK(pol.allows_admit(0, 2, 1, RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/false));
+    CHECK(!pol.allows_admit(0, 2, 1, RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/true));
+    CHECK(pol.score_before(0, 2) == 0.0 && pol.score_before(0, 1) > 0.0);
+    // Cold untouched victim (expert 9, score_before == 0.0) always admits immediately under pre_touch=true.
+    CHECK(pol.allows_admit(0, 2, 9, RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/true));
+    // 2nd touch of A at step 3 (while B decayed further) allows pre_touch admission fairly.
+    pol.update_layer(0, a, nullptr, 1);
+    CHECK(pol.allows_admit(0, 2, 1, RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/true));
+    // reset() zeroes prev_score_ cleanly and admits at step <= 1.
+    pol.reset();
+    CHECK(pol.score_before(0, 1) == 0.0 && pol.score_before(0, 2) == 0.0);
+    pol.update_layer(0, b, nullptr, 1);
+    CHECK(pol.allows_admit(0, 2, 1, RlsCachePolicy::kDefaultAdmitRatio, /*pre_touch=*/true));
+}
+
 }  // namespace
 
 int main() {
@@ -301,6 +421,9 @@ int main() {
     test_joseph_psd_5000_steps();
     test_regime_shift_belady_trace();
     test_promote_ratio_and_belady_shield();
+    test_w1_2_rotated_positive_sampling();
+    test_w4_c3a_pre_touch_anti_thrash();
+    test_r08_aged_domain_shift_soak();
     std::printf("rls_cache_policy_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }

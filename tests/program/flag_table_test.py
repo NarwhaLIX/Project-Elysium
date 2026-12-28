@@ -72,12 +72,24 @@ CASES = [
     ("qwen35moe", ["--preload-mode", "on"], None, "preload_mode=1"),
     ("qwen35moe", ["--preload-mode", "off"], None, "preload_mode=2"),
     ("qwen35moe", ["--preload-mode", "bogus"], 2, "--preload-mode: auto, on, or off"),
-    ("gemma4", ["--preload-mode", "off"], 2, "unknown argument: --preload-mode"),
+    ("gemma4", ["--preload-mode", "off"], None, "preload_mode=2"),
+    ("deepseek41", ["--preload-mode", "off"], None, "preload_mode=2"),
+    ("ernie55", ["--preload-mode", "on"], None, "preload_mode=1"),
+    ("glm5next", ["--preload-mode", "off"], None, "preload_mode=2"),
+    ("hy4flash", ["--preload-mode", "off"], None, "preload_mode=2"),
+    ("mistral5", ["--preload-mode", "off"], 2, "unknown argument: --preload-mode"),
+    ("qwen4exp", ["--preload-mode", "off"], 2, "unknown argument: --preload-mode"),
     ("qwen35moe", ["--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
     ("qwen35moe", ["--lossy-cpu-act-quant", "q8"], None, "lossy_cpu_act_quant=true"),
     ("qwen35moe", ["--lossy-cpu-act-quant", "q8", "--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
     ("qwen35moe", ["--lossy-cpu-act-quant", "fp8"], 2, "--lossy-cpu-act-quant: f32 or q8"),
-    ("gemma4", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
+    ("gemma4", ["--lossy-cpu-act-quant", "q8"], None, "lossy_cpu_act_quant=true"),
+    ("hy4flash", ["--lossy-cpu-act-quant", "q8"], None, "lossy_cpu_act_quant=true"),
+    ("deepseek41", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
+    ("ernie55", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
+    ("glm5next", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
+    ("mistral5", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
+    ("inkling2", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
 ]
 
 
@@ -125,7 +137,38 @@ def word_defaults(dump: str, env: dict) -> list[str]:
     return wrong
 
 
+def check_funnel2_forwarding() -> list[str]:
+    """Static verification of Funnel-2 model.cpp forwarding & flags.toml scope (runnable via --static-only on Win32)."""
+    root = Path(__file__).resolve().parents[2]
+    errs: list[str] = []
+    tbl = engine_table()
+    want_preload = ["qwen35moe", "deepseek41", "ernie55", "gemma4", "glm5next", "hy4flash"]
+    want_lossy = ["qwen35moe", "gemma4", "hy4flash"]
+    if tbl["preload-mode"]["flag"].get("models") != want_preload:
+        errs.append(f"flags.toml preload-mode models={tbl['preload-mode']['flag'].get('models')} != {want_preload}")
+    if tbl["lossy-cpu-act-quant"]["flag"].get("models") != want_lossy:
+        errs.append(f"flags.toml lossy-cpu-act-quant models={tbl['lossy-cpu-act-quant']['flag'].get('models')} != {want_lossy}")
+    for arch, expect_lossy in (("deepseek41", False), ("ernie55", False), ("gemma4", True), ("glm5next", False), ("hy4flash", True)):
+        txt = (root / "src" / "models" / arch / "model.cpp").read_text(encoding="utf-8")
+        if "s.preload_mode =" not in txt or "s.supports_lazy_ram =" not in txt:
+            errs.append(f"src/models/{arch}/model.cpp missing preload_mode or supports_lazy_ram forwarding")
+        has_lossy = "lossy_cpu_act_quant" in txt
+        if expect_lossy and not has_lossy:
+            errs.append(f"src/models/{arch}/model.cpp missing NVFP4 lossy_cpu_act_quant forwarding")
+        if not expect_lossy and has_lossy:
+            errs.append(f"src/models/{arch}/model.cpp must NOT reference lossy_cpu_act_quant")
+    m5 = (root / "src" / "models" / "mistral5" / "model.cpp").read_text(encoding="utf-8")
+    for tok in ("preload_mode", "supports_lazy_ram", "lossy_cpu_act_quant"):
+        if tok in m5:
+            errs.append(f"src/models/mistral5/model.cpp must stay zero-touch (found {tok})")
+    return errs
+
+
 def main() -> int:
+    fwd_errs = check_funnel2_forwarding()
+    if len(sys.argv) == 2 and sys.argv[1] == "--static-only":
+        print("\n".join("FAIL " + e for e in fwd_errs) if fwd_errs else "flag_table_test --static-only: ok")
+        return 1 if fwd_errs else 0
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     failed = 0
     for arch, words, code, text in CASES:
@@ -141,6 +184,7 @@ def main() -> int:
     print(f"{len(CASES) - failed}/{len(CASES)} cases")
     wrong = [f"the table's default is not the options': {line}" for line in word_defaults(sys.argv[1], env)]
     wrong += [f"a flag of the table that nothing stores: {line}" for line in unstored(sys.argv[1], env)]
+    wrong += fwd_errs
     print("\n".join("FAIL " + line for line in wrong), end="\n" if wrong else "")
     return 1 if failed or wrong else 0
 

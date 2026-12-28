@@ -325,7 +325,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         const double admit_ratio = 1.0 + (double) std::max(0.0f, s_.admit_hysteresis);
         const bool rls_blocked = old_e >= 0 && rls_ &&
                                  (rls_->is_protected(layer, old_e) ||
-                                  (rls_active() && !rls_->allows_admit(layer, e, old_e, admit_ratio)));
+                                  (rls_active() && !rls_->allows_admit(layer, e, old_e, admit_ratio, /*pre_touch=*/true)));
         if ((s_.admit_uses > 0 && !lk.again[i]) ||
             (old_e >= 0 && s_.admit_margin > 0 && !looks_.empty() &&
              looks_[base + e] < looks_[base + old_e] + s_.admit_margin) || rls_blocked) {

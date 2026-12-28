@@ -1,7 +1,5 @@
-// src/core/rls_cache_policy.cpp - RLS_ExactC_v05 online scorer, Belady Shield, and ExpertTier victim selection.
+// src/core/rls_cache_policy.cpp - Pure-host RLS_ExactC_v05 online scorer and Belady Shield (zero CUDA deps).
 #include "basalt/core/rls_cache_policy.hpp"
-
-#include "basalt/core/expert_tier.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +30,11 @@ void RlsCachePolicy::init(int n_layers, int n_expert, double ewma_gamma) {
     fs_.assign(LE, 0.0);
     fw_.assign(LE, 0.0);
     score_.assign(LE, 0.0);
+    prev_score_.assign(LE, 0.0);
+    uniq_e_.clear();
+    uniq_e_.reserve((size_t) n_expert_);
+    uniq_w_.clear();
+    uniq_w_.reserve((size_t) n_expert_);
     protect_until_.assign(LE, 0);
     cf_.assign(L, 0.0);
     cs_.assign(L, 0.0);
@@ -55,6 +58,7 @@ void RlsCachePolicy::reset_layer(int layer) {
     std::fill_n(fs_.data() + off, E, 0.0);
     std::fill_n(fw_.data() + off, E, 0.0);
     std::fill_n(score_.data() + off, E, 0.0);
+    std::fill_n(prev_score_.data() + off, E, 0.0);
     std::fill_n(protect_until_.data() + off, E, int64_t(0));
     cf_[l] = cs_[l] = cw_[l] = scale_[l] = 0.0;
     step_[l] = layer_clock_[l] = 0;
@@ -73,31 +77,29 @@ void RlsCachePolicy::update_layer(int layer, const int32_t* experts, const float
     double* P = cov_p_.data() + l * 9;
     double cf = cf_[l], cs = cs_[l], cw = cw_[l], sc = scale_[l];
     const int64_t step = step_[l];
+    std::memcpy(prev_score_.data() + off, sc_out, (size_t) E * sizeof(double));
 
-    std::vector<int32_t> uniq_e;
-    std::vector<double> uniq_w;
+    uniq_e_.clear();
+    uniq_w_.clear();
     if (experts && n > 0) {
-        const size_t reserve_n = (size_t) std::min(n, E);
-        uniq_e.reserve(reserve_n);
-        uniq_w.reserve(reserve_n);
         for (int i = 0; i < n; ++i) {
             const int32_t e = experts[i];
             if (e < 0 || e >= E) continue;
             bool seen = false;
-            for (size_t j = 0; j < uniq_e.size(); ++j) {
-                if (uniq_e[j] == e) {
-                    if (weights) uniq_w[j] += (double) weights[i];
+            for (size_t j = 0; j < uniq_e_.size(); ++j) {
+                if (uniq_e_[j] == e) {
+                    if (weights) uniq_w_[j] += (double) weights[i];
                     seen = true;
                     break;
                 }
             }
             if (!seen) {
-                uniq_e.push_back(e);
-                uniq_w.push_back(weights ? (double) weights[i] : 0.0);
+                uniq_e_.push_back(e);
+                uniq_w_.push_back(weights ? (double) weights[i] : 0.0);
             }
         }
     }
-    const int n_u = (int) uniq_e.size();
+    const int n_u = (int) uniq_e_.size();
 
     if (step > 0) {
         const double inv_lam = 1.0 / kForgetLambda;
@@ -115,12 +117,20 @@ void RlsCachePolicy::update_layer(int layer, const int32_t* experts, const float
         const double icw = 1.0 / ((cw > 1e-6) ? cw : 1e-6);
         int32_t upd[40];
         int n_upd = 0;
-        for (int i = 0; i < n_u && n_upd < 32; ++i) upd[n_upd++] = uniq_e[(size_t) i];
+        if (n_u <= 32) {
+            for (int i = 0; i < n_u; ++i) upd[n_upd++] = uniq_e_[(size_t) i];
+        } else {
+            const size_t rot = (size_t) (step % (int64_t) n_u);
+            for (int k = 0; k < 32; ++k) {
+                const size_t idx = (((size_t) k * (size_t) n_u) / 32u + rot) % (size_t) n_u;
+                upd[n_upd++] = uniq_e_[idx];
+            }
+        }
         const int n_pos = n_upd;
         for (int neg = 0; neg < 4 && n_upd < 40; ++neg) {
             const int32_t cand = (int32_t) ((step * 13LL + (int64_t) neg * 29LL) % (int64_t) E);
             bool is_pos = false;
-            for (int i = 0; i < n_u && !is_pos; ++i) is_pos = (uniq_e[(size_t) i] == cand);
+            for (int i = 0; i < n_u && !is_pos; ++i) is_pos = (uniq_e_[(size_t) i] == cand);
             if (!is_pos) upd[n_upd++] = cand;
         }
 
@@ -186,8 +196,8 @@ void RlsCachePolicy::update_layer(int layer, const int32_t* experts, const float
     }
     const double def_w = (n_u > 0) ? (1.0 / (double) n_u) : 0.0;
     for (int i = 0; i < n_u; ++i) {
-        const int32_t e = uniq_e[(size_t) i];
-        const double w = weights ? uniq_w[(size_t) i] : def_w;
+        const int32_t e = uniq_e_[(size_t) i];
+        const double w = weights ? uniq_w_[(size_t) i] : def_w;
         ff[e] += (1.0 - kGammaFast);
         fs[e] += (1.0 - kGammaSlow);
         fw[e] += (1.0 - kGammaWeight) * w;
@@ -232,11 +242,17 @@ int64_t RlsCachePolicy::protect_until(int layer, int expert) const {
     return valid_pair(layer, expert) ? protect_until_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] : 0;
 }
 
-bool RlsCachePolicy::allows_admit(int layer, int incoming, int victim, double ratio) const {
+bool RlsCachePolicy::allows_admit(int layer, int incoming, int victim, double ratio, bool pre_touch) const {
     if (victim < 0 || !valid_layer(layer)) return true;
     if (is_protected(layer, victim)) return false;
-    if (step_[(size_t) layer] == 0) return true;
     const double r = (std::isfinite(ratio) && ratio > 0.0) ? ratio : kDefaultAdmitRatio;
+    if (pre_touch) {
+        if (step_[(size_t) layer] <= 1) return true;
+        const double pv = score_before(layer, victim);
+        if (pv <= 0.0) return true;
+        return score_before(layer, incoming) > pv * r;
+    }
+    if (step_[(size_t) layer] == 0) return true;
     return score(layer, incoming) > score(layer, victim) * r;
 }
 
@@ -244,83 +260,12 @@ double RlsCachePolicy::score(int layer, int expert) const {
     return valid_pair(layer, expert) ? score_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] : 0.0;
 }
 
+double RlsCachePolicy::score_before(int layer, int expert) const {
+    return valid_pair(layer, expert) ? prev_score_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] : 0.0;
+}
+
 int64_t RlsCachePolicy::step(int layer) const { return valid_layer(layer) ? step_[(size_t) layer] : 0; }
 const double* RlsCachePolicy::theta(int layer) const { return valid_layer(layer) ? theta_.data() + (size_t) layer * 3 : nullptr; }
 const double* RlsCachePolicy::cov_p(int layer) const { return valid_layer(layer) ? cov_p_.data() + (size_t) layer * 9 : nullptr; }
-
-// ---- ExpertTier victim selection & RLS/Belady helpers (extracted from expert_tier_lookup.cpp) ----
-
-bool ExpertTier::rls_active() const { return s_.rls_eviction && looks_.empty() && s_.admit_uses == 0; }
-
-RlsCachePolicy* ExpertTier::ensure_rls() {
-    const int nl = n_layers_ > 0 ? n_layers_ : s_.n_layers;
-    const int ne = n_expert_ > 0 ? n_expert_ : s_.n_expert;
-    if (nl <= 0 || ne <= 0) return nullptr;
-    if (!rls_ || rls_->n_layers() != nl || rls_->n_expert() != ne) rls_ = std::make_unique<RlsCachePolicy>(nl, ne);
-    return rls_.get();
-}
-
-void ExpertTier::set_belady_shield(int layer, const int32_t* experts, int n_experts, int64_t ttl_steps) {
-    if (RlsCachePolicy* rp = ensure_rls()) rp->set_belady_shield(layer, experts, n_experts, ttl_steps);
-}
-
-void ExpertTier::set_coupled_imc(float alpha, int m_star) {
-    coupled_imc_alpha_ = alpha;
-    coupled_imc_m_star_ = m_star;
-}
-
-bool ExpertTier::rls_allows_slot(int layer, int incoming, bool homes_too, double ratio) const {
-    if (!rls_active() || !rls_) return true;
-    uint64_t best = 0;
-    const int32_t vs = oldest_slot(layer, homes_too, best, blob_bytes_at(layer, incoming));
-    if (vs < 0 || best == tick_) return false;
-    return rls_->allows_admit(layer, incoming, owner_[(size_t) vs], ratio);
-}
-
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
-    int32_t slot = -1;
-    best = ~0ull;
-    uint16_t best_looks = 0;
-    uint64_t best_cap = ~0ull;
-    double best_score = 0.0;
-    bool best_empty = false, best_prot = true;
-    const size_t base = (size_t) layer * n_expert_;
-    const bool use_looks = !looks_.empty();
-    const bool use_rls = !use_looks && rls_active() && rls_ != nullptr;
-    auto scan = [&](int64_t lo, int64_t n) {
-        for (int64_t s = lo; s < lo + n; ++s) {
-            if (busy_[(size_t) s]) continue;
-            const uint64_t cap = slot_cap(layer, (int32_t) s);
-            if (need_bytes > 0 && cap < need_bytes) continue;
-            const int32_t o = owner_[(size_t) s];
-            const bool empty = o < 0;
-            const uint64_t st = empty ? 0 : stamp_[base + o];
-            if ((use_looks || use_rls) && !empty && st == tick_) continue;
-            const bool prot = !empty && rls_ != nullptr && rls_->is_protected(layer, o);
-            const uint16_t lk = (use_looks && !empty) ? looks_[base + o] : 0;
-            const double sc = (use_rls && !empty) ? rls_->score(layer, o) : 0.0;
-            bool take = false;
-            if (slot < 0) take = true;
-            else if (empty != best_empty) take = empty;
-            else if (empty) take = cap < best_cap;
-            else if (prot != best_prot) take = !prot;
-            else if (use_looks && lk != best_looks) take = lk < best_looks;
-            else if (use_looks && lk == 0 && cap != best_cap) take = cap < best_cap;
-            else if (use_rls && sc != best_score) take = sc < best_score;
-            else if (st != best) take = st < best;
-            else take = cap < best_cap;
-            if (take) {
-                best = st; best_looks = lk; best_score = sc;
-                best_cap = cap; best_empty = empty; best_prot = prot;
-                slot = (int32_t) s;
-            }
-        }
-    };
-    if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
-        scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
-    if (slot < 0 && (use_looks || use_rls)) best = tick_;
-    return slot;
-}
 
 }  // namespace basalt::core

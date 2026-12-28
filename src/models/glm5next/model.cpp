@@ -354,6 +354,8 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.preload_mode = static_cast<uint8_t>(req_.preload_mode);
+    s.supports_lazy_ram = (req_.gpus.cards.size() <= 1);
     // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
     // buffers of its own, sized for the longest chunk and the widest staged expert.
     if (prompt_moe_usable(pack_)) {

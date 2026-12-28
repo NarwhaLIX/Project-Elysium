@@ -170,6 +170,8 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.preload_mode = static_cast<uint8_t>(flags_.preload_mode);
+    s.supports_lazy_ram = (flags_.gpus.cards.size() <= 1);
     if (n == 42 && s.n_expert == 512)   // the measured per-layer demand spreads the card's expert VRAM (kLayerSlotWeights)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     else if (s.n_expert == 512 && g.n_layers - g.n_dense == 42 && n > 0 && n < 42)   // a split card: its slice of the weights

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 e7717394806e7d82b11a6fd2fbbdb4ed08c0c569c378e8a9633272546bd779f3
+// table sha256 3370f062078b124563098e674195b273996a962adbd5b7329f015f6c5d50f0d3
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -88,7 +88,7 @@ BASALT_FLAG(kv_disk, "--kv-disk", String, false, false, 0x1, 0x0, 0, "", "", "ba
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
-BASALT_FLAG(lossy_cpu_act_quant, "--lossy-cpu-act-quant", Choice, false, false, 0x8, 0x0, 0, "f32|q8", "--lossy-cpu-act-quant: f32 or q8", "basalt")
+BASALT_FLAG(lossy_cpu_act_quant, "--lossy-cpu-act-quant", Choice, false, false, 0x98, 0x0, 0, "f32|q8", "--lossy-cpu-act-quant: f32 or q8", "basalt")
 BASALT_FLAG(lossy_fp4_prefill, "--lossy-fp4-prefill", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lossy_fp8_prefill, "--lossy-fp8-prefill", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lossy_gdn_tc, "--lossy-gdn-tc", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
@@ -121,7 +121,7 @@ BASALT_FLAG(ppl_out, "--ppl-out", String, true, false, 0x0, 0x0, 0, "", "", "bas
 BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(preload_mode, "--preload-mode", Choice, false, false, 0x8, 0x0, 0, "auto|on|off", "--preload-mode: auto, on, or off", "basalt")
+BASALT_FLAG(preload_mode, "--preload-mode", Choice, false, false, 0x1da, 0x0, 0, "auto|on|off", "--preload-mode: auto, on, or off", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")

@@ -291,8 +291,8 @@ void test_cli_flags() {
         PreTokenizer pretokenizer() const override { return {}; }
         basalt::program::grammar::ToolForm tool_form() const override { return {}; }
     };
-    const StubAdapter qwen35moe("qwen35moe");
-    const StubAdapter gemma4("gemma4");
+    const StubAdapter qwen35moe("qwen35moe"), gemma4("gemma4"), hy4flash("hy4flash");
+    const StubAdapter deepseek41("deepseek41"), ernie55("ernie55"), glm5next("glm5next"), mistral5("mistral5");
 
     auto parse_for = [](std::vector<std::string> words, CommonOptions& o, const basalt::model::ModelAdapter* ad) -> std::optional<int> {
         std::vector<std::string> buf;
@@ -351,14 +351,27 @@ void test_cli_flags() {
         check(rc.has_value() && *rc == 2, "invalid --preload-mode rejected");
     }
     {
-        CommonOptions o;
-        const auto rc1 = parse_for({"--preload-mode", "off"}, o, &gemma4);
-        const auto rc2 = parse_for({"--lossy-cpu-act-quant", "q8"}, o, &gemma4);
-        const auto rc3 = parse_for({"--preload-mode", "on"}, o, nullptr);
-        const auto rc4 = parse_for({"--lossy-cpu-act-quant", "q8"}, o, nullptr);
-        check(rc1.has_value() && *rc1 == 2 && rc2.has_value() && *rc2 == 2 &&
-                  rc3.has_value() && *rc3 == 2 && rc4.has_value() && *rc4 == 2,
-              "qwen35moe-scoped --preload-mode and --lossy-cpu-act-quant rejected on gemma4/unknown");
+        for (const StubAdapter* nvfp4 : {&gemma4, &hy4flash}) {
+            CommonOptions o;
+            check(!parse_for({"--preload-mode", "off", "--lossy-cpu-act-quant", "q8"}, o, nvfp4).has_value() &&
+                      o.preload_mode == PreloadMode::Off && o.lossy_cpu_act_quant,
+                  "NVFP4 Funnel-2 accepts --preload-mode and --lossy-cpu-act-quant");
+        }
+        for (const StubAdapter* non_nvfp4 : {&deepseek41, &ernie55, &glm5next}) {
+            CommonOptions o;
+            check(!parse_for({"--preload-mode", "off"}, o, non_nvfp4).has_value() && o.preload_mode == PreloadMode::Off,
+                  "non-NVFP4 Funnel-2 accepts --preload-mode");
+            const auto rc = parse_for({"--lossy-cpu-act-quant", "q8"}, o, non_nvfp4);
+            check(rc.has_value() && *rc == 2, "non-NVFP4 Funnel-2 rejects --lossy-cpu-act-quant");
+        }
+        for (const basalt::model::ModelAdapter* rej : {static_cast<const basalt::model::ModelAdapter*>(&mistral5),
+                                                       static_cast<const basalt::model::ModelAdapter*>(nullptr)}) {
+            CommonOptions o;
+            const auto rc1 = parse_for({"--preload-mode", "on"}, o, rej);
+            const auto rc2 = parse_for({"--lossy-cpu-act-quant", "q8"}, o, rej);
+            check(rc1.has_value() && *rc1 == 2 && rc2.has_value() && *rc2 == 2,
+                  "mistral5 and nullptr reject --preload-mode and --lossy-cpu-act-quant");
+        }
     }
     {
         basalt::model::LoadRequest req;
@@ -703,11 +716,14 @@ void test_expert_tier_preload_modes() {
         }
         Loader ld;
         check(ld.run(plan, e2) && tier->attach(e2), ("preload test load/attach: " + e2).c_str());
-        // Verify host_backing_blob() works under both eager and lazy preload on homes_.file == 0!
+        // Verify host_backing_blob() and host_blob() work under both eager and lazy preload on homes_.file == 0!
         const uint8_t* hb = tier->host_backing_blob(0, kE - 1);
+        const uint8_t* hb2 = tier->host_blob(0, kE - 1);
         const uint8_t* ref_raw = raw.data() + (size_t) (kE - 1) * (size_t) bsz;
         check(hb != nullptr && std::memcmp(hb, ref_raw, (size_t) bsz) == 0,
               "host_backing_blob returns exact bytes under eager and lazy preload");
+        check(hb2 != nullptr && std::memcmp(hb2, ref_raw, (size_t) bsz) == 0,
+              "host_blob returns exact bytes under eager and lazy preload (gemma4/glm5next lazy RAM)");
         // Run CPU lookup + compute on an off-card expert (e = kE - 1) and compare bit-exact output.
         tier->begin_token(1);
         const int32_t ids[2] = {kE - 2, kE - 1};

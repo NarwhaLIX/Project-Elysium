@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/rls_cache_policy.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -92,6 +93,82 @@ void ExpertTier::report(const char* tag) const {
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();
+}
+
+// ---- ExpertTier victim selection & RLS/Belady helpers (moved from rls_cache_policy.cpp so rls_policy is pure-host) ----
+
+bool ExpertTier::rls_active() const { return s_.rls_eviction && looks_.empty() && s_.admit_uses == 0; }
+
+RlsCachePolicy* ExpertTier::ensure_rls() {
+    const int nl = n_layers_ > 0 ? n_layers_ : s_.n_layers;
+    const int ne = n_expert_ > 0 ? n_expert_ : s_.n_expert;
+    if (nl <= 0 || ne <= 0) return nullptr;
+    if (!rls_ || rls_->n_layers() != nl || rls_->n_expert() != ne) rls_ = std::make_unique<RlsCachePolicy>(nl, ne);
+    return rls_.get();
+}
+
+void ExpertTier::set_belady_shield(int layer, const int32_t* experts, int n_experts, int64_t ttl_steps) {
+    if (RlsCachePolicy* rp = ensure_rls()) rp->set_belady_shield(layer, experts, n_experts, ttl_steps);
+}
+
+void ExpertTier::set_coupled_imc(float alpha, int m_star) {
+    coupled_imc_alpha_ = alpha;
+    coupled_imc_m_star_ = m_star;
+}
+
+bool ExpertTier::rls_allows_slot(int layer, int incoming, bool homes_too, double ratio) const {
+    if (!rls_active() || !rls_) return true;
+    uint64_t best = 0;
+    const int32_t vs = oldest_slot(layer, homes_too, best, blob_bytes_at(layer, incoming));
+    if (vs < 0 || best == tick_) return false;
+    return rls_->allows_admit(layer, incoming, owner_[(size_t) vs], ratio, /*pre_touch=*/true);
+}
+
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
+    int32_t slot = -1;
+    best = ~0ull;
+    uint16_t best_looks = 0;
+    uint64_t best_cap = ~0ull;
+    double best_score = 0.0;
+    bool best_empty = false, best_prot = true;
+    const size_t base = (size_t) layer * n_expert_;
+    const bool use_looks = !looks_.empty();
+    const bool use_rls = !use_looks && rls_active() && rls_ != nullptr;
+    auto scan = [&](int64_t lo, int64_t n) {
+        for (int64_t s = lo; s < lo + n; ++s) {
+            if (busy_[(size_t) s]) continue;
+            const uint64_t cap = slot_cap(layer, (int32_t) s);
+            if (need_bytes > 0 && cap < need_bytes) continue;
+            const int32_t o = owner_[(size_t) s];
+            const bool empty = o < 0;
+            const uint64_t st = empty ? 0 : stamp_[base + o];
+            if ((use_looks || use_rls) && !empty && st == tick_) continue;
+            const bool prot = !empty && rls_ != nullptr && rls_->is_protected(layer, o);
+            const uint16_t lk = (use_looks && !empty) ? looks_[base + o] : 0;
+            const double sc = (use_rls && !empty) ? rls_->score(layer, o) : 0.0;
+            bool take = false;
+            if (slot < 0) take = true;
+            else if (empty != best_empty) take = empty;
+            else if (empty) take = cap < best_cap;
+            else if (prot != best_prot) take = !prot;
+            else if (use_looks && lk != best_looks) take = lk < best_looks;
+            else if (use_looks && lk == 0 && cap != best_cap) take = cap < best_cap;
+            else if (use_rls && sc == 0.0 && best_score == 0.0 && cap != best_cap) take = cap < best_cap;
+            else if (use_rls && sc != best_score) take = sc < best_score;
+            else if (st != best) take = st < best;
+            else take = cap < best_cap;
+            if (take) {
+                best = st; best_looks = lk; best_score = sc;
+                best_cap = cap; best_empty = empty; best_prot = prot;
+                slot = (int32_t) s;
+            }
+        }
+    };
+    if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
+        scan(base_lo_[(size_t) layer], live_n(layer));
+    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (slot < 0 && (use_looks || use_rls)) best = tick_;
+    return slot;
 }
 
 }  // namespace basalt::core
