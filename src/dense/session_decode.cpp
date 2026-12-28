@@ -94,12 +94,17 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         Model& m; spec::SpecQuarantineRing& q; bool ok = false;
         ~ShedScope() { if (!ok) q.clear(); m.active_shed = nullptr; m.active_quarantine = nullptr; m.active_st = nullptr; }
     } shed_scope{m_, quarantine_};
-    if (m_.tier && m_.tier->file_homes() > 0 && T > 1 && !use_tree && !r.logits && r.tree_accepted != nullptr) {
+    if (m_.tier && m_.tier->file_homes() > 0 && T > 1 && !use_tree && !r.logits &&
+        (r.shed_accepted != nullptr || r.tree_accepted != nullptr)) {
         uint32_t fg_mask = r.forced_grammar_mask;
         if (r.slot_type)
             for (int t = 0; t < T && t < 32; ++t)
                 if (r.slot_type[t] == model::DecodeRequest::kSlotForcedGrammar) fg_mask |= (1u << t);
-        shed_state_.init_chain(T, nullptr, fg_mask);
+        float surv[kWindow];
+        const bool have_surv = spec::build_chain_surv_probs(T, r.tokens, fg_mask, r.draft_probs, r.n_draft_probs,
+                                                            m_.o.cpu_mtp && r.drawn_drafts, cpu_draft_ids_,
+                                                            cpu_draft_conf_, n_draft_, surv);
+        shed_state_.init_chain(T, have_surv ? surv : nullptr, fg_mask);
         m_.active_shed = &shed_state_; m_.active_quarantine = &quarantine_; m_.active_st = &st_;
     }
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr, skip_mask)) return fail(err);
@@ -217,10 +222,15 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         return {};
     }
     int out_T = T;
-    if (st_.verify_shed_count > 0 && T > 1 && r.tree_accepted != nullptr) {
+    if (st_.verify_shed_count > 0 && T > 1 && (r.shed_accepted != nullptr || r.tree_accepted != nullptr)) {
         int32_t acc[kWindow]{};
         const int keep = spec::parent_preserved_accept(r.tokens, h_picks_, T, st_.verify_active_mask, acc);
-        if (keep > 0 && keep <= T) { std::copy_n(acc, keep, h_picks_); out_T = keep; *r.tree_accepted = keep - 1; }
+        if (keep > 0 && keep <= T) {
+            std::copy_n(acc, keep, h_picks_);
+            out_T = keep;
+            if (r.shed_accepted != nullptr) *r.shed_accepted = keep - 1;
+            else *r.tree_accepted = keep - 1;
+        }
     }
     if (cpu_mtp_copied) {
         for (int t = 0; t < out_T; ++t) cpu_mtp_tok_[t] = r.tokens[t];

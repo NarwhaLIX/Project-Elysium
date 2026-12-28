@@ -242,7 +242,7 @@ public:
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
     void note_grammar_draft(bool pruned, bool added, uint32_t forced_mask = 0);
-    bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && (!own_drafts_ || greedy); }
+    bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && shed_acc_ < 0 && (!own_drafts_ || greedy); }
     int before_window(int T, int64_t at);
     int32_t* history_stage();
     void upload_history(int) {}
@@ -255,6 +255,7 @@ public:
     void relax_note_forced(int) {}
     int accept_drafts(int T);
     int tree_acc_ = -1;
+    int shed_acc_ = -1;
     bool grammar_mutated_ = false;
     uint32_t grammar_forced_mask_ = 0;
     uint8_t slot_type_[32] = {};

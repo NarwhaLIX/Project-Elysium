@@ -888,6 +888,32 @@ void test_kv_pos_validity_optional_tensors_and_concurrent_head(kc::ExpertPool& p
     }
 }
 
+void test_top1_conf_extreme_logits(kc::ExpertPool& pool) {
+    SynMtpModel syn; syn.init_random(7331); TempDirGuard td("extreme_lgs");
+    std::string err; SafetensorsDir st; SafetensorsExpertSource es;
+    auto w = (syn.write_3d_fixture(td.dir, 0) && st.open(from_path(td.dir), err) && es.open(st, err))
+                 ? CpuMtpWeights::open_safetensors(st, &es, err) : nullptr;
+    if (!w) { check(false, "extreme_lgs fixture open failed"); return; }
+    CpuMtpDrafter d(w, &pool, 16);
+    std::vector<float> h0((size_t) syn.H, 0.25f), out_h((size_t) syn.H), lgs((size_t) syn.V);
+    const int32_t pos3[3] = {0, 0, 0}; int32_t tok = -1; float conf = -1.0f;
+    check(d.draft_step(0, 3, h0.data(), pos3, tok, conf, out_h.data(), lgs.data()), "extreme_lgs baseline step");
+    int j_nz = 0; while (j_nz < syn.H && out_h[(size_t) j_nz] == 0.0f) ++j_nz;
+    const float sgn = (j_nz < syn.H && out_h[(size_t) j_nz] < 0.0f) ? -1.0f : 1.0f;
+    std::vector<float> bad((size_t) syn.V * syn.H, 0.0f); w->lm_head = {bad.data(), 2, syn.V, syn.H};
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    auto run_case = [&]() { d.draft_step(0, 3, h0.data(), pos3, tok, conf, nullptr, lgs.data()); return conf == 0.0f && std::isfinite(conf); };
+    for (int v = 0; v < syn.V; ++v) bad[(size_t) v * syn.H + j_nz] = -sgn * inf;
+    const bool ok_ninf = run_case();
+    std::fill(bad.begin(), bad.end(), 0.0f); bad[(size_t) j_nz] = nan;
+    const bool ok_nan1 = run_case();
+    std::fill(bad.begin(), bad.end(), nan);
+    const bool ok_nana = run_case();
+    for (int v = 0; v < syn.V; ++v) for (int j = 0; j < syn.H; ++j) bad[(size_t) v * syn.H + j] = (out_h[(size_t) j] < 0.0f ? -1e38f : 1e38f);
+    const bool ok_ovf = run_case();
+    check(ok_ninf && ok_nan1 && ok_nana && ok_ovf, "D-10(d) top1_conf returns 0.0f on all--Inf, single/all-NaN, and +1e38f overflow");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -908,6 +934,7 @@ int main(int argc, char** argv) {
     test_ubsan_odd_offset_and_determinism();
     test_synthetic_3d_layouts_and_20round_kv(has_gpu, pool);
     test_kv_pos_validity_optional_tensors_and_concurrent_head(pool);
+    test_top1_conf_extreme_logits(pool);
     test_certified_q8_vhead_cpu_vs_gpu_parity(has_gpu, pool);
     test_real_qwen122b_zero_vram(has_gpu, pool);
     if (bench) run_bench_mtp(has_gpu, pool);

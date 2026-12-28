@@ -2,6 +2,7 @@
 #pragma once
 
 #include "internal.hpp"
+#include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,6 +56,23 @@ struct MoeTierScratch {
     TierPrefillStage* active_stage = nullptr;
 
     ~MoeTierScratch();
+};
+
+/// RAII unwind guard for offloaded decode (lookup -> run_reading_cpu).
+struct TierDecodeReadsGuard {
+    core::ExpertTier& tier;
+    cudaStream_t stream = nullptr;
+    spec::SpecQuarantineRing* quarantine = nullptr;
+    bool done = false;
+    TierDecodeReadsGuard(core::ExpertTier& t, cudaStream_t s, spec::SpecQuarantineRing* q = nullptr) noexcept : tier(t), stream(s), quarantine(q) {}
+    ~TierDecodeReadsGuard() {
+        if (done) return;
+        tier.release_fetch(stream); tier.finish_cpu();
+        std::string e; (void) tier.await_reads(e);
+        if (quarantine) quarantine->clear();
+    }
+    TierDecodeReadsGuard(const TierDecodeReadsGuard&) = delete;
+    TierDecodeReadsGuard& operator=(const TierDecodeReadsGuard&) = delete;
 };
 
 /// Allocates decode pinned staging buffers for an offloaded routed-expert Model.

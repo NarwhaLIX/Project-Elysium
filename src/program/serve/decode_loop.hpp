@@ -102,6 +102,7 @@ Flow Request::decode_loop(B& b) {
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
         if (room_verdict == 1) break;
         if (room_verdict == 2) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+        if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         if (hist_n > 0) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
             // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
@@ -258,7 +259,6 @@ Flow Request::decode_loop(B& b) {
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
-        if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
             std::printf("ERR %s\n", runtime_.err.c_str());

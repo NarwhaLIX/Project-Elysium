@@ -60,6 +60,9 @@ void rebind_win_ptrs(SlotWin& w) {
         w.d.next_token = w.out.data();
     }
     w.d.history = w.history.empty() ? nullptr : w.history.data();
+    if (w.d.tree_accepted != nullptr) w.d.tree_accepted = &w.tree_acc;
+    if (w.d.shed_accepted != nullptr) w.d.shed_accepted = &w.shed_acc;
+    if (w.d.draft_probs != nullptr) w.d.draft_probs = w.chance;
 }
 
 }  // namespace

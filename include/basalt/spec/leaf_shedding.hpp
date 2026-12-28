@@ -42,6 +42,13 @@ void init_chain(LeafShedState& st, int n_nodes, const float* surv_probs, uint32_
 void init_tree(LeafShedState& st, int n_nodes, const int32_t* parent, const float* surv_probs,
                uint32_t forced_grammar_mask = 0u) noexcept;
 
+/// Build cumulative linear-chain survival probabilities out_surv[0..min(T, kMaxNodes)-1] from explicit host
+/// draft_probs (preferred when non-null and n_draft_probs > 0) or strict full-prefix fallback_conf (only when
+/// allow_fallback is true and tokens[1..cap-1] == fallback_ids[0..cap-2]). Forced-grammar slots take p = 1.0f.
+bool build_chain_surv_probs(int T, const int32_t* tokens, uint32_t fg_mask, const float* draft_probs, int n_draft_probs,
+                            bool allow_fallback, const int32_t* fallback_ids, const float* fallback_conf,
+                            int n_fallback, float* out_surv) noexcept;
+
 /// W6-02b SSD-only subtree-closed leaf peeling at `layer` (S3-07: inspects ONLY tok_tier == 2 / SSD).
 /// Strictly F_{<=u}-measurable: uses only layer routing/tier and pre-verify surv_probs; never renumbers slots
 /// and never sheds root 0, protected forced-grammar ancestors, or RAM/VRAM/Peer leaves. Returns updated active_mask.

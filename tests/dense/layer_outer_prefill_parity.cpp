@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -544,6 +545,34 @@ int main() {
         CHECK(mp_a == ref_a);
         CHECK(std::memcmp(mp_l.data(), ref_l.data(), (size_t) kVocab * sizeof(float)) == 0);
         std::printf("  Type-40 (NVFP4) 0-ULP parity (VRAM + multi-pass): PASS (argmax=%d)\n", ref_a);
+    }
+
+    // ---- Suite 4: D-10(b) TapeGuard unwind sync on mid-layer C++ throw with vram_loan != nullptr ----
+    {
+        cudaStream_t s = nullptr;
+        uint8_t* loan = nullptr;
+        uint8_t* work = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess);
+        CHECK(cudaMalloc(&loan, 4096) == cudaSuccess && cudaMalloc(&work, 32ull << 20) == cudaSuccess);
+        core::LayerOuterConfig cfg{};
+        cfg.n_layers = 2; cfg.n_tokens = 4; cfg.pos0 = 0; cfg.tau = 4; cfg.row_bytes = 256;
+        cfg.tape_cap_bytes = 4096; cfg.vram_loan = loan; cfg.vram_loan_bytes = 4096; cfg.stream = s;
+        core::LayerOuterCallbacks cb{};
+        cb.embed_chunk = [](int, int, uint8_t*, std::string&) { return true; };
+        cb.run_layer_chunk = [&](int l, int, int, const uint8_t*, uint8_t*, std::string&) -> bool {
+            for (int k = 0; k < 64; ++k) (void) cudaMemsetAsync(work, l + k + 1, 32ull << 20, s);
+            throw std::runtime_error("injected mid-layer throw");
+        };
+        bool caught = false;
+        cudaError_t q = cudaErrorUnknown;
+        std::string err;
+        try { (void) core::run_layer_outer_prefill(cfg, cb, nullptr, err); }
+        catch (const std::runtime_error&) { caught = true; q = cudaStreamQuery(s); }
+        if (q != cudaSuccess) (void) cudaStreamSynchronize(s);
+        (void) cudaFree(work); (void) cudaFree(loan); (void) cudaStreamDestroy(s);
+        CHECK(caught && q == cudaSuccess);
+        std::printf("  D-10(b) TapeGuard vram_loan throw unwind sync: %s (query=%d)\n",
+                    (caught && q == cudaSuccess) ? "PASS" : "FAIL", (int) q);
     }
 
     std::printf("layer_outer_prefill_parity: %s\n", g_fail ? "FAILED" : "ok");

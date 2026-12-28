@@ -336,6 +336,7 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
         if (n > 1) sort_ssd_route_groups(tier, L.layer_id, uniq.data(), start.data(), nu, tok_idx, out_row);
         core::ExpertTier::Lookup lk;
         if (!tier.lookup(L.layer_id, uniq.data(), nu, lk, err)) moe_fail("moe_tier lookup", err);
+        TierDecodeReadsGuard reads_guard{tier, s, m.active_quarantine};
         stage_quarantine_reads(m.active_quarantine, L.layer_id, uniq.data(), start.data(), tok_idx.data(), lk, nu);
 
         // Fetch pinned misses into VRAM (non-evicting scratch / LRU slots) BEFORE lazy safetensors fallback.
@@ -411,6 +412,7 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
         if (any_reading && !tier.run_reading_cpu(L.layer_id, ts.h_xn, lk, start.data(), tok_idx.data(), out_row.data(),
                                                  ts.h_cpu_y, err))
             moe_fail("moe_tier reading cpu", err);
+        reads_guard.done = true;
         for (core::PeerExperts* pc : launched_peers)
             if (!pc->finish(ts.h_cpu_y, err)) moe_fail("moe_tier peer finish", err);
 

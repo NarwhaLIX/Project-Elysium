@@ -121,7 +121,15 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
+    w.shed_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
+    if (T > 1) {
+        w.d.shed_accepted = &w.shed_acc;
+        if (!w.from_sfx && !is_tree && w.n_neural > 0 && sl.n_dr > 0) {
+            w.d.draft_probs = w.chance;
+            w.d.n_draft_probs = std::min({w.n_neural, sl.n_dr, T - 1, (int) std::size(w.chance)});
+        }
+    }
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (T > 1 && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && grammar_forced_mask != 0u)
@@ -191,6 +199,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
+    else if (w.shed_acc >= 0) a = w.shed_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
@@ -225,7 +234,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                                        ? g_bias_ptr->data()
                                        : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
+        const bool cont_ok = w.tree_acc < 0 && w.shed_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
         bool first_scan = true;
         while (scan_from <= a) {

@@ -53,6 +53,18 @@ void router_topk(const float* logits, int n_exp, int top_k, int32_t* idx_out, fl
     for (int k = 0; k < top_k; ++k) wgt_out[k] *= inv_top;
 }
 
+float top1_conf(const std::vector<float>& lgs, int pick) noexcept {
+    if (pick < 0 || (size_t) pick >= lgs.size() || !std::isfinite(lgs[(size_t) pick])) return 0.0f;
+    const double mx = (double) lgs[(size_t) pick];
+    double z = 0.0;
+    for (float lv : lgs) {
+        if (std::isnan(lv) || (std::isinf(lv) && lv > 0.0f)) return 0.0f;
+        if (std::isinf(lv)) continue;
+        z += std::exp((double) lv - mx);
+    }
+    return (z > 0.0 && std::isfinite(z)) ? std::clamp((float) (1.0 / z), 0.0f, 1.0f) : 0.0f;
+}
+
 void run_dense_swiglu(kernels::cpu::ExpertPool* pool, const MtpTensorView& gate, const MtpTensorView& up,
                       const MtpTensorView& down, const float* xn, int H, int I, float* out) {
     std::vector<float> sg((size_t) I), su((size_t) I), sh((size_t) I);
@@ -308,9 +320,7 @@ bool CpuMtpDrafter::draft_step(int64_t cell, int32_t next_tok, const float* hid_
         std::vector<float> lgs((size_t) w.q8_head->config().V);
         if (!w.q8_head->certify_and_sample_host(h_out.data(), 1, sp, &pick, lgs.data(), nullptr, 0)) return false;
         out_tok = pick;
-        double mx = lgs[(size_t) pick], z = 0.0;
-        for (float lv : lgs) if (std::isfinite(lv)) z += std::exp((double) lv - mx);
-        out_conf = z > 0.0 ? (float) (1.0 / z) : 1.0f;
+        out_conf = top1_conf(lgs, pick);
         return true;
     }
 
@@ -319,9 +329,7 @@ bool CpuMtpDrafter::draft_step(int64_t cell, int32_t next_tok, const float* hid_
     if (out_logits) std::memcpy(out_logits, lgs.data(), (size_t) V * sizeof(float));
     int best_id = 0; float best_val = -std::numeric_limits<float>::infinity();
     for (int v = 0; v < V; ++v) if (lgs[(size_t) v] > best_val) { best_val = lgs[(size_t) v]; best_id = v; }
-    double z = 0.0;
-    for (int v = 0; v < V; ++v) z += std::exp((double) lgs[(size_t) v] - (double) best_val);
-    out_tok = best_id; out_conf = z > 0.0 ? (float) (1.0 / z) : 1.0f;
+    out_tok = best_id; out_conf = top1_conf(lgs, best_id);
     return true;
 }
 

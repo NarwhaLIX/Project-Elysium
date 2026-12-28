@@ -23,11 +23,10 @@ struct TapeGuard {
     uint8_t* dev_owned = nullptr;
     uint8_t* host_pinned = nullptr;
     uint8_t* host_aligned = nullptr;
+    bool armed_sync = false;
 
     ~TapeGuard() {
-        if (dev_owned || host_pinned || host_aligned) {
-            (void) cudaStreamSynchronize(stream);
-        }
+        if (armed_sync) (void) cudaStreamSynchronize(stream);
         if (dev_owned) (void) cudaFree(dev_owned);
         if (host_pinned) (void) cudaFreeHost(host_pinned);
         if (host_aligned) platform::free_aligned(host_aligned);
@@ -87,7 +86,7 @@ bool validate_config(const LayerOuterConfig& cfg, const LayerOuterCallbacks& cb,
 
 bool run_vram_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks& cb,
                    const std::vector<LayerOuterChunk>& chunks, uint8_t* dev_base,
-                   uint64_t single_tape, LayerOuterStats& st, std::string& err) {
+                   uint64_t single_tape, TapeGuard& guard, LayerOuterStats& st, std::string& err) {
     const uint64_t rb = (uint64_t) cfg.row_bytes;
     uint8_t* tape[2] = {dev_base, dev_base + single_tape};
 
@@ -144,7 +143,9 @@ bool run_vram_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks& cb,
             if (!cb.finish_chunk(ch.c0, ch.n, final_buf + (uint64_t) ch.c0 * rb, err)) return false;
         }
     }
-    return check_cuda(cudaStreamSynchronize(cfg.stream), "cudaStreamSynchronize", err);
+    const bool synced = check_cuda(cudaStreamSynchronize(cfg.stream), "cudaStreamSynchronize", err);
+    if (synced) guard.armed_sync = false;
+    return synced;
 }
 
 bool run_host_spill_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks& cb,
@@ -167,6 +168,7 @@ bool run_host_spill_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks&
                           "layer_outer_prefill: pinned host tape (%llu B) unavailable; using aligned pageable host tape",
                           (unsigned long long) full_tape);
     }
+    guard.armed_sync = true;
     uint8_t* host_base = guard.host_pinned ? guard.host_pinned : guard.host_aligned;
     uint8_t* host_tape[2] = {host_base, host_base + single_tape};
 
@@ -175,11 +177,13 @@ bool run_host_spill_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks&
     uint8_t* stage_base = nullptr;
     if (cfg.vram_loan != nullptr && cfg.vram_loan_bytes >= stage_bytes) {
         stage_base = cfg.vram_loan;
+        guard.armed_sync = true;
     } else {
         if (!check_cuda(cudaMalloc((void**) &guard.dev_owned, (size_t) stage_bytes), "cudaMalloc(stage)", err)) {
             return false;
         }
         stage_base = guard.dev_owned;
+        guard.armed_sync = true;
     }
     uint8_t* dev_in = stage_base;
     uint8_t* dev_out = stage_base + chunk_bytes;
@@ -257,7 +261,9 @@ bool run_host_spill_tape(const LayerOuterConfig& cfg, const LayerOuterCallbacks&
             if (!cb.finish_chunk(ch.c0, ch.n, dev_in, err)) return false;
         }
     }
-    return check_cuda(cudaStreamSynchronize(cfg.stream), "cudaStreamSynchronize", err);
+    const bool synced = check_cuda(cudaStreamSynchronize(cfg.stream), "cudaStreamSynchronize", err);
+    if (synced) guard.armed_sync = false;
+    return synced;
 }
 
 }  // namespace
@@ -310,8 +316,10 @@ bool run_layer_outer_prefill(const LayerOuterConfig& cfg, const LayerOuterCallba
     if (full_tape <= vram_cap) {
         if (cfg.vram_loan != nullptr) {
             vram_base = cfg.vram_loan;
+            guard.armed_sync = true;
         } else if (cudaMalloc((void**) &guard.dev_owned, (size_t) full_tape) == cudaSuccess) {
             vram_base = guard.dev_owned;
+            guard.armed_sync = true;
         } else {
             (void) cudaGetLastError();
             guard.dev_owned = nullptr;
@@ -322,13 +330,9 @@ bool run_layer_outer_prefill(const LayerOuterConfig& cfg, const LayerOuterCallba
     }
 
     if (vram_base != nullptr) {
-        const bool ok = run_vram_tape(cfg, cb, chunks, vram_base, single_tape, st, err);
-        if (!ok && cfg.vram_loan != nullptr) (void) cudaStreamSynchronize(cfg.stream);
-        return ok;
+        return run_vram_tape(cfg, cb, chunks, vram_base, single_tape, guard, st, err);
     }
-    const bool ok = run_host_spill_tape(cfg, cb, chunks, max_chunk_n, single_tape, full_tape, guard, st, err);
-    if (!ok && cfg.vram_loan != nullptr) (void) cudaStreamSynchronize(cfg.stream);
-    return ok;
+    return run_host_spill_tape(cfg, cb, chunks, max_chunk_n, single_tape, full_tape, guard, st, err);
 }
 
 }  // namespace basalt::core

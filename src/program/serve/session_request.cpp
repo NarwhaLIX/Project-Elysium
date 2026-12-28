@@ -144,7 +144,15 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     forced_ = e0;
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
+    shed_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    if (T > 1 && e0 == 0 && ppl == nullptr) {
+        d.shed_accepted = &shed_acc_;
+        if (!is_tree_draft() && !window_conf_.empty()) {
+            d.draft_probs = window_conf_.data();
+            d.n_draft_probs = std::min((int) window_conf_.size(), T - 1);
+        }
+    }
     if (T > 1 && e0 == 0 && req_logprobs < 0 && ppl == nullptr && !script_guard.on && !req_bias_present && grammar_forced_mask_ != 0u) {
         d.slot_type = slot_type_;
         d.forced_grammar_mask = grammar_forced_mask_;
@@ -160,6 +168,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
 
 int SessionRequest::accept_drafts(int T) {
     if (tree_acc_ >= 0) return tree_acc_;
+    if (shed_acc_ >= 0) return shed_acc_;
     int a = 0;
     while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
     return a;

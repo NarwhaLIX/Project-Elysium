@@ -126,6 +126,32 @@ void init_tree(LeafShedState& st, int n_nodes, const int32_t* parent, const floa
     st.init_tree(n_nodes, parent, surv_probs, forced_grammar_mask);
 }
 
+bool build_chain_surv_probs(int T, const int32_t* tokens, uint32_t fg_mask, const float* draft_probs, int n_draft_probs,
+                            bool allow_fallback, const int32_t* fallback_ids, const float* fallback_conf,
+                            int n_fallback, float* out_surv) noexcept {
+    if (T <= 1 || !out_surv) return false;
+    const int cap = std::min(T, LeafShedState::kMaxNodes);
+    const float* src = nullptr;
+    int np = 0;
+    if (draft_probs != nullptr && n_draft_probs > 0) {
+        src = draft_probs;
+        np = std::min({n_draft_probs, cap - 1, LeafShedState::kMaxNodes - 1});
+    } else if (allow_fallback && tokens && fallback_ids && fallback_conf && n_fallback >= cap - 1) {
+        bool match = true;
+        for (int i = 0; i < cap - 1 && match; ++i) match = (tokens[i + 1] == fallback_ids[i]);
+        if (match) { src = fallback_conf; np = cap - 1; }
+    }
+    if (!src || np <= 0) return false;
+    out_surv[0] = 1.0f;
+    for (int v = 1; v < cap; ++v) {
+        const bool forced = (v < 32) && (((fg_mask >> v) & 1u) != 0u);
+        const float p = (forced || (v - 1) >= np) ? 1.0f
+                      : (std::isfinite(src[v - 1]) ? std::clamp(src[v - 1], 0.0f, 1.0f) : 1.0f);
+        out_surv[v] = out_surv[v - 1] * p;
+    }
+    return true;
+}
+
 uint32_t shed_ssd_leaves(LeafShedState& st, const LeafShedConfig& cfg, int layer, const int32_t* tok_experts,
                          const uint8_t* tok_tier, int top_k) {
     st.active_mask |= 1u;

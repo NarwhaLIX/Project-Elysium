@@ -155,6 +155,9 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    const float* draft_probs = nullptr;  ///< optional per-draft host probabilities [n_draft_probs] for slots 1..n_draft_probs
+    int n_draft_probs = 0;
+    int* shed_accepted = nullptr;        ///< optional linear-chain SSD leaf-shedding accepted count (0..n_tokens-1)
     static constexpr uint8_t kSlotNormal = 0;
     static constexpr uint8_t kSlotForcedGrammar = 1;
     const uint8_t* slot_type = nullptr;  ///< optional [n_tokens] slot types (1 = FORCED_GRAMMAR)

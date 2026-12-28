@@ -438,6 +438,30 @@ void test_w6_02a_helpers() {
           "W6-02a SpecQuarantineRing::commit(1) promotes 0 tok1+ entries and clears ring");
 }
 
+void test_non_uniform_surv_order_and_quarantine_260_wrap() {
+    const float surv[4] = {1.0f, 0.85f, 0.51f, 0.15f};
+    const int32_t ex[4] = {0, 1, 2, 3};
+    const uint8_t tr[4] = {kTierVram, kTierSsd, kTierSsd, kTierSsd};
+    LeafShedState st_nu, st_uni, st_fg;
+    st_nu.init_chain(4, surv, 0u); st_uni.init_chain(4, nullptr, 0u); st_fg.init_chain(4, surv, 1u << 3);
+    check(shed_ssd_leaves(st_nu, {4, 6.0, 0.5}, 0, ex, tr, 1) == 0b0111u &&
+              shed_ssd_leaves(st_uni, {4, 6.0, 0.5}, 0, ex, tr, 1) == 0b1111u &&
+              shed_ssd_leaves(st_fg, {4, 6.0, 0.5}, 0, ex, tr, 1) == 0b1111u,
+          "Non-uniform surv [1.0,0.85,0.51,0.15] sheds slot 3 before slot 1; uniform & forced_grammar preserve slot 3");
+    auto run_wrap = [&]() {
+        SpecQuarantineRing q; bool ok = true; std::vector<SpecQuarantineRing::Entry> p; std::vector<int32_t> ids;
+        for (int i = 0; i < 260; ++i) {
+            const int mt = (i % 4) + 1;
+            ok = ok && q.stage(i / 64, i, mt, 1u << mt) && q.size() == std::min(i + 1, SpecQuarantineRing::kCapacity);
+        }
+        q.commit(2, p); ok = ok && !p.empty() && q.size() == 0;
+        for (const auto& e : p) { ok = ok && e.min_tok_idx == 1; ids.push_back(e.expert); }
+        return std::pair<bool, std::vector<int32_t>>{ok, std::move(ids)};
+    };
+    const auto [ok1, ids1] = run_wrap(); const auto [ok2, ids2] = run_wrap();
+    check(ok1 && ok2 && ids1 == ids2, "SpecQuarantineRing 260-wrap cyclic eviction + commit() determinism");
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +470,7 @@ int main() {
     test_s3_07_invariants_and_tree_non_renumbering();
     test_m1_m4_m8_trajectory_lockstep();
     test_w6_02a_helpers();
+    test_non_uniform_surv_order_and_quarantine_260_wrap();
     std::printf(g_fail ? "leaf_shedding_mc_test: %d FAILED\n" : "leaf_shedding_mc_test: ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

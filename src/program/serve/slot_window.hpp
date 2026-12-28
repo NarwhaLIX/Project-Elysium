@@ -28,6 +28,7 @@ struct SlotWin {
     int a = 0;
     int kept = 0;
     int tree_acc = -1;
+    int shed_acc = -1;
     std::string line;
     const char* fin = nullptr;
     int want = 0;

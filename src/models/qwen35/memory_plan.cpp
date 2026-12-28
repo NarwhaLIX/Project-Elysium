@@ -89,12 +89,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool moe = is_moe(gg);
     dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    const core::SafetensorsDir* st = nullptr;
     if (moe && is_st && o.drafter == dense::Drafter::Mtp) {
-        const auto* st = (ask.file && ask.file->safetensors()) ? ask.file->safetensors() : rd.st_mf.safetensors();
+        st = (ask.file && ask.file->safetensors()) ? ask.file->safetensors() : rd.st_mf.safetensors();
         const bool force_off = req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0 || req.expert_cache > 0 || req.resident_budget > 0;
-        if (force_off || !st || !st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale") ||
-            (!st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_2") && !st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_global_scale")))
-            o.drafter = dense::Drafter::None;
+        const auto is_fdt = [](core::StDtype d) { return d == core::StDtype::BF16 || d == core::StDtype::F16 || d == core::StDtype::F32; };
+        const bool nvfp4_mtp = st && st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale") &&
+                               (st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_2") || st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight_global_scale"));
+        const auto *f3d = st ? st->find_raw("mtp.layers.0.mlp.experts.gate_up_proj") : nullptr, *f2d = st ? st->find_raw("mtp.layers.0.mlp.experts.0.gate_proj.weight") : nullptr;
+        const bool bf_mtp = (f3d && is_fdt(f3d->dtype)) || (!nvfp4_mtp && f2d && is_fdt(f2d->dtype));
+        if (st && st->has_mtp() && (bf_mtp || force_off)) { o.cpu_mtp = true; o.drafter = dense::Drafter::None; }
+        else if (!nvfp4_mtp) o.drafter = dense::Drafter::None;
     }
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
@@ -171,6 +176,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         p.host.pinned += (uint64_t) o.sessions * host_b;
+    if (o.cpu_mtp) {
+        uint64_t mp = (uint64_t) std::max(o.sessions, 1) * 4096ull * ((uint64_t) (2 * g.n_kv * g.head_dim + g.n_embd) * 4ull + 20ull);
+        const auto *lh = st ? st->find_raw("lm_head.weight") : nullptr, *em = st ? st->find_raw(st->layer_prefix() + "embed_tokens.weight") : nullptr;
+        if (lh ? (lh->dtype == core::StDtype::BF16) : (em && em->dtype == core::StDtype::BF16)) {
+            const int64_t V = std::min<int64_t>(dense::mtp_head_rows(44, g.n_vocab, g.n_vocab), g.n_vocab);
+            const int64_t vt = std::max<int64_t>(0, V - 4096), nb = (g.n_embd + 63) / 64;
+            mp += (uint64_t) vt * ((uint64_t) g.n_embd + (uint64_t) nb * 4ull);
+        }
+        p.host.pageable += mp;
+    }
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
@@ -190,7 +205,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const uint64_t vram_exp = std::min(exp_total, c.free > fixed ? c.free - fixed : 0);
             const uint64_t ram_exp = exp_total - vram_exp;
             c.weights = dense_w + copies + vram_exp;
-            const uint64_t host_left = ask.host_available > p.host.pinned ? ask.host_available - p.host.pinned : 0;
+            const uint64_t host_used = p.host.pinned + p.host.pageable;
+            const uint64_t host_left = ask.host_available > host_used ? ask.host_available - host_used : 0;
             p.host.pinned += std::min(ram_exp, host_left);
             p.why.clear();
         }
