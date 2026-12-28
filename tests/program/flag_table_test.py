@@ -68,14 +68,16 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
-    ("-", ["--preload-mode", "auto"], None, "preload_mode=0"),
-    ("-", ["--preload-mode", "on"], None, "preload_mode=1"),
-    ("-", ["--preload-mode", "off"], None, "preload_mode=2"),
-    ("-", ["--preload-mode", "bogus"], 2, "--preload-mode: auto, on, or off"),
-    ("-", ["--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
-    ("-", ["--lossy-cpu-act-quant", "q8"], None, "lossy_cpu_act_quant=true"),
-    ("-", ["--lossy-cpu-act-quant", "q8", "--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
-    ("-", ["--lossy-cpu-act-quant", "fp8"], 2, "--lossy-cpu-act-quant: f32 or q8"),
+    ("qwen35moe", ["--preload-mode", "auto"], None, "preload_mode=0"),
+    ("qwen35moe", ["--preload-mode", "on"], None, "preload_mode=1"),
+    ("qwen35moe", ["--preload-mode", "off"], None, "preload_mode=2"),
+    ("qwen35moe", ["--preload-mode", "bogus"], 2, "--preload-mode: auto, on, or off"),
+    ("gemma4", ["--preload-mode", "off"], 2, "unknown argument: --preload-mode"),
+    ("qwen35moe", ["--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
+    ("qwen35moe", ["--lossy-cpu-act-quant", "q8"], None, "lossy_cpu_act_quant=true"),
+    ("qwen35moe", ["--lossy-cpu-act-quant", "q8", "--lossy-cpu-act-quant", "f32"], None, "lossy=[0]"),
+    ("qwen35moe", ["--lossy-cpu-act-quant", "fp8"], 2, "--lossy-cpu-act-quant: f32 or q8"),
+    ("gemma4", ["--lossy-cpu-act-quant", "q8"], 2, "unknown argument: --lossy-cpu-act-quant"),
 ]
 
 

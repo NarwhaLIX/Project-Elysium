@@ -178,7 +178,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     const bool offload_moe = moe && (loaded + reserve > c.free || !session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights).empty() ||
                                      req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0 || req.expert_cache > 0 ||
-                                     req.resident_budget > 0 || req.preload_mode != program::PreloadMode::Auto);
+                                     req.resident_budget > 0 || req.preload_mode == program::PreloadMode::Off);
     if (offload_moe) {
         const uint64_t ws_off = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
         const uint64_t kv_need = o.kv_pool ? full_s + dense::kSessionGraphs + c.reserve : (uint64_t) o.sessions * full_s + reserve;

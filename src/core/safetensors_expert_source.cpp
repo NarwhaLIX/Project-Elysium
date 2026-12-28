@@ -216,11 +216,17 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
 
     if (r_fgu && r_fdn) {
         // 3D-fused BF16 experts: gate_up_proj [E, 2*I, H] (or [E, H, 2*I]) & down_proj [E, H, I] (or [E, I, H])
-        const int el = (!r_fgu->shape.empty() && r_fgu->shape[0] > 0) ? (int) r_fgu->shape[0] : max_experts_;
-        const uint64_t dn_b = (r_fdn->nbytes > 0 && el > 0) ? (r_fdn->nbytes / (uint64_t) el)
-                                                            : ((uint64_t) hidden_ * (uint64_t) ff_ * 2ull);
-        const uint64_t gu_b = (r_fgu->nbytes > 0 && el > 0) ? (r_fgu->nbytes / (uint64_t) el)
-                                                            : (2ull * (uint64_t) hidden_ * (uint64_t) ff_ * 2ull);
+        const uint64_t raw_el = (!r_fgu->shape.empty() && r_fgu->shape[0] > 0) ? r_fgu->shape[0] : (uint64_t) max_experts_;
+        if (raw_el == 0 || raw_el > (uint64_t) std::numeric_limits<int>::max()) {
+            err = "safetensors_expert_source: invalid fused expert count at " + prefix; return false;
+        }
+        const int el = (int) raw_el;
+        const uint64_t dn_b = (uint64_t) hidden_ * (uint64_t) ff_ * 2ull;
+        const uint64_t gu_b = 2ull * dn_b;
+        if (!dir.metadata_only() && (gu_b == 0 || raw_el > std::numeric_limits<uint64_t>::max() / gu_b ||
+                                     r_fdn->nbytes != raw_el * dn_b || r_fgu->nbytes != raw_el * gu_b)) {
+            err = "safetensors_expert_source: fused expert byte size mismatch at " + prefix; return false;
+        }
         meta.n_experts = el;
         meta.kind = ExpertLayoutKind::Bf16Fused2;
         meta.dtype = r_fgu->dtype != StDtype::Unknown ? r_fgu->dtype : StDtype::BF16;
@@ -296,6 +302,11 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
                 err = "safetensors_expert_source: missing NVFP4 weight_scale at " + ep;
                 return false;
             }
+            if (!dir.metadata_only() && (dw->nbytes != pc || gw->nbytes != pc || uw->nbytes != pc ||
+                                         ds->nbytes != ps || gs->nbytes != ps || us->nbytes != ps)) {
+                err = "safetensors_expert_source: NVFP4 slice byte size mismatch at " + ep;
+                return false;
+            }
             // Flat split slab: [dw | gw | uw | ds | gs | us | tail]
             ent.n_slices = 6;
             ent.slices[0] = {dw->shard_idx, dw->data_offset, 0, pc};
@@ -305,6 +316,10 @@ bool SafetensorsExpertSource::index_layer(const SafetensorsDir& dir, int layer_i
             ent.slices[4] = {gs->shard_idx, gs->data_offset, 3 * pc + ps, ps};
             ent.slices[5] = {us->shard_idx, us->data_offset, 3 * pc + 2 * ps, ps};
         } else {
+            if (!dir.metadata_only() && (dw->nbytes != bf_mat || gw->nbytes != bf_mat || uw->nbytes != bf_mat)) {
+                err = "safetensors_expert_source: BF16 slice byte size mismatch at " + ep;
+                return false;
+            }
             ent.n_slices = 3;
             ent.slices[0] = {dw->shard_idx, dw->data_offset, 0, bf_mat};
             ent.slices[1] = {gw->shard_idx, gw->data_offset, bf_mat, bf_mat};

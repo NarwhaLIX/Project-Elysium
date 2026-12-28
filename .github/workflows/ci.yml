@@ -249,6 +249,7 @@ jobs:
             kv_floor_test ple_reader_ram_test ple_reader_concurrency_test split_pipe_teardown_order_test
             park_prompt_drain_order_test grammar_tests script_guard_test multi_gpu_test stage_tuner_test
             gpu_check_test chunk_plan_test preempt_policy_test decode_gaps_test logprobs_test
+            unitary_grammar_dualsam_test nvfp4_f32_avx2_test leaf_shedding_mc_test dekker_ring_test
           )
           REGEX="^($(IFS='|'; echo "${TARGETS[*]}"))$"
           ASAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"

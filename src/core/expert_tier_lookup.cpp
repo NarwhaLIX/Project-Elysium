@@ -791,12 +791,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         for (int i = 0; i < lk.k; ++i)
             if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i])
                 max_m_e = std::max(max_m_e, use ? use[i].nt : start[i + 1] - start[i]);
-    int left = core::policy::coupled_imc_all_cpu_gate(coupled_imc_alpha_, max_m_e, coupled_imc_m_star_)
-                   ? 0
-                   : core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
-    // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
-    // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
-    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+    const bool imc_off = core::policy::coupled_imc_all_cpu_gate(coupled_imc_alpha_, max_m_e, coupled_imc_m_star_);
+    int left = imc_off ? 0
+                       : core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    // A layer at either extreme (left >= np or bus_share_ == 0.0f) pairs no bus+CPU work for finish_cpu to learn from.
+    // Re-probe 1-in-32 at upper bound and 1-in-64 at lower bound (!imc_off) so neither extreme latches permanently.
+    left = core::policy::adaptive_bus_reprobe(left, np, nf, imc_off,
+                                              [&] { return bus_probe_tick_.fetch_add(1, std::memory_order_relaxed); });
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.

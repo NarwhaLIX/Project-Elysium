@@ -90,7 +90,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
                                    ? effective_skip_mask(r.head_skip_mask(), T, true) : 0u;
     st_.head_skip_mask = skip_mask;
     st_.verify_active_mask = (T >= 32) ? ~0u : ((1u << T) - 1u); st_.verify_shed_count = 0;
-    struct ShedScope { Model& m; ~ShedScope() { m.active_shed = nullptr; m.active_quarantine = nullptr; m.active_st = nullptr; } } shed_scope{m_};
+    struct ShedScope {
+        Model& m; spec::SpecQuarantineRing& q; bool ok = false;
+        ~ShedScope() { if (!ok) q.clear(); m.active_shed = nullptr; m.active_quarantine = nullptr; m.active_st = nullptr; }
+    } shed_scope{m_, quarantine_};
     if (m_.tier && m_.tier->file_homes() > 0 && T > 1 && !use_tree && !r.logits && r.tree_accepted != nullptr) {
         uint32_t fg_mask = r.forced_grammar_mask;
         if (r.slot_type)
@@ -120,6 +123,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    shed_scope.ok = true;
     if (use_tree) {
         int path[kWindow];
         int32_t out_tok[kWindow];

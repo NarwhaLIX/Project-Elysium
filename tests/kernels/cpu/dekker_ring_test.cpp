@@ -86,7 +86,15 @@ void test_ring_wrap_and_preemption() {
     for (auto& t : workers) t.join();
     check(missed == 0 && dupes == 0, "DekkerRing 2560-dispatch (2.5x 1024-wrap) stress: 0 missed, 0 duplicate tasks");
 
-    // Preemption-immunity: worker 0 stalls 60 ms on dispatch 1 while dispatches 2..16 complete fast.
+    // Preemption-immunity: worker 0 stalls while dispatches 2..16 complete fast (scaled under TSan/ASan).
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+    constexpr bool kUnderSan = true;
+#elif defined(__has_feature)
+    constexpr bool kUnderSan = __has_feature(thread_sanitizer) || __has_feature(address_sanitizer);
+#else
+    constexpr bool kUnderSan = false;
+#endif
+    constexpr int kStallMs = kUnderSan ? 240 : 60; constexpr double kLimitMs = kUnderSan ? 180.0 : 45.0;
     kc::DekkerRing pring;
     std::atomic<bool> stall_armed{true};
     std::vector<std::thread> pworkers;
@@ -95,7 +103,7 @@ void test_ring_wrap_and_preemption() {
             uint32_t seen = 0;
             while (pring.wait_for_job(seen, std::chrono::microseconds{0}))
                 pring.enter_and_run(seen, [&](kc::DekkerSlot& s, uint32_t seq) {
-                    if (w == 0 && stall_armed.exchange(false)) { std::this_thread::sleep_for(std::chrono::milliseconds(60)); return; }
+                    if (w == 0 && stall_armed.exchange(false)) { std::this_thread::sleep_for(std::chrono::milliseconds(kStallMs)); return; }
                     for (int t; (t = kc::DekkerRing::steal_task(s, seq)) >= 0;) kc::DekkerRing::complete_task(s);
                 });
         });
@@ -107,7 +115,7 @@ void test_ring_wrap_and_preemption() {
     const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     pring.request_shutdown();
     for (auto& t : pworkers) t.join();
-    check(elapsed_ms < 45.0, "Preempted worker (60 ms stall) never stalls main thread across 16 dispatches");
+    check(elapsed_ms < kLimitMs, "Preempted worker stall never stalls main thread across 16 dispatches");
 }
 
 void test_early_abort_and_idle() {

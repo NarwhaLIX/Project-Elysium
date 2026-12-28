@@ -4,7 +4,7 @@
 > **Legacy Upstream Basalt Note:** This page preserves upstream Basalt's format and methodology notes for legacy `.basalt` packs — it is **not** a Project Elysium benchmark. All measurement result cells and unbenchmarked performance/accuracy values have been blanked (`—`) or omitted pending verified Project Elysium runs (see [Benchmarks](../elysium/benchmarks.md)).
 
 What the `qwen35moe` model computes in, where it rounds, and how far that is from the BF16 model. The method:
-[how quality is measured](quality-suite.md); the numbers are on the [model's page](qwen36-35b-a3b.md#quality-against-bf16).
+[how quality is measured](quality-suite.md); the numbers are on the [model's page](../models/qwen36-35b-a3b.md#quality-against-bf16).
 
 ## Weights
 

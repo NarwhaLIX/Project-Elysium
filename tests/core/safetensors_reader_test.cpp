@@ -640,6 +640,125 @@ void test_fix1a_expert_source() {
     }
 }
 
+void test_d11_header_and_slice_bounds() {
+    const std::string cfg_moe =
+        "{\"model_type\":\"qwen3_5_moe\",\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":64,"
+        "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,\"num_experts\":1,"
+        "\"num_experts_per_tok\":1,\"moe_intermediate_size\":64,\"layer_types\":[\"full_attention\"]}";
+    auto write_raw_shard = [](const fs::path& p, const std::string& hdr, size_t payload_bytes) {
+        const uint64_t hlen = (uint64_t) hdr.size();
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), (std::streamsize) hdr.size());
+        if (payload_bytes > 0) {
+            std::vector<uint8_t> z(payload_bytes, 0);
+            f.write(reinterpret_cast<const char*>(z.data()), (std::streamsize) z.size());
+        }
+        return (bool) f;
+    };
+
+    // 1. Decimal u64 overflow in data_offsets rejected
+    {
+        TempDirGuard td("d11_u64_ovf");
+        const std::string hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],"
+                                "\"data_offsets\":[0,18446744073709551616]}}";
+        check(write_text(td.dir / "config.json", cfg_moe) && write_raw_shard(td.dir / "model.safetensors", hdr, 16),
+              "d11: write u64 overflow shard");
+        SafetensorsDir st;
+        std::string err;
+        check(!st.open(from_path(td.dir), err), "d11: decimal u64 overflow in data_offsets rejected");
+    }
+    // 2. data_base + b0 overflow rejected
+    {
+        TempDirGuard td("d11_base_ovf");
+        const std::string hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[1],"
+                                "\"data_offsets\":[18446744073709551610,18446744073709551615]}}";
+        check(write_text(td.dir / "config.json", cfg_moe) && write_raw_shard(td.dir / "model.safetensors", hdr, 16),
+              "d11: write data_base+b0 overflow shard");
+        SafetensorsDir st;
+        std::string err;
+        check(!st.open(from_path(td.dir), err), "d11: b0 > UINT64_MAX - data_base rejected");
+    }
+    // 3. b1 > shard_size - data_base rejected (truncated shard)
+    {
+        TempDirGuard td("d11_trunc_shard");
+        const std::string hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],"
+                                "\"data_offsets\":[0,8192]}}";
+        check(write_text(td.dir / "config.json", cfg_moe) && write_raw_shard(td.dir / "model.safetensors", hdr, 32),
+              "d11: write truncated shard");
+        SafetensorsDir st;
+        std::string err;
+        check(!st.open(from_path(td.dir), err), "d11: b1 > shard_size - data_base rejected");
+    }
+    // 4. Bad sl->nbytes rejected for Nvfp4Split6
+    {
+        TempDirGuard td("d11_nvfp4_bad_nbytes");
+        const size_t pc = 64u * 64u / 2u, ps = 64u * 64u / 16u;
+        const std::vector<uint8_t> f32_one = {0, 0, 0x80, 0x3f};
+        std::vector<SyntheticTensor> ts = {
+            {"model.layers.0.mlp.experts.0.gate_proj.weight", "U8", {64, 32}, std::vector<uint8_t>(pc, 0)},
+            {"model.layers.0.mlp.experts.0.up_proj.weight", "U8", {64, 32}, std::vector<uint8_t>(pc, 0)},
+            {"model.layers.0.mlp.experts.0.down_proj.weight", "U8", {64, 32}, std::vector<uint8_t>(pc - 16, 0)},
+            {"model.layers.0.mlp.experts.0.gate_proj.weight_scale", "U8", {64, 4}, std::vector<uint8_t>(ps, 0)},
+            {"model.layers.0.mlp.experts.0.up_proj.weight_scale", "U8", {64, 4}, std::vector<uint8_t>(ps, 0)},
+            {"model.layers.0.mlp.experts.0.down_proj.weight_scale", "U8", {64, 4}, std::vector<uint8_t>(ps, 0)},
+            {"model.layers.0.mlp.experts.0.gate_proj.weight_scale_2", "F32", {1}, f32_one},
+            {"model.layers.0.mlp.experts.0.up_proj.weight_scale_2", "F32", {1}, f32_one},
+            {"model.layers.0.mlp.experts.0.down_proj.weight_scale_2", "F32", {1}, f32_one},
+        };
+        check(write_text(td.dir / "config.json", cfg_moe) && write_shard(td.dir / "model.safetensors", ts),
+              "d11: write bad Nvfp4Split6 slice fixture");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && !es.open(st, err), "d11: bad Nvfp4Split6 nbytes rejected");
+    }
+    // 5. Bad sl->nbytes rejected for Bf16Split3
+    {
+        TempDirGuard td("d11_bf16_bad_nbytes");
+        const size_t mat = 64u * 64u * 2u;
+        std::vector<SyntheticTensor> ts = {
+            {"model.layers.0.mlp.experts.0.gate_proj.weight", "BF16", {64, 64}, std::vector<uint8_t>(mat, 0)},
+            {"model.layers.0.mlp.experts.0.up_proj.weight", "BF16", {64, 64}, std::vector<uint8_t>(mat - 64, 0)},
+            {"model.layers.0.mlp.experts.0.down_proj.weight", "BF16", {64, 64}, std::vector<uint8_t>(mat, 0)},
+        };
+        check(write_text(td.dir / "config.json", cfg_moe) && write_shard(td.dir / "model.safetensors", ts),
+              "d11: write bad Bf16Split3 slice fixture");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && !es.open(st, err), "d11: bad Bf16Split3 nbytes rejected");
+    }
+    // 6. Bad sl->nbytes rejected for Bf16Fused2, while metadata_only Bf16Fused2 still passes
+    {
+        TempDirGuard td("d11_fused2_bad_nbytes");
+        const size_t dn = 64u * 64u * 2u;
+        std::vector<SyntheticTensor> ts = {
+            {"model.layers.0.mlp.experts.gate_up_proj", "BF16", {1, 128, 64}, std::vector<uint8_t>(2u * dn - 64, 0)},
+            {"model.layers.0.mlp.experts.down_proj", "BF16", {1, 64, 64}, std::vector<uint8_t>(dn, 0)},
+        };
+        check(write_text(td.dir / "config.json", cfg_moe) && write_shard(td.dir / "model.safetensors", ts),
+              "d11: write bad Bf16Fused2 fixture");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && !es.open(st, err), "d11: bad Bf16Fused2 nbytes rejected");
+    }
+    {
+        TempDirGuard td("d11_fused2_meta_ok");
+        const std::string idx = "{\"weight_map\":{"
+                                "\"model.layers.0.mlp.experts.gate_up_proj\":\"s.safetensors\","
+                                "\"model.layers.0.mlp.experts.down_proj\":\"s.safetensors\"}}";
+        check(write_text(td.dir / "config.json", cfg_moe) && write_text(td.dir / "model.safetensors.index.json", idx),
+              "d11: write metadata_only Bf16Fused2 fixture");
+        SafetensorsDir st;
+        SafetensorsExpertSource es;
+        std::string err;
+        check(st.open(from_path(td.dir), err) && st.metadata_only() && es.open(st, err),
+              "d11: metadata_only Bf16Fused2 passes with nbytes==0");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -647,6 +766,7 @@ int main(int argc, char** argv) {
     test_fp64_conversions();
     test_fix1b_fp8_hardening();
     test_fix1a_expert_source();
+    test_d11_header_and_slice_bounds();
 
     std::string dump_root;
     for (int i = 1; i + 1 < argc; ++i)

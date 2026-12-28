@@ -14,7 +14,7 @@ Every 1v1 cell follows identical fairness rules so results compare cleanly acros
 - **Identical builds & pack:** Build Stock Basalt (`8799025`) and Project Elysium in separate build trees with matching `-DBASALT_MODELS=all` (Release), compiler, and CUDA toolkit. Mount or share the exact same `.basalt` pack across both engines (never mix quants or re-convert).
 - **Matched-flags arm first:** Always run a matched-flags arm using flags accepted by both engines. Any Elysium-only knob (`--min-expert-slots`, `--max-itl-ms`, `--lossy-cpu-act-quant q8`, or `qwen35`/`qwen35moe` `--lossy-fp4-prefill --lossy-gdn-tc` matched-precision prefill control) runs as a separate, explicitly tagged arm.
 - **Aged-shard NVMe discipline (Class B & C):** Never measure storage spillover on a fresh scratch file; use real packs and drop OS page cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches` on Linux) before cold runs. Record cold load time and `placed` VRAM/RAM/file counts verbatim.
-- **Pinned runtime & purity:** Pin identical `--kv`, `--max-context`, `--max-running 1`, `--vram-reserve-mib`, `--ram-reserve-mib`, `--spec` (`--spec 0` Plain-AR vs. default `--spec` MTP/DFlash/DSpark), and GPU power limits. Confirm `/health` reports `"lossless_certified": true, "active_lossy_flags": []` on every default arm.
+- **Pinned runtime & purity:** Pin identical `--kv`, `--max-context`, `--max-running 1`, `--vram-reserve-mib`, `--ram-reserve-mib`, `--spec` (`--spec 0` Plain-AR vs. default `--spec` MTP/DFlash/DSpark), and GPU power limits. Confirm `/health` reports `"active_lossy_flags": []` on every default arm (and `"lossless_certified": true` on certified native-FP16-KV `qwen35`/`qwen35moe` runs; quantized `--kv` reports `INFO purity=lossy-kv` and upstream `8799025` archs report `INFO purity=unverified-upstream`).
 - **Workloads & repeat floor:**
   - Depth sweep (`4K / 16K / 32K` → `256` tokens, `--prompt-cache 0`, 1 untimed 16-tok warmup + `N = 3` repeats per depth)
   - 3-turn Code/Diff (default `--prompt-cache` ON)
@@ -50,57 +50,57 @@ Models fit in VRAM or VRAM + host RAM with zero expert spillover to SSD:
 
 | ID | Priority | Model / Pack (Local) | Arch & Path Exercised | Mode (`AR` / `Spec`) | `pp 4K / 16K / 32K` | `dec 4K / 16K / 32K` | `itl_p95` | 50 JSON | `AR == Spec` | KLD vs. Stock |
 | :---: | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **A1** | P0 | `Qwen4-35B-A3B` (NVFP4 `.basalt`) | `qwen4exp`, DFlash 2, FP32 GDN, `ExpertTier` | — | — | — | — | — | — | — |
+| **A1** | P0 | `Qwen4-35B-A3B` (NVFP4 `.basalt`) | `qwen4exp`, DFlash 2, FP32 GDN, standalone `adapt()` (`0` `ExpertTier`) | — | — | — | — | — | — | — |
 | **A2** | P0 | `Qwen3.8-27B` (NVFP4 `.basalt`) | `qwen35`, dense 48 GDN + 16 attn, DFlash 2, `TreeWY-SpecLA`, `DualFormSAM`, matched lossy-prefill control | — | — | — | — | — | — | — |
-| **A3** | P0 | `Qwen3.8-Flash-Next` (IQ3_XXS `.basalt`) | `qwen4exp` 512E/L, MTP, `RLS_ExactC_v05`, `kBusShareMin=0` | — | — | — | — | — | — | — |
-| **A3b** | P1 | `Qwen3.8-Flash-Next` (NVFP4 `.basalt`) | `qwen4exp` NVFP4 512E/L, `nvfp4_f32_avx2`, RLS | — | — | — | — | — | — | — |
-| **A4** | P1 | `Mistral-5-Nano` (MXFP4 `.basalt`) | `mistral5`, DeltaProduct + sparse attn + MXFP4 + MTP | — | — | — | — | — | — | — |
-| **A5** | P1 | `Gemma-4-26B-A4B` (NVFP4-F8 `.basalt`) | `gemma4`, SWA + NVFP4 + `ExpertTier` | — | — | — | — | — | — | — |
-| **A6** | P1 | `Hy4-flash` (NVFP4 `.basalt`) | `hy4flash`, DFly2, `--ple-io direct`, `FileReads` causal, RLS | — | — | — | — | — | — | — |
-| **A7** | P1 | `DeepSeek-V4.1-Flash` (STQ `.basalt`) | `deepseek41`, STQ `PAIR1`, DSpark, `--ple-io direct` | — | — | — | — | — | — | — |
+| **A3** | P0 | `Qwen3.8-Flash-Next` (IQ3_XXS `.basalt`) | `qwen4exp` 512E/L, MTP, standalone `adapt()` + E3 Dekker pool | — | — | — | — | — | — | — |
+| **A3b** | P1 | `Qwen3.8-Flash-Next` (NVFP4 `.basalt`) | `qwen4exp` NVFP4 512E/L, `nvfp4_f32_avx2`, standalone `adapt()` | — | — | — | — | — | — | — |
+| **A4** | P1 | `Mistral-5-Nano` (MXFP4 `.basalt`) | `mistral5`, DeltaProduct + sparse attn + MXFP4 + MTP + `ExpertTier` | — | — | — | — | — | — | — |
+| **A5** | P1 | `Gemma-4-26B-A4B` (NVFP4-F8 `.basalt`) | `gemma4`, SWA + NVFP4 + `ExpertTier` + `RLS_ExactC_v05` | — | — | — | — | — | — | — |
+| **A6** | P1 | `Hy4-flash` (NVFP4 `.basalt`) | `hy4flash`, DFly2, `--ple-io direct`, `ExpertTier` (`kBusShareMin=0`) | — | — | — | — | — | — | — |
+| **A7** | P1 | `DeepSeek-V4.1-Flash` (STQ `.basalt`) | `deepseek41`, STQ `PAIR1`, DSpark, `--ple-io direct`, `ExpertTier` (`dcost`) | — | — | — | — | — | — | — |
 | **A8** | P2 | `Inkling-2-Mini` / `Muse-Glimmer` (`.basalt`) | Non-`ExpertTier` regression control | — | — | — | — | — | — | — |
 
 ---
 
 ## 3. Class B — Fat Models (3-Tier VRAM + RAM + NVMe Spillover, 1v1 vs. Stock Basalt)
 
-Run under deliberately tight RAM so `placed file > 0` stresses NVMe reads, eviction policy, and serving guards:
+Run under deliberately tight RAM so `placed file > 0` stresses NVMe reads (`FileReads` on `ExpertTier` adapters; OS `mmap` spillover on `qwen4exp`), eviction policy, and serving guards:
 
 | ID | Priority | Model / Pack (Local) | Spillover Regime | What It Isolates | Stock `dec` | Elysium `dec` | `VRAM / CPU / file %` | Avg NVMe MB/s | Promotions / Dropped |
 | :---: | :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **B1a** | P0 | `Qwen3.8-Flash-Next` (IQ1_S `.basalt`) | 32 GB RAM cap | `qwen4exp` spill, `FileReads` + `io_uring`, `RLS_ExactC_v05` | — | — | — | — | — |
-| **B1b** | P0 | `Qwen3.8-Flash-Next` (NVFP4 `.basalt`) | 64–96 GB RAM | Native NVFP4 spill + `io_uring` `READ_FIXED` + `nvfp4_f32_avx2` | — | — | — | — | — |
-| **B2** | P1 | `Mistral-5-Nano` (MXFP4 `.basalt`) | 32 GB RAM | Non-Qwen MXFP4 spillover | — | — | — | — | — |
-| **B3** | P1 | `ERNIE-5.5-Flash` (MXFP4 `.basalt`) | 64–96 GB RAM | Heavy MXFP4 spill + HCA/MLA-DSA + DSpark | — | — | — | — | — |
-| **B4** | P1 | `DeepSeek-V4.1-Flash` (IQ1_M `.basalt`) | 96–128 GB RAM | Engram + expert NVMe contention + `--min-expert-slots` / `--max-itl-ms` | — | — | — | — | — |
-| **B5** | P2 | `GLM-5.3-Flash` (IQ1_S local `.basalt`) | 64 GB RAM | KDA + sparse-MLA spill | — | — | — | — | — |
+| **B1a** | P0 | `Qwen3.8-Flash-Next` (IQ1_S `.basalt`) | 32 GB RAM cap | `qwen4exp` OS `mmap` spill + standalone `adapt()` + E3 Dekker pool | — | — | — | — | — |
+| **B1b** | P0 | `Qwen3.8-Flash-Next` (NVFP4 `.basalt`) | 64–96 GB RAM | Native NVFP4 OS `mmap` spill + `nvfp4_f32_avx2` + E3 Dekker pool | — | — | — | — | — |
+| **B2** | P1 | `Mistral-5-Nano` (MXFP4 `.basalt`) | 32 GB RAM | Non-Qwen MXFP4 `ExpertTier` / `FileReads` spillover (`dcost` ON) | — | — | — | — | — |
+| **B3** | P1 | `ERNIE-5.5-Flash` (MXFP4 `.basalt`) | 64–96 GB RAM | Heavy MXFP4 `ExpertTier` spill + HCA/MLA-DSA + DSpark | — | — | — | — | — |
+| **B4** | P1 | `DeepSeek-V4.1-Flash` (IQ1_M `.basalt`) | 96–128 GB RAM | Engram + `ExpertTier` NVMe contention + `--min-expert-slots` / `--max-itl-ms` (`dcost` ON) | — | — | — | — | — |
+| **B5** | P2 | `GLM-5.3-Flash` (IQ1_S local `.basalt`) | 64 GB RAM | KDA + sparse-MLA `ExpertTier` spill | — | — | — | — | — |
 
 ---
 
 ## 4. Class C — Windows 11 Local Laptop Suite (`W1` – `W6`)
 
-Executed twice under identical protocol on display-attached Windows 11 (`12 GB` VRAM + hybrid CPU + `32 GB` RAM): **Run C-pre** (post-E2b baseline vs. Stock `8799025`) and **Run C-post** (post-E3 isolating Win11 `HOST_NUMA` gaps, `8P+2×4E` Dekker ring, Win32 `2 MiB` prefill IRP split, NTFS `mapped_elsewhere`, and `[POST-E3]` `--diag-residency-exact`):
+Executed twice under identical protocol on display-attached Windows 11 (`12 GB` VRAM + hybrid CPU + `32 GB` RAM): **Run C-pre** (post-E2b `d7d6638` vs. Stock `8799025`) and **Run C-post** (post-E3 `61160e8` isolating Win11 `HOST_NUMA` gaps, `8P+k×4E` Dekker ring, Win32 `2 MiB` prefill IRP split, NTFS `mapped_elsewhere`, and `qwen35moe`-only `--diag-residency-exact`):
 
 | ID | Priority | Model / Pack (Local) | Regime & Mechanism Isolated | Run C-pre (Post-E2b) | Run C-post (Post-E3) | Notes |
 | :---: | :---: | :--- | :--- | :---: | :---: | :--- |
-| **W1** | P0 | `Qwen4-35B-A3B` (NVFP4 `.basalt`) | 0 expert spill + PLE (`--ple-io direct` vs. `ram`), `kBusShareMin=0`, Win11 commit charge | — | — | — |
+| **W1** | P0 | `Qwen4-35B-A3B` (NVFP4 `.basalt`) | 0 expert spill + PLE (`--ple-io direct` vs. `ram`), E3 `8P+k×4E` Dekker pool, Win11 commit charge | — | — | — |
 | **W2** | P1 | `Qwen4-35B-A3B` (STQ 12 GB `.basalt`) | Integer `q15` AVX2 trellis CPU decode under hybrid cores | — | — | — |
-| **W3** | P0 | `Gemma-4-26B-A4B` (NVFP4-F8 `.basalt`) | Non-Qwen Win11 1v1 + display-GPU `--vram-reserve-mib` repeatability | — | — | — |
-| **W4** | P0 | `Mistral-5-Nano` (MXFP4 `.basalt`) | Medium NVMe spill, `--preload-mode off` vs. `auto`, RLS on laptop NVMe | — | — | Sequential only |
-| **W5** | P0 | `Qwen3.8-Flash-Next` (IQ1_S `.basalt`) | Fat NVMe spill, commit charge / `ram_floor` guard, long-TTFT TDR stability | — | — | Sequential only |
-| **W6** | P0 | Reuses `W1`, `W3`, `W4` | Determinism, KLD, 500-tok soak, `nsys` `cuEventSynchronize == 0`; `[POST-E3]` `--diag-residency-exact` | — | — | — |
+| **W3** | P0 | `Gemma-4-26B-A4B` (NVFP4-F8 `.basalt`) | Non-Qwen Win11 1v1 + `RLS_ExactC_v05` + display-GPU `--vram-reserve-mib` repeatability | — | — | — |
+| **W4** | P0 | `Mistral-5-Nano` (MXFP4 `.basalt`) | Medium `ExpertTier` NVMe spill, `kBusShareMin=0`, E3 `HOST_NUMA` + Dekker pool on laptop NVMe | — | — | Sequential only |
+| **W5** | P0 | `Qwen3.8-Flash-Next` (IQ1_S `.basalt`) | Fat OS `mmap` spill, commit charge / `ram_floor` guard, long-TTFT TDR stability | — | — | Sequential only |
+| **W6** | P0 | Reuses `W1`, `W3`, `W4` (+ `qwen35moe` for `--diag-residency-exact`) | Determinism, KLD, 500-tok soak, `nsys` `cuEventSynchronize == 0`; `--diag-residency-exact` (`qwen35moe` only) | — | — | — |
 
 ---
 
 ## 5. Separate Direct-HF Side-Table (Asymmetric — Never Conflated with Stock Basalt 1v1s)
 
-Stock Basalt (`8799025`) cannot load raw multi-shard HF `.safetensors` checkpoints directly. Direct-HF `0×`-conversion models are tracked separately (for comparison against external engines such as `llama.cpp` or `Magnitude`, never merged into Stock Basalt 1v1 tables):
+Stock Basalt (`8799025`) cannot load raw multi-shard HF `.safetensors` checkpoints directly. Direct-HF `0×`-conversion models are tracked separately (CLI / `basalt-bench --eos-ids` without `grammar` until PR-2 wires `basalt serve`, for comparison against external engines such as `llama.cpp` or `Magnitude`, never merged into Stock Basalt 1v1 tables):
 
-| ID | Checkpoint (HF `.safetensors`) | Arch & Status at `d7d6638` | Capabilities Exercised | Result |
+| ID | Checkpoint (HF `.safetensors`) | Arch & Status at `61160e8` | Capabilities Exercised | Result |
 | :---: | :--- | :--- | :--- | :---: |
-| **S1** | `Qwen3.5-122B-A10B` NVFP4 (`9` shards) | `qwen35moe` (**supported**) | Direct-HF `0×` conversion, multi-shard `io_uring`, Layer-Outer prefill, `CpuMtpDrafter` (`0 B` VRAM), `W6-02b` SSD leaf shedding | — |
-| **S2** | `Qwen3-235B-A22B` NVFP4 | Absent (`qwen3moe` not in `d7d6638`) | Deferred pending adapter support | `N/A` |
-| **S3** | `Qwen3-Coder-480B-A35B` NVFP4 | Absent (`qwen3moe` not in `d7d6638`) | Deferred pending adapter support | `N/A` |
+| **S1** | `Qwen3.5-122B-A10B` NVFP4 (`9` shards) | `qwen35moe` (**supported, CLI/dry-run until PR-2**) | Direct-HF `0×` conversion, multi-shard `io_uring`, Layer-Outer prefill, `CpuMtpDrafter` (`0 B` VRAM), `W6-02b` SSD leaf shedding | — |
+| **S2** | `Qwen3-235B-A22B` NVFP4 | Absent (`qwen3moe` not in `61160e8`) | Deferred pending adapter support | `N/A` |
+| **S3** | `Qwen3-Coder-480B-A35B` NVFP4 | Absent (`qwen3moe` not in `61160e8`) | Deferred pending adapter support | `N/A` |
 
 ---
 
@@ -124,7 +124,7 @@ Additional release-gate anchors:
 
 ## 7. Built-In Harnesses & Reproduction Commands
 
-Available harnesses verified in `main @ d7d6638`:
+Available harnesses verified in `main @ 61160e8`:
 
 - **`bin/basalt-bench`** (`src/program/bench_{main,options,report,sessions}.cpp`, `data/bench/`): decode fixtures `-t conv,struct,prose[,grammar]`, prefill depths `-p LIST`, repetitions `-r N`, `--spec N` (`--spec 0` plain AR), `--seed N`, `-o md|json`, `--hardware`, `--quality FILE [--smoke]`, and `--kld [N] --kld-base FILE [--kld-t T]`.
 - **Verification scripts in `tools/`:** `serve_soak.py`, `ppl_gate.py`, `greedy_identity.py`, `batch_identity.py`, `chunk_window_agreement.py`, `distribution_agreement.py`, `forced_score_agreement.py`, `qwen4_golden.py`, `mistral5_{long,vision}_gate.py`, and `check_benchmarks.py`.
@@ -133,11 +133,14 @@ Available harnesses verified in `main @ d7d6638`:
 # Hardware probe (no model required)
 bin/basalt-bench --hardware
 
-# Companion basalt-bench sweep (default lossless vs --spec 0 baseline)
-bin/basalt-bench --model <PATH_TO_BASALT_OR_HF_SAFETENSORS_DIR> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
-bin/basalt-bench --model <PATH_TO_MODEL> --spec 0 -t conv,struct,prose -r 3 --seed 1 -o json
+# Companion basalt-bench sweep on .basalt packs (default lossless vs --spec 0 baseline)
+bin/basalt-bench --model <PATH_TO_MODEL.basalt> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
+bin/basalt-bench --model <PATH_TO_MODEL.basalt> --spec 0 -t conv,struct,prose -r 3 --seed 1 -o json
 
-# Paired 1v1 server startup (run Stock 8799025 and Elysium separately; verify /health purity)
+# Direct HF .safetensors CLI / basalt-bench sweep (pass --eos-ids and omit grammar until PR-2 lands)
+bin/basalt-bench --model <PATH_TO_HF_SAFETENSORS_DIR> --eos-ids 248044,248046 -t conv,struct,prose -r 3 --seed 1 -o json
+
+# Paired 1v1 server startup (.basalt packs; run Stock 8799025 and Elysium separately; verify /health purity)
 bin/basalt serve <PACK.basalt> --port 18082 --kv <fp16|int8|fp8> --max-context 36864 --max-running 1 --spec 0 --prompt-cache 0 --grammar on --reproducible
 curl -sS http://127.0.0.1:18082/health
 

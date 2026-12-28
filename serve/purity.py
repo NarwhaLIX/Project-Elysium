@@ -24,7 +24,7 @@ def parse_lossy_flags(raw: Any) -> list[str]:
 
 
 def purity_fields(shown: Any) -> dict[str, Any]:
-    """Return fail-closed lossless_certified + active_lossy_flags from engine INFO lossy=..."""
+    """Return fail-closed lossless_certified + active_lossy_flags from engine INFO lossy=... and purity=..."""
     if shown is None:
         return {"lossless_certified": False, "active_lossy_flags": []}
     engine = getattr(shown, "engine", None)
@@ -33,11 +33,47 @@ def purity_fields(shown: Any) -> dict[str, Any]:
     raw = info_dict.get("lossy") if "lossy" in info_dict else None
     flags = parse_lossy_flags(raw)
     explicit_clean = isinstance(raw, str) and raw.strip().lower() in _CLEAN_SENTINELS
+    raw_purity = info_dict.get("purity")
+    purity_tier = raw_purity.strip().lower() if isinstance(raw_purity, str) else ""
     loaded_fn = getattr(shown, "loaded", None)
     is_loaded = bool(loaded_fn()) if callable(loaded_fn) else bool(loaded_fn)
     is_loading = bool(getattr(shown, "loading", False))
-    # Strictly fail-closed: certified ONLY when loaded, not loading, explicit clean sentinel reported, and no active flags.
-    certified = is_loaded and not is_loading and explicit_clean and len(flags) == 0
+    # Strictly fail-closed: certified ONLY when loaded, not loading, explicit clean sentinel reported,
+    # no active lossy flags, AND explicit INFO purity=certified.
+    certified = is_loaded and not is_loading and explicit_clean and len(flags) == 0 and purity_tier == "certified"
+    return {"lossless_certified": certified, "active_lossy_flags": flags}
+
+
+def _collect_purity_targets(router: Any, shown: Any) -> list[Any]:
+    """Deduplicated union of shown, router.loaded_models(), and any pooled replicas (gpu-mode pool)."""
+    seeds: list[Any] = []
+    if shown is not None:
+        seeds.append(shown)
+    loaded_fn = getattr(router, "loaded_models", None)
+    if callable(loaded_fn):
+        for svc in (loaded_fn() or ()):
+            if svc is not None:
+                seeds.append(svc)
+    replicas_fn = getattr(router, "replicas_for", None)
+    targets: list[Any] = []
+    seen: set[int] = set()
+    for svc in seeds:
+        group = (replicas_fn(svc) or (svc,)) if callable(replicas_fn) else (svc,)
+        for item in group:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                targets.append(item)
+    return targets
+
+
+def aggregate_purity(router: Any, shown: Any, swap: Any) -> dict[str, Any]:
+    """Aggregate purity across shown, every loaded model, and every pooled replica; fail closed during swaps."""
+    targets = _collect_purity_targets(router, shown)
+    if not targets:
+        return {"lossless_certified": False, "active_lossy_flags": []}
+    results = [purity_fields(t) for t in targets]
+    flags = sorted({f for r in results for f in r["active_lossy_flags"]})
+    certified = swap is None and all(r["lossless_certified"] for r in results) and len(flags) == 0
     return {"lossless_certified": certified, "active_lossy_flags": flags}
 
 
@@ -55,7 +91,8 @@ def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, d
         return 503, body, {"Retry-After": str(retry_after_s)}
     shown = router.shown()
     load = shown.load_progress()
-    purity = purity_fields(shown)
+    swap = router.swap_status()
+    purity = aggregate_purity(router, shown, swap)
     body = {
         "status": "ok",
         "max_context": shown.engine.max_context,
@@ -66,7 +103,7 @@ def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, d
         "loading": shown.loading,
         "service": "basalt",
         "percent": load.get("percent") if load else None,
-        "swap": router.swap_status(),
+        "swap": swap,
         **purity,
         **router.extra_fields(),
     }

@@ -100,6 +100,20 @@ int SessionRuntime::init_before_input() {
         }
         if (!sv->empty()) script_vocab = std::move(sv);
     }
+    if (o.max_itl_ms > 0.0) {
+        const basalt::model::ModelSession& s = session();
+        const int probe_slots = std::min(o.batch, 2), b = s.batch_rows();
+        const bool dcost_calibrates =
+            !o.reproducible && o.batch > 1 && s.max_window() > 1 && !s.split_pipeline_capable() &&
+            !(b > 0 && s.round_rows(probe_slots) > b) &&
+            (s.full_draft_windows(probe_slots) ? draft_cost_enabled()
+                                               : (s.measured_rounds() && s.routed_experts().first > 0));
+        if (!dcost_calibrates)
+            basalt::log::warn("basalt serve",
+                              "--max-itl-ms %.2f will not activate in this configuration (needs batched serving with "
+                              "--max-running > 1, !reproducible, speculative drafting, and a calibrated round cost model)",
+                              o.max_itl_ms);
+    }
     return 0;
 }
 

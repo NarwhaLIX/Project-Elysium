@@ -123,7 +123,7 @@ bool read_weight_block_size(const Json& root, const Json& tc, int& wb_r, int& wb
     wb_c = (int) cj.u;
     return true;
 }
-bool scan_st_header(const char* p, const char* e, int shard_idx, uint64_t data_base,
+bool scan_st_header(const char* p, const char* e, int shard_idx, uint64_t data_base, uint64_t shard_size,
                     RawTensorIndex& out, std::string& err) {
     auto ws = [&]() { while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; };
     auto str = [&](std::string_view& sv) -> bool {
@@ -134,7 +134,13 @@ bool scan_st_header(const char* p, const char* e, int shard_idx, uint64_t data_b
     };
     auto u64 = [&](uint64_t& v) -> bool {
         ws(); if (p >= e || *p < '0' || *p > '9') return false;
-        v = 0; while (p < e && *p >= '0' && *p <= '9') v = v * 10 + (uint64_t) (*p++ - '0'); return true;
+        v = 0;
+        while (p < e && *p >= '0' && *p <= '9') {
+            const uint64_t d = (uint64_t) (*p++ - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ull) { err = "integer overflow"; return false; }
+            v = v * 10ull + d;
+        }
+        return true;
     };
     auto skip_val = [&](auto&& self) -> void {
         ws(); if (p >= e) return;
@@ -174,6 +180,10 @@ bool scan_st_header(const char* p, const char* e, int shard_idx, uint64_t data_b
                 ws(); if (p < e && *p == ',') ++p;
             }
             if (b1 < b0) { err = "bad data_offsets"; return false; }
+            if (shard_idx >= 0 && (data_base > shard_size || b0 > std::numeric_limits<uint64_t>::max() - data_base ||
+                                   b1 > shard_size - data_base)) {
+                err = "data_offsets exceed shard size"; return false;
+            }
             st.data_offset = data_base + b0; st.nbytes = b1 - b0; out.emplace(name, std::move(st));
         }
         ws(); if (p < e && *p == ',') ++p;
@@ -300,12 +310,14 @@ bool SafetensorsDir::scan_shards(std::string& err) {
         if (sz > 0 && !f.read(txt->data(), sz)) { err = root_ + ": failed to read index"; return false; }
         metadata_only_ = true; raw_tensors_.reserve(163840);
         header_bufs_.push_back(std::move(txt)); const std::string& tb = *header_bufs_.back();
-        if (!scan_st_header(tb.data(), tb.data() + tb.size(), -1, 0, raw_tensors_, err) || raw_tensors_.size() == 0) { raw_tensors_.clear(); if (err.empty()) err = root_ + ": empty weight_map"; return false; }
+        if (!scan_st_header(tb.data(), tb.data() + tb.size(), -1, 0, 0, raw_tensors_, err) || raw_tensors_.size() == 0) { raw_tensors_.clear(); if (err.empty()) err = root_ + ": empty weight_map"; return false; }
         return true;
     }
     raw_tensors_.reserve(163840);
     for (const fs::path& sp : candidates) {
         const int idx = (int) shard_paths_.size(); const std::string sp_str = path_utf8(sp); shard_paths_.push_back(sp_str);
+        uint64_t shard_size = 0;
+        if (!platform::file_size(sp_str, shard_size)) { err = "cannot stat shard " + sp_str; return false; }
         const int fd = platform::open_fd_utf8(sp_str); if (fd < 0) { err = "cannot open shard " + sp_str; return false; }
         uint64_t hlen = 0; const bool ok_len = platform::pread_all(fd, &hlen, 8, 0) && hlen > 0 && hlen <= (256ull << 20);
         auto hbuf = std::make_unique<std::string>(ok_len ? (size_t) hlen : 0, '\0');
@@ -313,7 +325,7 @@ bool SafetensorsDir::scan_shards(std::string& err) {
         platform::close_fd(fd);
         if (!ok) { err = sp_str + ": invalid or truncated safetensors header"; return false; }
         header_bufs_.push_back(std::move(hbuf)); const std::string& hb = *header_bufs_.back();
-        if (!scan_st_header(hb.data(), hb.data() + hb.size(), idx, 8 + hlen, raw_tensors_, err)) { raw_tensors_.clear(); err = sp_str + ": " + err; return false; }
+        if (!scan_st_header(hb.data(), hb.data() + hb.size(), idx, 8 + hlen, shard_size, raw_tensors_, err)) { raw_tensors_.clear(); err = sp_str + ": " + err; return false; }
     }
     return true;
 }

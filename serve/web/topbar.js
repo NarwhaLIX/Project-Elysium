@@ -252,10 +252,15 @@ const BTBar = (function () {
     const text = typeof raw === "string" ? raw.trim() : "";
     const explicitClean = /^(none|0|false|off)$/i.test(text);
     const flags = text ? text.split(/[,;\s]+/).map(s => s.trim()).filter(s => s && !/^(none|0|false|off)$/i.test(s)) : [];
-    if (explicitClean && flags.length === 0) return "";
+    const tier = typeof M.engine.purity === "string" ? M.engine.purity.trim().toLowerCase() : "";
+    if (explicitClean && flags.length === 0 && tier === "certified") return "";
+    const lossyKv = flags.length === 0 && tier === "lossy-kv";
     const cls = flags.length ? "purity-badge bad" : "purity-badge warn";
-    const label = flags.length ? `LOSSY: ${flags.join(", ")}` : "UNVERIFIED PURITY";
-    const tip = flags.length ? `Lossless purity disabled (active lossy flags: ${flags.join(", ")})` : "Lossless purity unverified (engine has not reported INFO lossy=none)";
+    const label = flags.length ? `LOSSY: ${flags.join(", ")}` : lossyKv ? "LOSSY KV" : "UNVERIFIED PURITY";
+    const tip = flags.length ? `Lossless purity disabled (active lossy flags: ${flags.join(", ")})`
+      : lossyKv ? "Lossless purity disabled (quantized KV cache active; INFO purity=lossy-kv)"
+      : tier === "unverified-upstream" ? "Lossless purity unverified (upstream model architecture; INFO purity=unverified-upstream)"
+      : "Lossless purity unverified (engine has not reported INFO purity=certified)";
     return `<span class="${cls}" role="status" title="${esc(tip)}">${esc(label)}</span>`;
   }
   function markup() {

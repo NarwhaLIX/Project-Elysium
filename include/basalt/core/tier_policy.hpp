@@ -574,6 +574,17 @@ inline bool coupled_imc_all_cpu_gate(double alpha, int max_m_e, int m_star) {
     return alpha > 1.0 && max_m_e < m_star;
 }
 
+/// Applies symmetric upper-bound (1-in-32) and lower-bound (1-in-64) bus-share re-probe overrides so neither extreme
+/// (`left >= np` nor `bus_share == 0.0f`) permanently freezes finish_cpu() learning when `!imc_off && nf == 0 && np >= 2`.
+template <class NextTick>
+inline int adaptive_bus_reprobe(int left, int np, int nf, bool imc_off, NextTick&& next_tick) {
+    if (nf == 0 && np >= 2) {
+        if (left >= np && (next_tick() & 31u) == 0u) return np - 1;
+        if (!imc_off && left == 0 && (next_tick() & 63u) == 0u) return 1;
+    }
+    return left;
+}
+
 /// Exact coupled-IMC H2D bus-share polytope cap (`B_cpu_eff = B_imc - alpha * B_h2d`), clamped to [0.0f, 0.85f].
 inline float coupled_imc_bus_cap(double alpha, double b_imc, double b_h2d) {
     if (!(b_imc > 0.0) || !(b_h2d > 0.0) || !(alpha >= 0.0)) return 0.0f;

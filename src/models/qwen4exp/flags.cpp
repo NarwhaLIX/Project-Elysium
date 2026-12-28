@@ -184,6 +184,19 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
+    auto push_lossy_once = [&](const char* flag, const char* desc) {
+        if (std::none_of(o.lossy.begin(), o.lossy.end(),
+                         [&](const program::CommonOptions::LossyFlag& f) { return f.flag == flag; }))
+            o.lossy.push_back({flag, desc});
+    };
+    if (!o.cvec_files.empty()) {
+        const bool scaled = std::any_of(o.cvec_files.begin(), o.cvec_files.end(),
+                                        [](const auto& cv) { return cv.second != 1.0f; });
+        push_lossy_once(scaled ? "--control-vector-scaled" : "--control-vector",
+                        "control vector on residual stream changes the model's output");
+    }
+    if (basalt::core::diagnostics().zero_doorbell)
+        push_lossy_once("--force-zero-doorbell", "--force-zero-doorbell drops non-VRAM routed experts (output is wrong)");
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }
 

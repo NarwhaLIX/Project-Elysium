@@ -277,6 +277,8 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
         kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
         if (L.experts_type == kTypeNvfp4Split) {
+            if (static std::atomic<bool> warned{false}; m.o.lossy_fp4_prefill && !warned.exchange(true, std::memory_order_relaxed))
+                basalt::log::warn("basalt elysium", "--lossy-fp4-prefill ignored on NVFP4_SPLIT routed experts; lossless Ozaki-S3 stays active");
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
             const bool small_m = n <= 8;
             fp4::ozaki_plan_blocks(ms.bounds, E, ms.blk_off, small_m, s);

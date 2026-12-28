@@ -46,6 +46,30 @@ void test_ddr5_all_cpu_bus_floor() {
     for (uint32_t i = 0; i < kBusShareFastObs; ++i) share = update_bus_share(share, /*bus_busy=*/true, i);
     CHECK(share == 0.0f);
     CHECK(adaptive_bus_count(8, 0, share) == 0);
+
+    // D-04: lower-bound 1-in-64 re-probe breaks the bus_share == 0.0f absorbing latch when !imc_off && nf == 0 && np >= 2.
+    uint32_t tick = 0;
+    int lower_probes = 0;
+    for (int i = 0; i < 128; ++i) {
+        const int left = adaptive_bus_reprobe(0, 4, 0, /*imc_off=*/false, [&] { return tick++; });
+        if (i == 0 || i == 64) CHECK(left == 1);
+        else CHECK(left == 0);
+        lower_probes += (left == 1);
+    }
+    CHECK(lower_probes == 2);
+    CHECK(update_bus_share(share, /*bus_busy=*/false, kBusShareFastObs) > 0.0f);
+
+    // Lower-bound re-probe stays off when imc_off, nf > 0, or np < 2; upper-bound 1-in-32 still probes np - 1.
+    uint32_t noop_tick = 0;
+    for (int i = 0; i < 128; ++i) {
+        CHECK(adaptive_bus_reprobe(0, 4, 0, /*imc_off=*/true, [&] { return noop_tick++; }) == 0);
+        CHECK(adaptive_bus_reprobe(0, 4, 1, /*imc_off=*/false, [&] { return noop_tick++; }) == 0);
+        CHECK(adaptive_bus_reprobe(0, 1, 0, /*imc_off=*/false, [&] { return noop_tick++; }) == 0);
+    }
+    CHECK(noop_tick == 0u);
+    uint32_t hi_tick = 0;
+    CHECK(adaptive_bus_reprobe(4, 4, 0, /*imc_off=*/false, [&] { return hi_tick++; }) == 3);
+    CHECK(adaptive_bus_reprobe(4, 4, 0, /*imc_off=*/false, [&] { return hi_tick++; }) == 4);
 }
 
 void test_coupled_imc_helpers() {
@@ -173,6 +197,28 @@ void test_cli_flags() {
         basalt::program::CommonOptions o;
         const auto code = parse({"--min-expert-slots", "12x"}, o);
         CHECK(code.has_value() && *code == 2);
+    }
+    {
+        basalt::program::CommonOptions o;
+        CHECK(!parse({"--script-filter", "off"}, o).has_value());
+        CHECK(o.script_filter == basalt::program::CommonOptions::ScriptFilter::off && o.lossy.empty());
+    }
+    {
+        basalt::program::CommonOptions o;
+        CHECK(!parse({"--script-filter", "auto"}, o).has_value());
+        CHECK(o.script_filter == basalt::program::CommonOptions::ScriptFilter::auto_mode);
+        CHECK(o.lossy.size() == 1 && o.lossy[0].flag == "--script-filter");
+    }
+    {
+        basalt::program::CommonOptions o;
+        CHECK(!parse({"--script-filter", "ban-cjk", "--script-filter", "ban-latin"}, o).has_value());
+        CHECK(o.script_filter == basalt::program::CommonOptions::ScriptFilter::ban_latin);
+        CHECK(o.lossy.size() == 1 && o.lossy[0].flag == "--script-filter");
+    }
+    {
+        basalt::program::CommonOptions o;
+        CHECK(!parse({"--script-filter", "auto", "--script-filter", "off"}, o).has_value());
+        CHECK(o.script_filter == basalt::program::CommonOptions::ScriptFilter::off && o.lossy.empty());
     }
 }
 

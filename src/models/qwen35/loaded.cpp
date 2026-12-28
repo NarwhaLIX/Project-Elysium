@@ -661,7 +661,7 @@ bool Loaded::plan_experts(const GgufFile& gg, const std::string& path, const den
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
     const bool want_res = free_b >= need_res && req.diag_tier_vram < 0 && req.diag_tier_ram < 0 && req.expert_cache <= 0 &&
-                          req.resident_budget == 0 && req.gpus.cards.size() <= 1 && req.preload_mode == program::PreloadMode::Auto;
+                          req.resident_budget == 0 && req.gpus.cards.size() <= 1 && req.preload_mode != program::PreloadMode::Off;
     if (want_res) {
         if (cudaMalloc((void**) &experts_dev_, total) != cudaSuccess) {
             (void) cudaGetLastError(); err = "qwen35moe: out of device memory for experts"; return false;

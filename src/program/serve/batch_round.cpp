@@ -27,6 +27,7 @@ static bool draft_cost_on() {
     }();
     return on;
 }
+bool draft_cost_enabled() { return draft_cost_on(); }
 
 namespace {
 

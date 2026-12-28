@@ -40,7 +40,7 @@ docker build -t project-elysium --build-arg BASALT_MODELS=all .
 
 Key CMake options: `BASALT_MODELS` (`all`), `BUILD_TESTING` (`OFF`), `BASALT_BUILD_BENCH` (`OFF`), `WERROR` (`OFF`), `PEER_ADA` (`OFF`), `PEER_AMPERE` (`OFF`), `BASALT_NVTX` (`ON`), `BASALT_PYTHON_ENV`, `BASALT_BOLT`.
 
-The Linux GCC 13 `-Werror` and `moe_tile.cu` reverse-link CI fixes (`6f9e967`) are included on `main @ d7d6638`; see [What We Did](what-we-did.md).
+The Stage E3 Windows WDDM/Dekker/IRP/exact changes and Linux GCC 13 fixes (`6f9e967`, `61160e8`) are included on `main @ 61160e8`; see [What We Did](what-we-did.md).
 
 ## Executables (`cmake/programs.cmake`)
 
@@ -49,19 +49,20 @@ The Linux GCC 13 `-Werror` and `moe_tile.cu` reverse-link CI fixes (`6f9e967`) a
 - `bin/basalt-vision` — optional image/video encoder sidecar (`tools/vision/`).
 - `bin/basalt-device` — device utility (dependency of `basalt-bench`).
 
-## Elysium-Added CLI Flags (`7` Flags in `data/flags.toml`)
+## Elysium-Added CLI Flags (`8` Flags in `data/flags.toml`)
 
 | Flag | Values / Default | Models | Behavior |
 | :--- | :--- | :--- | :--- |
-| `--min-expert-slots N` | integer `>= 0`, default `0` (off) | all | `--serve`: defer new batch admissions (`BWAIT`) while active GPU expert slots across cards `< N`. |
-| `--max-itl-ms MS` | `f64 >= 0`, default `0.0` (off) | all | `--serve`: defer new batch admissions (`BWAIT`) when calibrated next-round decode latency prediction `> MS`. |
-| `--preload-mode MODE` | `auto\|on\|off`, default `auto` | all | RAM expert tier preload policy (`auto` eagerly preloads RAM-homed experts when all MoE layers fit in VRAM+RAM with `>= 2 GiB` headroom; `on` always preloads; `off` defers to demand reads). |
-| `--lossy-fp8-prefill` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy W8A8 FP8 activation quantization during prompt prefill (changes output; emits warning + `INFO lossy=`). |
-| `--lossy-fp4-prefill` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy `S=1`/`S=2` FP4 activation quantization during prompt prefill (changes output; emits warning + `INFO lossy=`). |
-| `--lossy-gdn-tc` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy TF32/BF16 tensor-core GDN prefill recurrence (changes output; emits warning + `INFO lossy=`). |
-| `--lossy-cpu-act-quant MODE` | `f32\|q8`, default `f32` | all | CPU activation quantization for NVFP4 experts (`f32` lossless default; `q8` opt-in lossy Q8 with per-token outlier bypass). |
+| `--min-expert-slots N` | integer `>= 0`, default `0` (off) | all | `--serve`: defer new batch admissions (`BWAIT`) while active GPU expert slots across cards `< N` (requires `batch_running() && !reproducible`). |
+| `--max-itl-ms MS` | `f64 >= 0`, default `0.0` (off) | all | `--serve`: defer new batch admissions (`BWAIT`) when calibrated next-round decode latency prediction `> MS` (requires `batch_running() && !reproducible`; calibrates `dcost` by default on `deepseek41` and `mistral5`; warns on startup when inactive). |
+| `--preload-mode MODE` | `auto\|on\|off`, default `auto` | `qwen35moe` | RAM expert tier preload policy (`auto` eagerly preloads RAM-homed experts when all MoE layers fit in VRAM+RAM with `>= 2 GiB` headroom; `on` always preloads while preserving 100%-VRAM fit; `off` defers to demand reads). |
+| `--diag-residency-exact` | switch, default off (`by_hand = true`) | `qwen35moe` | Opt-in `0-ULP` GPU↔CPU NVFP4 decode expert reduction (`expert_f32_repro.cu` + FP64-exact CPU SwiGLU; `0 B` VRAM when off, leaves `INFO lossy=none`). |
+| `--lossy-fp8-prefill` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy W8A8 FP8 activation quantization during prompt prefill (changes output; emits warning + `INFO lossy=` + `INFO purity=lossy`). |
+| `--lossy-fp4-prefill` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy `S=1`/`S=2` FP4 activation quantization during prompt prefill on `.basalt` resident `Type-40` (emits one-time no-op warning on `Type-47` / offloaded prefill; sets `INFO lossy=` + `INFO purity=lossy`). |
+| `--lossy-gdn-tc` | switch, default off | `qwen35`, `qwen35moe` | Opt-in lossy TF32/BF16 tensor-core GDN prefill recurrence (changes output; emits warning + `INFO lossy=` + `INFO purity=lossy`). |
+| `--lossy-cpu-act-quant MODE` | `f32\|q8`, default `f32` | `qwen35moe` | CPU activation quantization for NVFP4 experts (`f32` lossless default; `q8` opt-in lossy Q8 with per-token outlier bypass). |
 
-All `lossy-*` flags default OFF and flip `/health`'s `lossless_certified` to `false` when enabled. For all inherited upstream flags, see [Configuration Index](../configuration/index.md).
+All `lossy-*` flags default OFF (and output-altering flags including `--script-filter`, `--control-vector*`, and `--force-zero-doorbell` also populate `INFO lossy=`), flipping `/health`'s `lossless_certified` to `false` when enabled. For all inherited upstream flags, see [Configuration Index](../configuration/index.md).
 
 ## Environment Variables Policy
 
@@ -80,5 +81,5 @@ Enforced mechanically by `tools/check_lossless_purity.py` + `tools/lossless_puri
 
 ## Model Loading Paths: `.safetensors` vs `.basalt`
 
-1. **Direct Hugging Face `.safetensors` (`ModelSourceKind::Safetensors`, Elysium):** Detected by `is_safetensors_path(path)` in `src/core/model_file.cpp`; backed by `SafetensorsDir` + `SafetensorsExpertSource` with zero offline conversion and `VirtualGguf` (`no_mmap=true`). Currently wired for **`qwen35` and `qwen35moe` only** (`NVFP4_SPLIT` routed experts + `BF16` / `F8_E4M3` / `NVFP4_SPLIT` linears + `Bf16Split3`/`Bf16Fused2` zero-VRAM CPU MTP-1L).
-2. **`.basalt` packed model files (`ModelSourceKind::Basalt`, upstream):** Native format across all `11` registered architecture IDs; supports multi-part packs, embedded GGUF metadata, expert profiles (`data/profiles/*.prof`), and `tools/convert/`. See [`.basalt` Model File](../model-file.md).
+1. **Direct Hugging Face `.safetensors` (`ModelSourceKind::Safetensors`, Elysium — CLI / `--gpu-plan` only until PR-2):** Detected by `is_safetensors_path(path)` in `src/core/model_file.cpp`; backed by `SafetensorsDir` + `SafetensorsExpertSource` with zero offline conversion and `VirtualGguf` (`no_mmap=true`). Currently wired for **`qwen35` and `qwen35moe` only** (`NVFP4_SPLIT` routed experts + `BF16` / `F8_E4M3` / `NVFP4_SPLIT` linears + `Bf16Split3`/`Bf16Fused2` zero-VRAM CPU MTP-1L). Use `bin/basalt --model <DIR> --tokens ...`, `bin/basalt --gpu-plan --model <DIR>`, or `bin/basalt-bench --model <DIR> --eos-ids <IDS>` (omitting `grammar`); `bin/basalt serve` and `bin/basalt doctor` require `.basalt` packs until PR-2 synthesizes `tokenizer/*` sections and enables directory preflight.
+2. **`.basalt` packed model files (`ModelSourceKind::Basalt`, upstream):** Native format across all `11` registered architecture IDs for both CLI and `basalt serve` / `basalt doctor`; supports multi-part packs, embedded GGUF metadata, expert profiles (`data/profiles/*.prof`), and `tools/convert/`. See [`.basalt` Model File](../model-file.md).

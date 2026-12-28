@@ -569,10 +569,18 @@ int Runtime::announce() {
         std::printf("INFO commit=%s%s%s%s\n", BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "",
                     l3.empty() ? "" : " cpu_l3=", l3.c_str());
     }
-    {   // always emit INFO lossy=... (lossy=none when strictly lossless) so /health purity is fail-closed
+    {   // always emit INFO lossy=... (lossy=none when no output-altering CLI flag is active) plus a separate INFO purity=...
+        // so basalt-bench --community keeps working while /health never falsely certifies quantized KV or unverified upstream archs.
         std::string flags;
         for (const auto& f : o.lossy) flags += (flags.empty() ? "" : ",") + f.flag;
         std::printf("INFO lossy=%s\n", flags.empty() ? "none" : flags.c_str());
+        const bool certified_arch = (o.arch == "qwen35" || o.arch == "qwen35moe");
+        const bool native_fp16_kv = o.kv.empty() || o.kv == "fp16";
+        const char* purity = !o.lossy.empty() ? "lossy"
+                           : !certified_arch  ? "unverified-upstream"
+                           : native_fp16_kv   ? "certified"
+                                              : "lossy-kv";
+        std::printf("INFO purity=%s\n", purity);
     }
     // a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on a flag nobody
     // will raise - end the engine with where it was, so the server starts it again instead of the GPU spinning

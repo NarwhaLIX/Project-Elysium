@@ -145,6 +145,8 @@ bool ensure_chunk_stage_fallback(Model& m, uint64_t blob_aligned, std::string& e
 void moe_apply_tier_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T,
                           cudaStream_t s, cudaEvent_t shared_ready) {
     namespace fp4 = prefill::fp4;
+    if (static std::atomic<bool> warned{false}; m.o.lossy_fp4_prefill && !warned.exchange(true, std::memory_order_relaxed))
+        basalt::log::warn("basalt elysium", "--lossy-fp4-prefill ignored on offloaded routed experts; lossless prefill path stays active");
     const Geometry& g = m.g;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const uint64_t blob_b = kernels::moe::blob_bytes(L.experts_type, H, F), blob_aligned = align256(blob_b);
@@ -384,6 +386,7 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
     core::LayerOuterStats stats{};
     const bool ok = core::run_layer_outer_prefill(cfg, cb, &stats, err);
     m.last_prefill_spilled = stats.spilled_to_host;
+    if (!ok && alias.active()) (void) cudaStreamSynchronize(s);
     std::string rel_err;
     const bool released = alias.release(rel_err, /*restore=*/true);
     if (!ok) return false;

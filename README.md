@@ -15,43 +15,45 @@
 
 ## What We Changed
 
-Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Snapshot: `main @ d7d6638` (Stages E0–E2b).
+Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Core snapshot: `main @ 61160e8` (Stages E0–E3 Core complete).
 
 > [!IMPORTANT]
-> **Load Hugging Face `.safetensors` directly — zero conversion.**
+> **Load Hugging Face `.safetensors` directly — zero conversion (CLI & `--gpu-plan` today; `basalt serve` lands in PR-2).**
 >
-> **Point Project Elysium straight at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) and serve.** No offline `.basalt` repack, no waiting, no second copy on disk. Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`.
+> **Point `bin/basalt` directly at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) with zero offline `.basalt` repack.** Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`. Direct `.safetensors` is currently CLI/dry-run-only (`bin/basalt --model <DIR> --tokens ...`, `bin/basalt --gpu-plan --model <DIR>`, or `bin/basalt-bench --model <DIR> --eos-ids <IDS>` without `grammar`); `bin/basalt serve` and `bin/basalt doctor` use `.basalt` packs until PR-2 lands.
 
 - **Exact-by-default Blackwell math**
-  - **Ozaki-FP4 (`S=3`)** (`qwen35moe`): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`.
-  - **Pure-FP32 GDN prefill** (`qwen35*`, transitive `qwen4exp`): replaces BF16/TF32 tensor-core GDN recurrence with exact IEEE-`expf` FP32 `L^-1` WY-64 kernels.
-  - **Lossless FP32 AVX2 NVFP4 CPU kernels** (`ExpertTier` NVFP4 paths): constexpr LUTs, zero EVEX, FP32 activations by default (`--lossy-cpu-act-quant q8` opt-in).
+  - **Ozaki-FP4 (`S=3`)** (`qwen35moe` HF `.safetensors` `Type-47` only): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`. (`.basalt` `qwen35moe` `Type-40` uses W4A16 prefill.)
+  - **Pure-FP32 GDN prefill** (`qwen35`, `qwen35moe`; transitive on `qwen4exp`): replaces BF16/TF32 tensor-core GDN recurrence with exact IEEE-`expf` FP32 `L^-1` WY-64 kernels.
+  - **Lossless FP32 AVX2 NVFP4 CPU kernels** (`qwen35moe` & shared NVFP4 CPU expert paths): constexpr LUTs, zero EVEX, FP32 activations by default (`--lossy-cpu-act-quant q8` opt-in on `qwen35moe`).
+  - **Opt-in `0-ULP` GPU↔CPU residency invariance** (`qwen35moe`, `--diag-residency-exact`): routes GPU NVFP4 decode experts through matched Block-16/32 IEEE-`fmaf` FP32 reduction (`expert_f32_repro.cu`, `0 B` VRAM when OFF) paired with FP64-exact CPU SwiGLU.
 - **Lossless speculative decoding & exact sampling**
-  - **Single-pass `TreeWY-SpecLA` GDN commit** (`qwen35*`): reads and writes the recurrent GDN state `S` **once** along any accepted tree path (up to 32 tokens) using IEEE `expf` only — CUDA-graph capturable.
-  - **Position-keyed FP64 `Gumbel-FGS`** (all `--serve` models): cancellation-safe `-log(-log1p(-om_u))` Gumbel-Max keyed on `(seed, seq_pos, vocab_id)` so non-greedy tokens match across AR, draft window length, and batch size.
+  - **Single-pass `TreeWY-SpecLA` GDN commit** (`qwen35` & `qwen35moe` only): reads and writes the recurrent GDN state `S` **once** along any accepted tree path (up to 32 tokens) using IEEE `expf` only — CUDA-graph capturable. (`qwen4exp` uses sequential GDN commit; `mistral5` uses DeltaProduct; `glm5next` uses KDA `max_window <= 2`; `museglimmer` is pure-attention `DraftTree`.)
+  - **Position-keyed FP64 `Gumbel-FGS`** (`--serve` models, opt-in by explicit `seed` on non-greedy requests): cancellation-safe `-log(-log1p(-om_u))` Gumbel-Max keyed on `(seed, seq_pos, vocab_id)` so non-greedy tokens match across AR, draft window length, and batch size (unseeded runs use `D_TV = 0` rejection sampling).
   - **Unitary grammar `forced_mask` & `DualFormSAM` pinning** (all `--serve` models): flags popcount-1 non-EOS grammar-forced draft tokens and freezes prompt suffix indexes (`freeze_prompt()`) so multi-turn agent loops keep context unevictable.
-- **3-tier MoE offloading (VRAM + RAM + NVMe)**
+- **3-tier MoE offloading (VRAM + RAM + NVMe) & Stage E3 Windows runtime**
   - **`Layer-Outer` prefill** (`qwen35moe`): flips prefill to stream each layer once over a canonical `τ=256` chunk grid (VRAM ping-pong tape, spilling to pinned RAM past `512 MiB`).
-  - **Zero-remap `ComputeBufferAlias`**: lends idle `ExpertTier` cache tail memory (including `homes_.main > 0` via D2H/H2D backup) as temporary scratch without VMM unmap/remap.
-  - **`RLS_ExactC_v05` + Belady Shield** (all 8 `ExpertTier` models): replaces static LRU with per-layer multi-decay online RLS scoring (`0.80` / `0.995`, Joseph-form PSD), `1.10×` admission hysteresis, and a token-clock Belady Shield (`ttl=8`).
-  - **`kBusShareMin=0.0f` AllCPU gate** (all 8 `ExpertTier` models): removes the forced 15% PCIe bus-share floor so bandwidth-starved hosts can route cold misses straight to CPU.
-  - **Coalesced `Loader` & serve guards**: merges spans within `256 KiB` gaps up to `32 MiB`, eagerly preloads RAM with `≥ 2 GiB` headroom (`--preload-mode auto`), and defers admissions (`BWAIT`) under `--min-expert-slots` / `--max-itl-ms`.
+  - **Zero-remap `ComputeBufferAlias`** (`qwen35moe`): lends idle `ExpertTier` cache tail memory (including `homes_.main > 0` via D2H/H2D backup) as temporary scratch without VMM unmap/remap.
+  - **`RLS_ExactC_v05` + Belady Shield**: per-layer multi-decay online RLS scoring (`0.80` / `0.995`, Joseph-form PSD) and `1.10×` admission hysteresis are live on **`qwen35moe` + `gemma4`** (`5` other `ExpertTier` adapters keep `victim_half_life > 0` / `admit_uses = 2` with `rls_active() == false` pending A/B; `qwen4exp` has `0` `ExpertTier` instances and spills via OS `mmap`). Belady Shield (`ttl=8`) runs on solo non-tree non-grammar-mutated `qwen35moe`.
+  - **`kBusShareMin=0.0f` AllCPU gate** (all `7` `ExpertTier` models: `qwen35moe`, `deepseek41`, `ernie55`, `gemma4`, `glm5next`, `hy4flash`, `mistral5`): removes the forced 15% PCIe bus-share floor with a symmetric 1-in-64 lower-bound re-probe so transient contention never permanently latches PCIe off.
+  - **Stage E3 Windows 11 & unified Dekker CPU pool** (all CPU-offload models): Win11 WDDM `HOST_NUMA` 2-gap fix (`total_phys / 2` clamp + pre-`open_base` RAM span pre-allocation), whole-L2 `8P+k×4E` soft CPU-set pinning, unified preemption-immune C++20 Dekker ring `ExpertPool` (`dekker_ring.hpp`), and Win32 prefill-only `2 MiB` balanced IRP split + NTFS `mapped_elsewhere` guard.
+  - **Coalesced `Loader` & serve guards**: merges spans within `256 KiB` gaps up to `32 MiB` (10/10 adapters), eagerly preloads RAM with `≥ 2 GiB` headroom (`--preload-mode auto` on `qwen35moe`), and defers batch admissions (`BWAIT`) under `--min-expert-slots` / `--max-itl-ms` (requires `batch_running() && !reproducible`; `--max-itl-ms` calibrates `dcost` by default on `2/11` archs: `deepseek41`, `mistral5`).
 - **Causal NVMe / `io_uring` & SSD leaf shedding**
-  - **Multi-shard `DirectFile` + `io_uring` fixed buffers**: one shared completion ring across safetensors shards, Linux fixed staging buffers, MDTS read sizing (`1 MiB` on Windows), and portable CUDA host registration.
-  - **Causal `FileReads` (`GuReady -> Ready`)** (`qwen35moe` NVFP4): overlaps `GU` + SwiGLU AVX2 compute while `DN` finishes streaming from NVMe on single-miss reads.
-  - **`W6-02b` SSD leaf shedding + `SpecQuarantineRing`** (`qwen35moe`): peels draft leaves hitting only the SSD tier (never root, forced-grammar ancestors, or VRAM/RAM/peer) and quarantines dropped `tok1+` experts into the Belady Shield (`64`-entry ring).
+  - **Multi-shard `DirectFile` + `io_uring` fixed buffers**: one shared completion ring across safetensors shards, Linux fixed staging buffers, MDTS read sizing (`1 MiB` decode / `2 MiB` prefill balanced IRP on Windows), and portable CUDA host registration.
+  - **Causal `FileReads` (`GuReady -> Ready`)** (`qwen35moe` `NVFP4_SPLIT` single-miss only): overlaps `GU` + SwiGLU AVX2 compute while `DN` finishes streaming from NVMe.
+  - **`W6-02b` SSD leaf shedding + `SpecQuarantineRing`** (solo non-tree non-grammar-mutated `qwen35moe` only, `surv_probs = nullptr`): peels draft leaves hitting only the SSD tier (never root, forced-grammar ancestors, or VRAM/RAM/peer) and quarantines dropped `tok1+` experts into the Belady Shield (`64`-entry ring).
 - **Zero-VRAM host-DDR5 `CpuMtpDrafter`** (`qwen35moe` native BF16 MTP)
   Runs 1-layer MTP entirely on host DDR5 via `ExpertPool` (**0 B VRAM**), keeps a 3-way K/V-only cache across prefill/grafts, and pairs with a lazy AVX2 host `CertifiedQ8LmHead` (`v_hot = 4096`).
-- **Mechanical purity guardrails**
-  Ratcheted CI linters block new `--use_fast_math`, `__expf`, `ELYSIUM_*` env vars, non-`lossy-` flags, and 18 dead-end symbols. Every `--lossy-*` flag defaults **off** and flips `/health` `lossless_certified` to `false` when enabled.
+- **Mechanical purity guardrails & truthful `/health` purity**
+  `tools/lossless_purity.allow` ratchets over upstream `8799025` (`2` `--use_fast_math` CMake files, `51` `__expf` files), blocking new fast-math, `__expf`, `ELYSIUM_*` env vars, non-`lossy-` flags, and 18 dead-end symbols. Every `--lossy-*` flag defaults **off**. Engines emit `INFO lossy=...` and a separate `INFO purity=certified|lossy-kv|unverified-upstream|lossy`: `certified` denotes Elysium's zero-lossy-quantization native-FP16-KV default path on `qwen35`/`qwen35moe` (disclosing `3` frozen upstream `8799025` scalar transcendental sites in `moe_ffn.cu:48,159`, `dense_ops_rows.cuh:483-484`, and `gqa_prompt_common.cuh:32-36`), quantized `--kv` emits `lossy-kv`, and untouched upstream `8799025` archs emit `unverified-upstream`. `/health` aggregates across all loaded/swapping/pooled models (while the web console topbar badge reflects the active shown model).
 
-*Scope note: only `src/models/qwen35/` was modified among the 10 model directories; the other 9 remain upstream `.basalt` adapters inheriting shared `ExpertTier`, FP32 GDN (`qwen4exp`), and `--serve` improvements. Exact symbol status, unwired helpers, and planned Stage E3 Windows items: [architecture-and-moats.md](docs/elysium/architecture-and-moats.md).*
+*Scope note: only `src/models/qwen35/` (plus a 2-line RNG counter fix in `src/models/glm5next/session.cpp` and `lossy` flag reporting in `src/models/qwen4exp/flags.cpp`) has Elysium edits among the 10 model directories; the other adapters remain upstream `.basalt` paths inheriting shared runtime upgrades only where linked. Exact 11-model ground truth, 11 unwired helpers, and verification matrix: [architecture-and-moats.md](docs/elysium/architecture-and-moats.md).*
 
 ---
 
 ## Benchmarks vs. Stock Basalt (`8799025`)
 
-All slots are intentionally empty (`—`) pending cold, reproducible 1v1 runs against unmodified Stock Basalt (`8799025`) on identical `.basalt` packs and pinned flags (`/health` `lossless_certified == true`). Full protocol and fairness gates: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
+All slots are intentionally empty (`—`) pending cold, reproducible 1v1 runs against unmodified Stock Basalt (`8799025`) on identical `.basalt` packs and pinned flags (confirming `/health` `active_lossy_flags == []`, and `lossless_certified == true` on certified native-FP16-KV `qwen35`/`qwen35moe` runs). Full protocol and fairness gates: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
 
 ### Class A — VRAM + RAM (no SSD spill)
 
@@ -71,7 +73,7 @@ All slots are intentionally empty (`—`) pending cold, reproducible 1v1 runs ag
 
 ### Class B — Fat Models (3-tier VRAM + RAM + NVMe spill)
 
-Aged-shard packs run under tight RAM so `placed file > 0` stresses NVMe reads, `RLS_ExactC_v05`, `FileReads`, and admission guards.
+Aged-shard packs run under tight RAM so `placed file > 0` stresses NVMe reads (`FileReads` on `ExpertTier` adapters; OS `mmap` spillover on `qwen4exp`) and admission guards.
 
 | ID | Model / Pack | RAM Cap | Stock `dec` | Elysium `dec` | `VRAM / CPU / file %` | NVMe MB/s | Promoted / Dropped |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -93,7 +95,7 @@ Same protocol run twice sequentially: **C-pre** (post-E2b vs. Stock `8799025`) a
 | **W3** | `Gemma-4-26B-A4B-NVFP4-F8` | Non-Qwen + `--vram-reserve-mib` | — | — | — | — | — |
 | **W4** | `Mistral-5-Nano-MXFP4` | Medium NVMe spill (sequential) | — | — | — | — | — |
 | **W5** | `Qwen3.8-FN-UD-IQ1_S` | Fat NVMe spill + TDR (sequential) | — | — | — | — | — |
-| **W6** | Reuses `W1`, `W3`, `W4` | KLD, 500-tok soak, `nsys` `cuEventSynchronize == 0` | — | — | — | — | — |
+| **W6** | Reuses `W1`, `W3`, `W4` (+ `qwen35moe` for `--diag-residency-exact`) | KLD, 500-tok soak, `nsys` `cuEventSynchronize == 0` | — | — | — | — | — |
 
 ### Long-Horizon Core (`LH-1` – `LH-5`)
 
@@ -152,7 +154,7 @@ bin/basalt doctor                   # Windows PowerShell: .\bin\basalt.exe docto
 
 ### 3. Configure and serve
 
-Create `basalt_config.json` pointing to either a `.basalt` pack or (for `qwen35`/`qwen35moe`) a Hugging Face `.safetensors` directory:
+Create `basalt_config.json` pointing to a `.basalt` pack (direct HF `.safetensors` for `qwen35`/`qwen35moe` is currently CLI/dry-run-only via `bin/basalt --model <DIR> --tokens ...` or `bin/basalt --gpu-plan --model <DIR>`, with `basalt serve` support landing in PR-2):
 
 ```json
 {
@@ -175,7 +177,7 @@ bin/basalt serve --config basalt_config.json
 # Windows: .\bin\basalt.exe serve --config basalt_config.json
 ```
 
-Check `http://127.0.0.1:8080/health` for `"loaded": true` and `"lossless_certified": true`. API docs live at `/docs` and `/redoc`.
+Check `http://127.0.0.1:8080/health` for `"loaded": true` (and `"lossless_certified": true` on certified `qwen35`/`qwen35moe` native-FP16-KV runs; quantized `--kv` reports `INFO purity=lossy-kv` and upstream `8799025` archs report `INFO purity=unverified-upstream`). API docs live at `/docs` and `/redoc`.
 
 ### 4. Send a request
 
@@ -195,49 +197,53 @@ $body = '{"model":"default","messages":[{"role":"user","content":"Reply with the
 python3 tools/check_lossless_purity.py
 python3 tools/check_graveyard_blocklist.py
 bin/basalt-bench --hardware
-bin/basalt-bench --model <MODEL_OR_SAFETENSORS_DIR> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
+bin/basalt-bench --model <MODEL.basalt> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
+# Direct HF .safetensors CLI / dry-run (pass --eos-ids and omit grammar in basalt-bench until PR-2):
+bin/basalt --gpu-plan --model <HF_SAFETENSORS_DIR>
+bin/basalt-bench --model <HF_SAFETENSORS_DIR> --eos-ids 248044,248046 -t conv,struct,prose -r 3 --seed 1 -o json
 ```
 
 ---
 
-## Elysium CLI Flags
+## Elysium CLI Flags (`8` Flags)
 
 | Flag | Default | Scope | What it does |
 | :--- | :---: | :--- | :--- |
-| `--min-expert-slots N` | `0` (off) | all (`--serve`) | Defers new batch admissions while active GPU expert slots `< N`. |
-| `--max-itl-ms MS` | `0.0` (off) | all (`--serve`) | Defers new batch admissions when predicted next-round ITL `> MS`. |
-| `--preload-mode MODE` | `auto` | all | `auto` eagerly preloads RAM when MoE layers fit with `>= 2 GiB` headroom (`on` / `off`). |
+| `--min-expert-slots N` | `0` (off) | all (`--serve`) | Defers new batch admissions (`BWAIT`) while active GPU expert slots `< N` (`batch_running() && !reproducible`). |
+| `--max-itl-ms MS` | `0.0` (off) | all (`--serve`) | Defers new batch admissions when calibrated next-round ITL `> MS` (`batch_running() && !reproducible`; calibrates by default on `deepseek41`, `mistral5`; warns when inactive). |
+| `--preload-mode MODE` | `auto` | `qwen35moe` | `auto` eagerly preloads RAM when MoE layers fit with `>= 2 GiB` headroom (`on` / `off`). |
+| `--diag-residency-exact` | off | `qwen35moe` | Opt-in `0-ULP` GPU↔CPU NVFP4 decode expert reduction (`0 B` VRAM when off). |
 | `--lossy-fp8-prefill` | off | `qwen35*` | Opt-in W8A8 FP8 prefill activations (flips `lossless_certified` to `false`). |
-| `--lossy-fp4-prefill` | off | `qwen35*` | Opt-in `S=1`/`S=2` FP4 prefill activations (flips `lossless_certified` to `false`). |
+| `--lossy-fp4-prefill` | off | `qwen35*` | Opt-in `S=1`/`S=2` FP4 prefill activations on `.basalt` resident `Type-40` (warns and no-ops on `Type-47` / offloaded prefill; flips `lossless_certified` to `false`). |
 | `--lossy-gdn-tc` | off | `qwen35*` | Opt-in TF32/BF16 tensor-core GDN prefill (flips `lossless_certified` to `false`). |
-| `--lossy-cpu-act-quant MODE` | `f32` | all | NVFP4 CPU expert activations (`f32` lossless default; `q8` opt-in lossy). |
+| `--lossy-cpu-act-quant MODE` | `f32` | `qwen35moe` | NVFP4 CPU expert activations (`f32` lossless default; `q8` opt-in lossy). |
 
 ---
 
 ## Models
 
-Supply `.basalt` packs or HF `.safetensors` directories locally. Full per-arch matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
+Supply `.basalt` packs (or HF `.safetensors` directories for `qwen35`/`qwen35moe` CLI/dry-run). Full 11-model matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
 
 | Model | Context | Elysium stack | Input | Format |
 | :--- | :---: | :--- | :--- | :--- |
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (FP32 GDN + `ExpertTier`) | text, image, video | `.basalt` |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (`ExpertTier`) | text, image | `.basalt` |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (safetensors, FP32 GDN, `TreeWY`) | text, image, video | `.basalt` or HF `.safetensors` |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (FP32 GDN + `ExpertTier`) | text, image, video | `.basalt` |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (full Elysium stack) | text, image, video | `.basalt` or HF `.safetensors` |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`ExpertTier`) | text, image | `.basalt` |
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (FP32 GDN, standalone `adapt()` + OS `mmap`) | text, image, video | `.basalt` |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text, image | `.basalt` |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (safetensors CLI, FP32 GDN, `TreeWY`) | text, image, video | `.basalt` or HF `.safetensors` (CLI) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (FP32 GDN, standalone `adapt()` + OS `mmap`) | text, image, video | `.basalt` |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (full Elysium stack + RLS + E3 exact) | text, image, video | `.basalt` or HF `.safetensors` (CLI) |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`ExpertTier`, `kBusShareMin=0`) | text, image | `.basalt` |
 | [Inkling 2 Mini](docs/models/inkling2.md) | 1M | `inkling2` (`--serve` only) | text, image | `.basalt` |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`) | text | `.basalt` |
-| [Gemma 4](docs/models/gemma4.md) | 262K | `gemma4` (`ExpertTier`) | text, image (26B/31B) | `.basalt` |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`) | text, image | `.basalt` |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (`--serve` only) | text, image, video | `.basalt` |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (`ExpertTier`) | text | `.basalt` |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`, `kBusShareMin=0`) | text | `.basalt` |
+| [Gemma 4](docs/models/gemma4.md) | 262K | `gemma4` (`ExpertTier`, `RLS_ExactC_v05`, `kBusShareMin=0`) | text, image (26B/31B) | `.basalt` |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text, image | `.basalt` |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (`--serve` only, `DraftTree`) | text, image, video | `.basalt` |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (`ExpertTier`, `kBusShareMin=0`) | text | `.basalt` |
 
 ---
 
 ## Docs
 
-- **Elysium:** [architecture & moats](docs/elysium/architecture-and-moats.md), [commit log (E0 -> E2b)](docs/elysium/what-we-did.md), [adapters & models](docs/elysium/adapters-and-models.md), [benchmarks](docs/elysium/benchmarks.md), [verification & CI](docs/elysium/verification-and-ci.md), [building & CLI](docs/elysium/building-and-cli.md), [attribution](docs/elysium/attribution.md).
+- **Elysium:** [architecture & moats](docs/elysium/architecture-and-moats.md), [commit log (E0 -> E3)](docs/elysium/what-we-did.md), [adapters & models](docs/elysium/adapters-and-models.md), [benchmarks](docs/elysium/benchmarks.md), [verification & CI](docs/elysium/verification-and-ci.md), [building & CLI](docs/elysium/building-and-cli.md), [attribution](docs/elysium/attribution.md).
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [examples](docs/configuration/examples.md), [API](docs/api.md), [metrics](docs/metrics.md), [sampling](docs/configuration/sampling.md), [platforms](docs/platforms.md), [Arm64](docs/arm64.md).
 - **Develop:** [building](docs/building.md), [`.basalt` format](docs/model-file.md), [adding a model](docs/architecture/adding-a-model.md), [contributing](CONTRIBUTING.md).
 

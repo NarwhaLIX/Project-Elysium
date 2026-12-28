@@ -278,15 +278,32 @@ void test_cli_flags() {
     using basalt::program::PreloadMode;
     using basalt::program::cli::parse_options;
 
-    auto parse = [](std::vector<std::string> words, CommonOptions& o) -> std::optional<int> {
+    struct StubAdapter final : basalt::model::ModelAdapter {
+        const char* name;
+        explicit StubAdapter(const char* n) : name(n) {}
+        const char* arch() const override { return name; }
+        std::string validate(const basalt::GgufFile&) const override { return {}; }
+        basalt::model::ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+        basalt::model::TokenizerSpec tokenizer_spec() const override { return {}; }
+        int max_slots() const override { return 1; }
+        basalt::program::GpuModes gpu_modes() const override { return {1, 1, 1}; }
+        basalt::model::TokenNames token_names() const override { return {}; }
+        PreTokenizer pretokenizer() const override { return {}; }
+        basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    };
+    const StubAdapter qwen35moe("qwen35moe");
+    const StubAdapter gemma4("gemma4");
+
+    auto parse_for = [](std::vector<std::string> words, CommonOptions& o, const basalt::model::ModelAdapter* ad) -> std::optional<int> {
         std::vector<std::string> buf;
         buf.push_back("basalt");
         for (auto& w : words) buf.push_back(std::move(w));
         std::vector<char*> argv;
         argv.reserve(buf.size());
         for (auto& s : buf) argv.push_back(s.data());
-        return parse_options((int) argv.size(), argv.data(), o, nullptr);
+        return parse_options((int) argv.size(), argv.data(), o, ad);
     };
+    auto parse = [&](std::vector<std::string> words, CommonOptions& o) { return parse_for(std::move(words), o, &qwen35moe); };
 
     {
         CommonOptions o;
@@ -332,6 +349,16 @@ void test_cli_flags() {
               "--preload-mode off");
         const auto rc = parse({"--preload-mode", "invalid"}, o);
         check(rc.has_value() && *rc == 2, "invalid --preload-mode rejected");
+    }
+    {
+        CommonOptions o;
+        const auto rc1 = parse_for({"--preload-mode", "off"}, o, &gemma4);
+        const auto rc2 = parse_for({"--lossy-cpu-act-quant", "q8"}, o, &gemma4);
+        const auto rc3 = parse_for({"--preload-mode", "on"}, o, nullptr);
+        const auto rc4 = parse_for({"--lossy-cpu-act-quant", "q8"}, o, nullptr);
+        check(rc1.has_value() && *rc1 == 2 && rc2.has_value() && *rc2 == 2 &&
+                  rc3.has_value() && *rc3 == 2 && rc4.has_value() && *rc4 == 2,
+              "qwen35moe-scoped --preload-mode and --lossy-cpu-act-quant rejected on gemma4/unknown");
     }
     {
         basalt::model::LoadRequest req;
