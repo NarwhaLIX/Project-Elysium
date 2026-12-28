@@ -107,6 +107,13 @@ basalt_embed_manifest(rls_cache_policy_test)
 basalt_cpu_test(NAME rls_cache_policy_test COMMAND rls_cache_policy_test)
 set_tests_properties(rls_cache_policy_test PROPERTIES TIMEOUT 60)
 
+add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
+target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(qwen4exp_tier_rank_test PRIVATE rls_policy warnings)
+basalt_embed_manifest(qwen4exp_tier_rank_test)
+basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+set_tests_properties(qwen4exp_tier_rank_test PROPERTIES TIMEOUT 60)
+
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
   add_executable(layer_outer_prefill_parity tests/dense/layer_outer_prefill_parity.cpp)
   target_include_directories(layer_outer_prefill_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

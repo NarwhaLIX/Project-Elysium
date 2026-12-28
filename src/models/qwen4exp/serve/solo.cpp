@@ -205,6 +205,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    basalt::core::discard_pending_routes(drive.d);
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
@@ -231,17 +232,18 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
+        basalt::core::discard_pending_routes(drive.d);
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
-    if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
+    if (!solo_early_err_.empty()) { basalt::core::discard_pending_routes(drive.d); return {Status::Error, solo_early_err_}; }
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
-    if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) { basalt::core::discard_pending_routes(drive.d); return {Status::Error, "qwen4exp: the logits read failed"}; }
     return {};
 }
 
@@ -250,6 +252,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    solo_commit_usage(keep);
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence

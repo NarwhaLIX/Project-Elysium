@@ -266,7 +266,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
-    if (r.logits != nullptr && !e_.ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (r.logits != nullptr && !e_.ver.copy_logits(r.n_tokens - 1, r.logits)) { e_.batch_commit_usage(nullptr, nullptr, 0); return {Status::Error, "qwen4exp: the logits read failed"}; }
     return {};
 }
 
@@ -278,11 +278,11 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
     const int kc = static_cast<Session*>(sessions[0])->chain_;   // the window's chain: every session of a call ran on one
     Engine::Chain& ch = rt.chain(kc);
     ch.unkept = false;
-    if (n != ch.segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
+    if (n != ch.segs) { rt.batch_commit_usage(nullptr, nullptr, 0); return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"}; }
     int nk[basalt::kernels::kVerifyMaxT] = {};
     for (int i = 0; i < n; ++i) {
         Session& s = *static_cast<Session*>(sessions[i]);
-        if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
+        if (kept[i] < 1 || kept[i] > s.rows_) { rt.batch_commit_usage(nullptr, nullptr, 0); return {Status::Error, "qwen4exp: a kept row count out of range"}; }
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
@@ -297,6 +297,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             for (int e = 0; e < kept[i]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
+    rt.batch_commit_usage(sessions, kept, n);
     std::string err;
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];

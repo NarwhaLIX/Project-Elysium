@@ -479,10 +479,9 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     bool any = false, pen_any = false, exact = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        phase_.apply(sp);
         exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
-
         bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position

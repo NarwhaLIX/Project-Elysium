@@ -585,7 +585,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (early_sample) {   // every ring is served: the picks' launches queue behind the window's tail, before the wait
         progress_at("verify window: queueing the head's sampling", (int64_t) T);
         SamplerParams sp = sampling_;
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
+        phase_.apply(sp);
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
@@ -657,7 +657,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
         SamplerParams sp = sampling_;
-        if (phase_.active()) sp.temperature = phase_.think_temperature;
+        phase_.apply(sp);
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))

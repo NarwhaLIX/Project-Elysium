@@ -3,8 +3,11 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/rls_cache_policy.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include <span>
+#include <utility>
 
 namespace basalt::core {
 
@@ -123,6 +126,9 @@ struct ExpertDispatch {
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
     float usage_weight = 1.0f;   ///< routing count per row for this window
+    struct PendingRoute { int32_t layer, tok_row, expert; };
+    std::vector<PendingRoute> pending_routes;   ///< deferred routes staged until accepted rows are known
+    float pending_weight = 1.0f;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
@@ -155,5 +161,45 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
+
+inline void discard_pending_routes(ExpertDispatch& d) {
+    d.pending_routes.clear();
+    d.pending_weight = 1.0f;
+}
+
+inline void commit_usage_ranges(ExpertDispatch& d, std::span<const std::pair<int, int>> keep_ranges,
+                                RlsCachePolicy* rls = nullptr) {
+    const float w = d.pending_weight;
+    const bool use_rls = rls != nullptr && !rls->empty();
+    int32_t row_e[64];
+    int row_n = 0;
+    int32_t cur_layer = -1, cur_row = -1;
+    const auto flush_row = [&]() {
+        if (use_rls && row_n > 0) rls->update_layer(cur_layer, row_e, nullptr, row_n);
+        row_n = 0;
+    };
+    for (const ExpertDispatch::PendingRoute& r : d.pending_routes) {
+        bool kept = false;
+        for (const auto& [r0, keep] : keep_ranges)
+            if (keep > 0 && r.tok_row >= r0 && r.tok_row - r0 < keep) { kept = true; break; }
+        if (!kept) continue;
+        if (!d.usage.empty() && d.n_expert > 0 && r.layer >= 0 && r.expert >= 0 && r.expert < d.n_expert &&
+            (size_t) r.layer < d.usage.size() / (size_t) d.n_expert)
+            d.usage[(size_t) r.layer * (size_t) d.n_expert + (size_t) r.expert] += w;
+        if (use_rls && r.layer >= 0 && r.layer < rls->n_layers() && r.expert >= 0 && r.expert < rls->n_expert()) {
+            if (row_n > 0 && (r.layer != cur_layer || r.tok_row != cur_row)) flush_row();
+            cur_layer = r.layer;
+            cur_row = r.tok_row;
+            if (row_n < 64) row_e[row_n++] = r.expert;
+        }
+    }
+    flush_row();
+    discard_pending_routes(d);
+}
+
+inline void commit_usage(ExpertDispatch& d, int n_keep, RlsCachePolicy* rls = nullptr) {
+    const std::pair<int, int> span{0, n_keep};
+    commit_usage_ranges(d, {&span, 1}, rls);
+}
 
 }  // namespace basalt::core

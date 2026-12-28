@@ -124,7 +124,8 @@ void Engine::res_upload() {
 // holds or takes in this round; with one tier r0 is its whole view
 bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
-    if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
+    const float* scores = active_rank_scores().data();
+    if (xpeers.empty()) return peer.adapt(scores, r0.data(), swaps_each, perr);
     const size_t nt = 1 + xpeers.size();
     auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
     for (size_t t = 0; t < nt; ++t) {
@@ -138,7 +139,7 @@ bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
             for (size_t i : tier(u).incoming())
                 if (i < seen.size()) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (!tier(t).adapt(scores, seen.data(), swaps_each, perr)) return false;
     }
     return true;
 }
@@ -187,8 +188,15 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 }
 
 SwapRankInput Engine::rank_input() {
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts, rls_scores_};
+}
+
+void Engine::solo_commit_usage(int keep) {
+    if (drive.d.pending_routes.empty()) return;
+    basalt::core::commit_usage(drive.d, keep, rls_.empty() ? nullptr : &rls_);
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -322,6 +330,7 @@ bool Engine::adapt() {
         }
     }
     for (float& v : drive.d.usage) v *= o.adapt_decay;
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
     return true;
 }
 
@@ -367,7 +376,7 @@ bool Engine::xq_round() {
         if (p2p && src.has_resident(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
-            const float* u = drive.d.usage.data() + (size_t) s.layer * g.n_expert;
+            const float* u = active_rank_scores().data() + (size_t) s.layer * g.n_expert;
             int32_t best = -1;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const size_t k = (size_t) s.layer * g.n_expert + e;
@@ -461,6 +470,7 @@ bool Engine::xq_round() {
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
     return true;
 }
 
@@ -639,8 +649,12 @@ bool Engine::xq_drain() {
 int Engine::init_tiers() {
     all_experts_resident = tp.active || (!host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
-    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor)) {
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        drive.d.pending_routes.reserve((size_t) g.n_layers * (size_t) basalt::kernels::kVerifyMaxT * 10);
+        rls_.init((int) g.n_layers, (int) g.n_expert);
+        rls_scores_.assign(drive.d.usage.size(), 0.0f);
+    }
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
         if (drive.d.usage.empty() || host_res.empty())

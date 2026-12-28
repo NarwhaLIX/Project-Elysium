@@ -311,6 +311,8 @@ private:
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
+    basalt::core::RlsCachePolicy rls_{};
+    std::vector<float> rls_scores_{};
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
@@ -547,6 +549,9 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
+    const std::vector<float>& active_rank_scores() const { return !rls_scores_.empty() ? rls_scores_ : drive.d.usage; }
+    void solo_commit_usage(int keep);
+    void batch_commit_usage(basalt::model::ModelSession* const* sessions, const int* kept, int n);
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);

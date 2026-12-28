@@ -35,6 +35,13 @@ struct PhaseSampler {
     bool active() const { return enabled && !answer; }
     /// The temperature the head samples at: the thinking one inside the block, `answer_temperature` after.
     float effective(float answer_temperature) const { return active() ? think_temperature : answer_temperature; }
+    /// Apply the thinking phase's temperature and greedy flag to a sampler parameter struct.
+    template <class Params>
+    void apply(Params& sp) const {
+        if (!active()) return;
+        sp.temperature = think_temperature;
+        sp.greedy = think_temperature <= 0.0f;
+    }
     /// Feed the window's picks in order; true when this call ended the thinking block.
     bool observe(const int32_t* tokens, int n) {
         if (!active() || tokens == nullptr) return false;

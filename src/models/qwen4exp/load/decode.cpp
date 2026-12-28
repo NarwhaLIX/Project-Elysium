@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "../serve/tier_rank.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -92,7 +93,15 @@ int decode(Context& context) {
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fall0 = src.file_read_bytes();
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        basalt::core::RlsCachePolicy rls;
+        std::vector<float> rls_scores;
+        basalt::models::qwen4exp::serve::SwapRanker ranker;
+        if (o.adapt_every > 0 && o.adapt_swaps > 0) {
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            drive.d.pending_routes.reserve((size_t) g.n_layers * (size_t) basalt::kernels::kVerifyMaxT * 10);
+            rls.init((int) g.n_layers, (int) g.n_expert);
+            rls_scores.assign(drive.d.usage.size(), 0.0f);
+        }
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
@@ -149,28 +158,10 @@ int decode(Context& context) {
             if (!pending.empty()) {
                 return true;   // the previous swaps are still in flight
             }
-            struct Swap { float gain; int32_t layer, in, out; };
+            using basalt::models::qwen4exp::serve::Swap;
             std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                cand.clear();
-                vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
-                }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + 1.5f) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
-            }
+            ranker.by_layer({g.n_layers, g.n_expert, drive.d.usage, host_res, {}, {}, {}, rls_scores},
+                            0.0f, (size_t) (g.n_layers * g.n_expert), 0, swaps);
             {
                 const auto& lay_sw = basalt::kernels::cpu::expert_layout();
                 const uint64_t* soff = xcache.slot_offsets();
@@ -218,6 +209,7 @@ int decode(Context& context) {
                 adapt_ev_live = true;
             }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
+            if (!rls_scores.empty()) basalt::models::qwen4exp::serve::sync_rls_scores(rls, drive.d.usage, rls_scores);
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
@@ -286,13 +278,16 @@ int decode(Context& context) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
+            basalt::core::discard_pending_routes(drive.d);
             // the previous adapt round's copies land first: with a non-blocking query, whether a swapped-in expert ran
             // on the GPU or the CPU (they round differently) would depend on the copy's timing
             apply_pending(true);
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
+                basalt::core::discard_pending_routes(drive.d);
                 return fatal_start_error(err);
             }
             if (drive.d.failed) {
+                basalt::core::discard_pending_routes(drive.d);
                 basalt::log::error("basalt generate", "the expert pool failed at layer %lld expert %lld: %s",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
                              drive.d.fail ? drive.d.fail : "(no message)");
@@ -300,6 +295,10 @@ int decode(Context& context) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (!drive.d.pending_routes.empty()) {
+                basalt::core::commit_usage(drive.d, a + 1, rls.empty() ? nullptr : &rls);
+                if (!rls_scores.empty()) basalt::models::qwen4exp::serve::sync_rls_scores(rls, drive.d.usage, rls_scores);
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();

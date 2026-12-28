@@ -1,6 +1,8 @@
 #pragma once
 
+#include "basalt/core/rls_cache_policy.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,7 +23,9 @@ struct SwapRankInput {
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    std::span<const float> score = {};
 
+    std::span<const float> rank_scores() const { return score.empty() ? usage : score; }
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
 };
@@ -33,6 +37,7 @@ public:
         layers_ = input.layers;
         experts_ = input.experts;
         usage_.assign(input.usage.begin(), input.usage.end());
+        score_.assign(input.score.begin(), input.score.end());
         res_.assign(input.res.begin(), input.res.end());
         profile_.assign(input.profile.begin(), input.profile.end());
         peer_.assign(input.peer.begin(), input.peer.end());
@@ -41,13 +46,13 @@ public:
 
     bool matches(const SwapRankInput& input) const {
         return layers_ == input.layers && experts_ == input.experts && same(usage_, input.usage) &&
-               same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
-               same(protected_, input.protected_experts);
+               same(score_, input.score) && same(res_, input.res) && same(profile_, input.profile) &&
+               same(peer_, input.peer) && same(protected_, input.protected_experts);
     }
 
 private:
     int64_t layers_ = -1, experts_ = -1;
-    std::vector<float> usage_;
+    std::vector<float> usage_, score_;
     std::vector<int32_t> res_, profile_, peer_;
     std::vector<uint8_t> protected_;
 
@@ -64,19 +69,21 @@ public:
         constexpr float once_bar = 1.0f;
         constexpr size_t once_cap = 16;
         swaps.clear();
-        swaps.reserve(std::min(std::max(base, cap), input.usage.size() / 2));
+        const auto scores = input.rank_scores();
+        if (scores.size() != input.res.size()) return false;
+        swaps.reserve(std::min(std::max(base, cap), scores.size() / 2));
         cand_.clear();
         vict_.clear();
         once_.clear();
-        cand_.reserve(input.usage.size());
-        vict_.reserve(input.usage.size());
-        once_.reserve(input.usage.size());
+        cand_.reserve(scores.size());
+        vict_.reserve(scores.size());
+        once_.reserve(scores.size());
         for (int32_t l = 0; l < input.layers; ++l) {
             const size_t off = (size_t) l * input.experts;
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
-                const float u = input.usage[i];
+                const float u = scores[i];
                 if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
                 else if (u >= 1.5f)
                     cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
@@ -115,7 +122,9 @@ public:
     bool by_layer(const SwapRankInput& input, float promote_load, size_t cap, size_t saturation,
                   std::vector<Swap>& swaps) {
         swaps.clear();
-        swaps.reserve(input.usage.size() / 2);
+        const auto scores = input.rank_scores();
+        if (scores.size() != input.res.size()) return false;
+        swaps.reserve(scores.size() / 2);
         layer_cand_.reserve((size_t) input.experts);
         layer_vict_.reserve((size_t) input.experts);
         for (int32_t l = 0; l < input.layers; ++l) {
@@ -127,15 +136,15 @@ public:
                 float all = 0.0f, on = 0.0f;
                 for (int32_t e = 0; e < input.experts; ++e) {
                     const size_t i = off + e;
-                    all += input.usage[i];
-                    if (input.res[i] < 0 && input.on_peer(i)) on += input.usage[i];
+                    all += scores[i];
+                    if (input.res[i] < 0 && input.on_peer(i)) on += scores[i];
                 }
                 if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
             }
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
-                const float u = input.usage[i];
+                const float u = scores[i];
                 if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
                 else if (u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);
             }
@@ -178,5 +187,38 @@ private:
         std::sort(entries.begin(), mid, compare);
     }
 };
+
+inline void sync_rls_scores(const basalt::core::RlsCachePolicy& rls, std::span<const float> usage,
+                            std::vector<float>& out, double fallback_layer_mass = 0.0) {
+    const auto canon = [](float v) -> float { return (std::isfinite(v) && v > 0.0f) ? v : +0.0f; };
+    if (rls.empty()) {
+        out.resize(usage.size());
+        for (size_t i = 0; i < usage.size(); ++i) out[i] = canon(usage[i]);
+        return;
+    }
+    const int L = rls.n_layers(), E = rls.n_expert();
+    const size_t total = (size_t) L * (size_t) E;
+    out.resize(total);
+    const bool has_usage = usage.size() == total;
+    const double fb = (std::isfinite(fallback_layer_mass) && fallback_layer_mass > 0.0) ? fallback_layer_mass : 0.0;
+    for (int l = 0; l < L; ++l) {
+        const size_t off = (size_t) l * (size_t) E;
+        double s_sum = 0.0, u_sum = has_usage ? 0.0 : fb;
+        for (int e = 0; e < E; ++e) {
+            const double s = rls.score(l, e);
+            if (std::isfinite(s) && s > 0.0) s_sum += s;
+            if (has_usage) u_sum += (double) canon(usage[off + (size_t) e]);
+        }
+        if (s_sum > 1e-12 && u_sum > 0.0) {
+            const double scale = u_sum / s_sum;
+            for (int e = 0; e < E; ++e) {
+                const double s = rls.score(l, e);
+                out[off + (size_t) e] = (std::isfinite(s) && s > 0.0) ? canon(static_cast<float>(s * scale)) : +0.0f;
+            }
+        } else if (s_sum <= 1e-12 && has_usage)
+            for (int e = 0; e < E; ++e) out[off + (size_t) e] = canon(usage[off + (size_t) e]);
+        else std::fill_n(out.data() + off, (size_t) E, +0.0f);
+    }
+}
 
 }  // namespace basalt::models::qwen4exp::serve

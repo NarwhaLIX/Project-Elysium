@@ -294,12 +294,14 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        basalt::core::discard_pending_routes(drive.d);
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+        if (!w.piped) basalt::core::discard_pending_routes(drive.d);
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
@@ -317,6 +319,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     }
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
+        if (!w.piped) basalt::core::discard_pending_routes(drive.d);
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
@@ -331,6 +334,22 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     bt_rows += R;
     last_window_end_ = Clock::now();
     return true;
+}
+
+void Engine::batch_commit_usage(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
+    if (drive.d.pending_routes.empty()) return;
+    if (sessions == nullptr || kept == nullptr || n <= 0) {
+        basalt::core::discard_pending_routes(drive.d);
+        return;
+    }
+    std::pair<int, int> spans[basalt::kernels::kVerifyMaxT];
+    const int count = std::min(n, (int) basalt::kernels::kVerifyMaxT);
+    for (int i = 0; i < count; ++i) {
+        const Session& s = *static_cast<const Session*>(sessions[i]);
+        spans[i] = {s.r0_, kept[i]};
+    }
+    basalt::core::commit_usage_ranges(drive.d, {spans, (size_t) count}, rls_.empty() ? nullptr : &rls_);
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
 }
 
 void Engine::measure_link(int c) {

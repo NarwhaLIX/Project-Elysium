@@ -76,7 +76,13 @@ int main() {
         if (d.usage_weight != 1.0f) return fail("ordinary routing weight");
         d.usage_weight = 0.5f;
         basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 1, out.data());
-        if (d.usage[kNE + 5] != 0.5f) return fail("one weighted route at its layer and expert");
+        if (d.usage[kNE + 5] != 0.0f) return fail("deferred usage must remain zero before commit");
+        if (d.pending_routes.size() != 1 || d.pending_weight != 0.5f ||
+            d.pending_routes[0].layer != 1 || d.pending_routes[0].tok_row != 0 || d.pending_routes[0].expert != 5)
+            return fail("staged pending route and weight");
+        basalt::core::commit_usage(d, 1);
+        if (d.usage[kNE + 5] != 0.5f) return fail("one weighted route at its layer and expert after commit");
+        if (!d.pending_routes.empty() || d.pending_weight != 1.0f) return fail("pending routes cleared after commit");
         if (!d.failed || d.fail_layer != 1 || d.fail_expert != 5) return fail("the missing blob under a plan");
         if (!job_of_clean(d)) return fail("job_of after the second early return");
     }
