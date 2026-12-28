@@ -234,84 +234,95 @@ bool deferred_usage_checks() {
     using basalt::core::ExpertDispatch;
     using basalt::core::RlsCachePolicy;
     constexpr int L = 2, E = 32, K = 4;
-    ExpertDispatch d;
-    d.n_expert = E;
-    d.usage.assign((size_t) (L * E), 0.0f);
-    d.pending_weight = 0.75f;
+    ExpertDispatch d; d.n_expert = E; d.usage.assign((size_t) (L * E), 0.0f); d.pending_weight = 0.75f;
     RlsCachePolicy rls_spec(L, E), rls_ar(L, E);
-    for (int l = 0; l < L; ++l)
-        for (int row = 0; row < 6; ++row)
-            for (int j = 0; j < K; ++j) d.pending_routes.push_back({l, row, (l * 13 + row * 5 + j) % E});
+    for (int l = 0; l < L; ++l) for (int row = 0; row < 6; ++row) for (int j = 0; j < K; ++j)
+        d.pending_routes.push_back({l, row, (l * 13 + row * 5 + j) % E});
     basalt::core::commit_usage(d, 2, &rls_spec);
-    if (!d.pending_routes.empty() || d.pending_weight != 1.0f) return fail_msg("D-12 solo clear");
-    const float sum_solo = std::accumulate(d.usage.begin(), d.usage.end(), 0.0f);
-    if (std::fabs(sum_solo - (float) (L * 2 * K) * 0.75f) > 1e-5f) return fail_msg("D-12 solo mass");
-    for (int l = 0; l < L; ++l)
-        for (int row = 0; row < 2; ++row) {
-            int32_t re[K];
-            for (int j = 0; j < K; ++j) re[j] = (l * 13 + row * 5 + j) % E;
-            rls_ar.update_layer(l, re, nullptr, K);
-        }
-    for (int l = 0; l < L; ++l)
-        for (int e = 0; e < E; ++e)
-            if (std::bit_cast<uint64_t>(rls_spec.score(l, e)) != std::bit_cast<uint64_t>(rls_ar.score(l, e)))
-                return fail_msg("D-12 AR vs SpecDec RLS invariance");
-    d.usage.assign((size_t) (L * E), 0.0f);
-    d.pending_weight = 0.5f;
-    for (int row = 0; row < 8; ++row)
-        for (int j = 0; j < K; ++j) d.pending_routes.push_back({0, row, row * K + j});
+    if (!d.pending_routes.empty() || d.pending_weight != 1.0f ||
+        std::fabs(std::accumulate(d.usage.begin(), d.usage.end(), 0.0f) - (float) (L * 2 * K) * 0.75f) > 1e-5f)
+        return fail_msg("D-12 solo commit");
+    for (int l = 0; l < L; ++l) for (int row = 0; row < 2; ++row) {
+        int32_t re[K]; for (int j = 0; j < K; ++j) re[j] = (l * 13 + row * 5 + j) % E;
+        rls_ar.update_layer(l, re, nullptr, K);
+    }
+    for (int l = 0; l < L; ++l) for (int e = 0; e < E; ++e)
+        if (std::bit_cast<uint64_t>(rls_spec.score(l, e)) != std::bit_cast<uint64_t>(rls_ar.score(l, e)))
+            return fail_msg("D-12 AR vs SpecDec RLS invariance");
+    d.usage.assign((size_t) (L * E), 0.0f); d.pending_weight = 0.5f;
+    for (int row = 0; row < 8; ++row) for (int j = 0; j < K; ++j) d.pending_routes.push_back({0, row, row * K + j});
     const std::pair<int, int> spans[2] = {{0, 1}, {4, 3}};
     basalt::core::commit_usage_ranges(d, spans);
-    for (int row = 0; row < 8; ++row) {
-        const float want = (row == 0 || (row >= 4 && row <= 6)) ? 0.5f : 0.0f;
-        for (int j = 0; j < K; ++j)
-            if (d.usage[(size_t) (row * K + j)] != want) return fail_msg("D-12 multi-slot spans");
-    }
-    d.usage.assign((size_t) (L * E), 0.0f);
-    d.pending_weight = 0.25f;
+    for (int row = 0; row < 8; ++row) for (int j = 0; j < K; ++j)
+        if (d.usage[(size_t) (row * K + j)] != ((row == 0 || (row >= 4 && row <= 6)) ? 0.5f : 0.0f))
+            return fail_msg("D-12 multi-slot spans");
+    d.usage.assign((size_t) (L * E), 0.0f); d.pending_weight = 0.25f;
     for (int j = 0; j < K; ++j) d.pending_routes.push_back({0, 0, j});
-    basalt::core::discard_pending_routes(d);
-    d.pending_routes.push_back({1, 0, 7});
-    basalt::core::commit_usage(d, 0);
+    basalt::core::discard_pending_routes(d); d.pending_routes.push_back({1, 0, 7}); basalt::core::commit_usage(d, 0);
     if (std::accumulate(d.usage.begin(), d.usage.end(), 0.0f) != 0.0f) return fail_msg("D-12 abort leak");
-    d.pending_routes.push_back({1, 0, 9});
-    d.pending_routes.push_back({1, 1, 10});
-    basalt::core::commit_usage(d, 2);
+    d.pending_routes.push_back({1, 0, 9}); d.pending_routes.push_back({1, 1, 10}); basalt::core::commit_usage(d, 2);
     return (d.usage[E + 9] == 1.0f && d.usage[E + 10] == 1.0f && d.usage[0] == 0.0f && d.usage[E + 7] == 0.0f) ||
            fail_msg("D-12 post-abort T=2 window");
 }
 
+bool prompt_seed_residual_checks() {
+    using basalt::core::RlsCachePolicy; using basalt::models::qwen4exp::serve::sync_rls_scores;
+    constexpr int E = 256, K = 10; RlsCachePolicy rls(1, E);
+    std::vector<float> usage(E, 0.0f), seed, scores, buggy; std::vector<int32_t> res(E, -1), prof(E, 0);
+    for (int e = 0; e < E; ++e) prof[e] = e;
+    for (int e = 200; e < 232; ++e) res[e] = e - 200;
+    for (int e = 0; e < 32; ++e) usage[(size_t) e] = 17.0f;
+    seed = usage;
+    int32_t w1[K]; for (int j = 0; j < K; ++j) { w1[j] = 100 + j; usage[(size_t) w1[j]] += 1.0f; }
+    rls.update_layer(0, w1, nullptr, K); sync_rls_scores(rls, usage, buggy);
+    if (!(buggy[100] > 50.0f && buggy[0] == 0.0f)) return fail_msg("seed residual negative control");
+    sync_rls_scores(rls, usage, scores, 0.0, seed);
+    if (std::fabs(scores[100] - 1.0f) > 1e-4f || std::fabs(scores[0] - 17.0f) > 1e-4f ||
+        std::fabs(std::accumulate(scores.begin(), scores.end(), 0.0f) - 554.0f) > 1e-2f) return fail_msg("Turn-1 W1");
+    SwapRanker ranker; std::vector<Swap> swaps;
+    ranker.by_layer({1, E, usage, res, prof, {}, {}, scores}, 0.0f, 8, 0, swaps);
+    if (swaps.empty() || swaps[0].in >= 32) return fail_msg("Turn-1 W1 swap prefers prompt seed");
+    for (int s = 0; s < 200; ++s) { int32_t ra[K]; for (int j = 0; j < K; ++j) ra[j] = (s * K + j) % 32; rls.update_layer(0, ra, nullptr, K); }
+    for (float& v : usage) v *= 0.3f;
+    for (int e = 64; e < 96; ++e) usage[(size_t) e] += 17.0f;
+    seed = usage; rls.reset(); sync_rls_scores(rls, usage, scores, 0.0, seed);
+    if (scores[64] < 17.0f || scores[64] <= scores[0]) return fail_msg("Turn-2 pre-W1 Topic B seed");
+    for (int j = 0; j < K; ++j) usage[(size_t) w1[j]] += 1.0f;
+    rls.update_layer(0, w1, nullptr, K); sync_rls_scores(rls, usage, scores, 0.0, seed);
+    if (std::fabs(scores[100] - (seed[100] + 1.0f)) > 1e-4f || std::fabs(scores[64] - seed[64]) > 1e-4f)
+        return fail_msg("Turn-2 W1 residual");
+    for (size_t i = 0; i < (size_t) E; ++i) { usage[i] *= 0.85f; seed[i] *= 0.85f; }
+    sync_rls_scores(rls, usage, scores, 0.0, seed);
+    if (std::fabs(std::accumulate(scores.begin(), scores.end(), 0.0f) - std::accumulate(usage.begin(), usage.end(), 0.0f)) > 1e-2f)
+        return fail_msg("Turn-2 decay mass");
+    seed[150] = 5.0f; usage[150] = -0.0f; sync_rls_scores(rls, usage, scores, 0.0, seed);
+    for (float v : scores) if (v == 0.0f && std::signbit(v)) return fail_msg("seed residual -0.0f");
+    return true;
+}
+
 bool rls_soak_and_snapshot_checks() {
-    using basalt::core::RlsCachePolicy;
-    using basalt::models::qwen4exp::serve::sync_rls_scores;
-    constexpr int E = 256, K = 8, C = 64;
-    RlsCachePolicy rls(1, E);
+    using basalt::core::RlsCachePolicy; using basalt::models::qwen4exp::serve::sync_rls_scores;
+    constexpr int E = 256, K = 8, C = 64; RlsCachePolicy rls(1, E);
     std::vector<float> usage(E, 0.0f), scores(E, 0.0f), raw(E, 0.0f);
     std::vector<int32_t> res(E, -1), prof(E, 0), peer(E, -1);
     for (int e = 0; e < C; ++e) res[e] = e;
     for (int e = 0; e < E; ++e) prof[e] = e;
     int32_t re[K];
     for (int step = 0; step < 1000; ++step) {
-        for (int j = 0; j < K; ++j) re[j] = ((step * K) % C + j) % C;
+        for (int j = 0; j < K; ++j) { re[j] = ((step * K) % C + j) % C; usage[(size_t) re[j]] += 1.0f; }
         rls.update_layer(0, re, nullptr, K);
-        for (int j = 0; j < K; ++j) usage[(size_t) re[j]] += 1.0f;
         if ((step + 1) % 4 == 0) for (float& v : usage) v *= 0.85f;
     }
-    double max_raw_a = 0.0;
-    for (int e = 0; e < E; ++e) max_raw_a = std::max(max_raw_a, rls.score(0, e));
-    peer[64] = 0;
-    int first_swap_win = -1, hit_75_step = -1, peer_promos = 0, raw_peer_promos = 0, hits = 0, total_q = 0;
-    std::vector<Swap> swaps, raw_swaps;
-    SwapRanker ranker;
+    double max_raw_a = 0.0; for (int e = 0; e < E; ++e) max_raw_a = std::max(max_raw_a, rls.score(0, e));
+    peer[64] = 0; int first_swap_win = -1, hit_75_step = -1, peer_promos = 0, raw_peer_promos = 0, hits = 0, total_q = 0;
+    std::vector<Swap> swaps, raw_swaps; SwapRanker ranker;
     for (int step = 0; step < 500; ++step) {
         re[0] = (step % 2 == 0) ? 64 : (65 + (step * 7) % 63);
         for (int j = 1; j < K; ++j) re[j] = 65 + ((step * (K - 1)) % 63 + j - 1) % 63;
-        for (int j = 0; j < K; ++j) { hits += res[(size_t) re[j]] >= 0; ++total_q; }
+        for (int j = 0; j < K; ++j) { hits += res[(size_t) re[j]] >= 0; ++total_q; usage[(size_t) re[j]] += 1.0f; }
         rls.update_layer(0, re, nullptr, K);
-        for (int j = 0; j < K; ++j) usage[(size_t) re[j]] += 1.0f;
         if ((step + 1) % 4 == 0) {
-            sync_rls_scores(rls, usage, scores);
-            for (int e = 0; e < E; ++e) raw[e] = (float) rls.score(0, e);
+            sync_rls_scores(rls, usage, scores); for (int e = 0; e < E; ++e) raw[e] = (float) rls.score(0, e);
             if (peer[64] >= 0) {
                 ranker.by_layer({1, E, usage, res, prof, peer, {}, raw}, 0.0f, 16, 0, raw_swaps);
                 for (const Swap& s : raw_swaps) raw_peer_promos += (s.in == 64);
@@ -321,25 +332,20 @@ bool rls_soak_and_snapshot_checks() {
             ranker.by_layer(in, 0.0f, 16, 0, swaps);
             if (!swaps.empty() && first_swap_win < 0) first_swap_win = (step + 1) / 4;
             for (const Swap& s : swaps) {
-                const int32_t sl = res[(size_t) s.out];
-                if (sl < 0) continue;
+                const int32_t sl = res[(size_t) s.out]; if (sl < 0) continue;
                 if (peer[(size_t) s.in] >= 0) { ++peer_promos; peer[(size_t) s.in] = -1; }
-                res[(size_t) s.out] = -1;
-                res[(size_t) s.in] = sl;
+                res[(size_t) s.out] = -1; res[(size_t) s.in] = sl;
             }
             for (float& v : usage) v *= 0.85f;
         }
         if (hit_75_step < 0) {
-            int dom_b_res = 0;
-            for (int e = 64; e < 128; ++e) dom_b_res += res[(size_t) e] >= 0;
+            int dom_b_res = 0; for (int e = 64; e < 128; ++e) dom_b_res += res[(size_t) e] >= 0;
             if (dom_b_res * 100 >= 75 * C) hit_75_step = step + 1;
         }
     }
-    if (first_swap_win < 0 || first_swap_win > 32) return fail_msg("R-08 first swap > 32 windows");
-    if (hit_75_step < 0 || hit_75_step > 120) return fail_msg("R-08 Domain-B 75% hit > 120 steps");
-    if (peer_promos <= 0 || raw_peer_promos != 0) return fail_msg("R-08 peer promotion calibration gap");
-    std::vector<uint8_t> prot(E, 0);
-    res[64] = -1; res[0] = 0; prot[64] = 1;
+    if (first_swap_win < 0 || first_swap_win > 32 || hit_75_step < 0 || hit_75_step > 120 ||
+        peer_promos <= 0 || raw_peer_promos != 0) return fail_msg("R-08 soak/calibration gate");
+    std::vector<uint8_t> prot(E, 0); res[64] = -1; res[0] = 0; prot[64] = 1;
     ranker.by_layer({1, E, usage, res, prof, {}, prot, scores}, 0.0f, 16, 0, swaps);
     for (const Swap& s : swaps) if (s.in == 64 || s.out == 64) return fail_msg("E2C-2 protected_experts");
     RlsCachePolicy cold(1, 8);
@@ -348,13 +354,9 @@ bool rls_soak_and_snapshot_checks() {
     if (cs[3] != 5.5f || cs[0] != 0.0f || cs[1] != 0.0f || cs[2] != 0.0f) return fail_msg("E2C-2 cold seed copy");
     for (float v : cs) if (v == 0.0f && std::signbit(v)) return fail_msg("E2C-2 cold -0.0f");
     for (float v : scores) if (v == 0.0f && std::signbit(v)) return fail_msg("E2C-2 warm -0.0f");
-    SwapRankSnapshot snap;
-    const SwapRankInput base_in{1, E, usage, res, prof, {}, {}, scores};
-    snap.take(base_in);
-    if (!snap.matches(base_in)) return fail_msg("E2C-2 snapshot self-match");
-    std::vector<float> scores2 = scores;
-    scores2[64] = std::nextafter(scores2[64], 1e30f);
-    if (snap.matches({1, E, usage, res, prof, {}, {}, scores2})) return fail_msg("E2C-2 snapshot 1-bit score diff");
+    SwapRankSnapshot snap; const SwapRankInput base_in{1, E, usage, res, prof, {}, {}, scores}; snap.take(base_in);
+    std::vector<float> scores2 = scores; scores2[64] = std::nextafter(scores2[64], 1e30f);
+    if (!snap.matches(base_in) || snap.matches({1, E, usage, res, prof, {}, {}, scores2})) return fail_msg("E2C-2 snapshot");
     std::printf("rls soak: raw_max_a=%.2f first_swap_win=%d hit_75_step=%d peer_promos=%d raw_peer_promos=%d hit=%.1f%%\n",
                 max_raw_a, first_swap_win, hit_75_step, peer_promos, raw_peer_promos, 100.0 * hits / std::max(1, total_q));
     return true;
@@ -365,19 +367,15 @@ bool phase_sampler_apply_checks() {
     auto needs_exact = [](const TestParams& sp, int vocab) {
         return sp.logit_bias != nullptr || (!sp.greedy && sp.temperature > 0.0f && ((sp.top_k > 0 && sp.top_k < vocab) ? sp.top_k : vocab) > 64);
     };
-    basalt::models::qwen4exp::PhaseSampler ps;
-    ps.reset(0.6f, 99);
+    basalt::models::qwen4exp::PhaseSampler ps; ps.reset(0.6f, 99);
     TestParams sp{0.0f, true, 0, nullptr};
     if (needs_exact(sp, 151936)) return fail_msg("D-10(e) pre-apply greedy");
     ps.apply(sp);
     if (sp.temperature != 0.6f || sp.greedy || !needs_exact(sp, 151936)) return fail_msg("D-10(e) think_temp=0.6");
-    ps.reset(0.0f, 99);
-    TestParams sp0{0.8f, false, 0, nullptr};
-    ps.apply(sp0);
+    ps.reset(0.0f, 99); TestParams sp0{0.8f, false, 0, nullptr}; ps.apply(sp0);
     if (sp0.temperature != 0.0f || !sp0.greedy || needs_exact(sp0, 151936)) return fail_msg("D-10(e) think_temp=0.0");
-    const int32_t close = 99;
+    const int32_t close = 99; TestParams ans{0.7f, false, 40, nullptr};
     if (!ps.observe(&close, 1) || ps.active()) return fail_msg("D-10(e) close tag");
-    TestParams ans{0.7f, false, 40, nullptr};
     ps.apply(ans);
     return (ans.temperature == 0.7f && !ans.greedy) || fail_msg("D-10(e) post-</think>");
 }
@@ -439,9 +437,8 @@ int main() {
         }
     }
     if (!snapshot_checks(bench_tables.front())) return 1;
-    if (!deferred_usage_checks()) return 1;
-    if (!rls_soak_and_snapshot_checks()) return 1;
-    if (!phase_sampler_apply_checks()) return 1;
+    if (!deferred_usage_checks() || !prompt_seed_residual_checks()) return 1;
+    if (!rls_soak_and_snapshot_checks() || !phase_sampler_apply_checks()) return 1;
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;

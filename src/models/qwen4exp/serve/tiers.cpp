@@ -23,13 +23,13 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // the prompt adds its routed-entry counts scaled to kSeedTokens tokens of usage.  Resident experts are always seeded;
 // of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kPeerHeldWeight, since it
 // costs less to leave where it is than a CPU one).
-void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
+bool seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
                             int64_t n_expert, const basalt::core::PeerExperts& peer) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f;
     constexpr size_t kSeedTop = 32;
-    if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
+    if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return false;
     std::vector<uint8_t> allow(hist.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
     for (size_t i = 0; i < hist.size(); ++i) {
@@ -45,6 +45,7 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
     const float scale = (float) (kSeedTokens / (double) tokens);
     for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+    return true;
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each
@@ -188,7 +189,7 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 }
 
 SwapRankInput Engine::rank_input() {
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
     return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts, rls_scores_};
 }
@@ -196,7 +197,30 @@ SwapRankInput Engine::rank_input() {
 void Engine::solo_commit_usage(int keep) {
     if (drive.d.pending_routes.empty()) return;
     basalt::core::commit_usage(drive.d, keep, rls_.empty() ? nullptr : &rls_);
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+}
+
+void Engine::seed_prompt_usage(const std::vector<uint32_t>& hist, int64_t hist_tokens) {
+    if (!seed_usage_from_prompt(drive.d.usage, hist, hist_tokens, host_res, loan_return_.state.protected_experts,
+                                g.n_expert, peer))
+        return;
+    seed_usage_ = drive.d.usage;
+    rls_.reset();
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+}
+
+void Engine::decay_usage(float factor) {
+    for (float& v : drive.d.usage) v *= factor;
+    if (!seed_usage_.empty()) {
+        float max_s = 0.0f;
+        for (float& s : seed_usage_) {
+            s *= factor;
+            if (s < 1e-5f) s = 0.0f;
+            if (s > max_s) max_s = s;
+        }
+        if (max_s == 0.0f) seed_usage_.clear();
+    }
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -329,8 +353,7 @@ bool Engine::adapt() {
             return false;
         }
     }
-    for (float& v : drive.d.usage) v *= o.adapt_decay;
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
+    decay_usage(o.adapt_decay);
     return true;
 }
 
@@ -469,8 +492,7 @@ bool Engine::xq_round() {
         }
         xq_stage = 1;
     }
-    for (float& v : drive.d.usage) v *= fast_decay;
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_);
+    decay_usage(fast_decay);
     return true;
 }
 

@@ -141,7 +141,7 @@ ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basa
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
-void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
+bool seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
                             int64_t n_expert, const basalt::core::PeerExperts& peer);
 
@@ -313,6 +313,7 @@ private:
     SwapRanker swap_ranker_;
     basalt::core::RlsCachePolicy rls_{};
     std::vector<float> rls_scores_{};
+    std::vector<float> seed_usage_{};
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
@@ -552,6 +553,8 @@ private:
     const std::vector<float>& active_rank_scores() const { return !rls_scores_.empty() ? rls_scores_ : drive.d.usage; }
     void solo_commit_usage(int keep);
     void batch_commit_usage(basalt::model::ModelSession* const* sessions, const int* kept, int n);
+    void seed_prompt_usage(const std::vector<uint32_t>& hist, int64_t hist_tokens);
+    void decay_usage(float factor);
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);

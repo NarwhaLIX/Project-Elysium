@@ -250,6 +250,10 @@ void Engine::warm_prompt_path(Session& s) {
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;
+    seed_usage_.clear();
+    rls_.reset();
+    basalt::core::discard_pending_routes(drive.d);
+    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
     basalt::log::info("basalt serve", "prompt path warmup: %lld and %lld tokens (%s), short warmup %lld tokens in %.1f s",

@@ -189,7 +189,7 @@ private:
 };
 
 inline void sync_rls_scores(const basalt::core::RlsCachePolicy& rls, std::span<const float> usage,
-                            std::vector<float>& out, double fallback_layer_mass = 0.0) {
+                            std::vector<float>& out, double fallback_layer_mass = 0.0, std::span<const float> seed = {}) {
     const auto canon = [](float v) -> float { return (std::isfinite(v) && v > 0.0f) ? v : +0.0f; };
     if (rls.empty()) {
         out.resize(usage.size());
@@ -199,24 +199,25 @@ inline void sync_rls_scores(const basalt::core::RlsCachePolicy& rls, std::span<c
     const int L = rls.n_layers(), E = rls.n_expert();
     const size_t total = (size_t) L * (size_t) E;
     out.resize(total);
-    const bool has_usage = usage.size() == total;
+    const bool has_u = usage.size() == total, has_s = seed.size() == total;
     const double fb = (std::isfinite(fallback_layer_mass) && fallback_layer_mass > 0.0) ? fallback_layer_mass : 0.0;
     for (int l = 0; l < L; ++l) {
         const size_t off = (size_t) l * (size_t) E;
-        double s_sum = 0.0, u_sum = has_usage ? 0.0 : fb;
+        double s_sum = 0.0, u_sum = has_u ? 0.0 : fb;
         for (int e = 0; e < E; ++e) {
             const double s = rls.score(l, e);
             if (std::isfinite(s) && s > 0.0) s_sum += s;
-            if (has_usage) u_sum += (double) canon(usage[off + (size_t) e]);
+            const float u = has_u ? canon(usage[off + (size_t) e]) : 0.0f, sd = has_s ? canon(seed[off + (size_t) e]) : 0.0f;
+            if (has_u && u > sd) u_sum += (double) (u - sd);
         }
         if (s_sum > 1e-12 && u_sum > 0.0) {
             const double scale = u_sum / s_sum;
             for (int e = 0; e < E; ++e) {
-                const double s = rls.score(l, e);
-                out[off + (size_t) e] = (std::isfinite(s) && s > 0.0) ? canon(static_cast<float>(s * scale)) : +0.0f;
+                const double s = rls.score(l, e), base = has_s ? (double) canon(seed[off + (size_t) e]) : 0.0;
+                out[off + (size_t) e] = canon(static_cast<float>(base + ((std::isfinite(s) && s > 0.0) ? s * scale : 0.0)));
             }
-        } else if (s_sum <= 1e-12 && has_usage)
-            for (int e = 0; e < E; ++e) out[off + (size_t) e] = canon(usage[off + (size_t) e]);
+        } else if (const auto fb_s = (s_sum <= 1e-12 && has_u) ? usage : (has_s ? seed : std::span<const float>{}); !fb_s.empty())
+            for (int e = 0; e < E; ++e) out[off + (size_t) e] = canon(fb_s[off + (size_t) e]);
         else std::fill_n(out.data() + off, (size_t) E, +0.0f);
     }
 }
