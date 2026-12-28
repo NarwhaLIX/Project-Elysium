@@ -105,19 +105,21 @@ int64_t now_ms() {
 }  // namespace
 
 void ExpertPool::diag(std::FILE* f) const {
-    const uint64_t h = head_.load();
-    std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
-                    "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(),
-                 mode_.load(std::memory_order_relaxed));
+    const uint32_t seq = ring_.current_seq();
+    const DekkerSlot& s = ring_.slot(seq);
+    const uint32_t claimed = (std::min)(s.next_task.load(std::memory_order_relaxed), s.n_tasks);
+    std::fprintf(f, "  expert pool: seq %u, slot seq %u: %u of %u jobs claimed, %u done, %u active; %u of %d workers "
+                    "parked, %u sleeping; mode %d\n", seq, s.seq.load(std::memory_order_relaxed), claimed, s.n_tasks,
+                 s.done_tasks.load(std::memory_order_relaxed), s.active_workers.load(std::memory_order_relaxed),
+                 parked_.load(), n_, ring_.waiters(), s.mode);
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
-        if (s == kParked) std::fprintf(f, " w%d=parked", i);
-        else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
-        else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
-        else std::fprintf(f, " w%d=job%d", i, s);
+        const int32_t st = wstate_[(size_t) i].load();
+        if (st == kParked) std::fprintf(f, " w%d=parked", i);
+        else if (st == kSleeping) std::fprintf(f, " w%d=sleeping", i);
+        else if (st == kBetween) std::fprintf(f, " w%d=draining", i);
+        else std::fprintf(f, " w%d=job%d", i, st);
     }
     const int32_t hs = hstate_.load();
     const char* hn = hs == kIdle ? "idle" : hs == kWaitParked ? "waiting for the workers to park"
@@ -144,7 +146,24 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
-    if (!topo_.is_hybrid && n_ > 1) {
+    if (topo_.is_hybrid && n_ > 1) {
+        // Whole-L2 8P + k*4E soft CPU-set pinning: confines the primary 8P+2*4E workers strictly to P-cores plus the
+        // first whole L2 E-clusters (isolating remaining E-clusters for OS/IOCP/HTTP when active_ <= low) while
+        // avoiding Windows 1-to-1 single-core preemption stalls across inter-layer GPU/NVMe gaps.
+        const auto sets = basalt::platform::hybrid_l2_cpu_sets(n_ + 1);
+        const int low = affinity_ == PoolAffinity::PCores
+                            ? 0
+                            : auto_pool_low_workers((int) topo_.worker_cores.size(), topo_.p_cores, topo_.e_cores,
+                                                    true, 0.0);
+        const bool use_low = low >= 1 && low < n_;
+        const auto low_sets = use_low ? basalt::platform::hybrid_l2_cpu_sets(low + 1) : std::vector<uint32_t>{};
+        if (!sets.empty()) {
+            for (int i = 0; i < n_; ++i) {
+                const auto& target = (use_low && i < low && !low_sets.empty()) ? low_sets : sets;
+                (void) basalt::platform::pin_thread_to_cpu_sets(threads_[(size_t) i], target);
+            }
+        }
+    } else if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
@@ -167,121 +186,39 @@ ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     idle_stop();
-    stop_.store(true, std::memory_order_release);
-    // wake the workers above the active count (they wait for a change of it, not of the epoch)
-    active_.store(n_, std::memory_order_release);
+    ring_.request_shutdown();
+    // Wake inactive workers blocked in active_.wait() as well.
+    active_.store(n_, std::memory_order_seq_cst);
     active_.notify_all();
-    // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
-    publish();
     for (auto& t : threads_) t.join();
     if (tune_low_ > 0)
         basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
                           tune_run_, kTuneRuns * (1 + kTuneBlocks));
 }
 
-void ExpertPool::publish() {
-    // Both sides are seq_cst, and that is the whole lost-wakeup argument: a worker going to sleep does
-    // `sleepers_++` and then reads `epoch_`, the host does `epoch_++` and then reads `sleepers_`.  In one total
-    // order at least one of them sees the other's write - the worker sees the new epoch and does not sleep, or
-    // the host sees the sleeper and notifies under the mutex the worker holds until it is inside `wait`.
-    // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
-    epoch_.fetch_add(1, std::memory_order_seq_cst);
-    if (sleepers_.load(std::memory_order_seq_cst) != 0) {
-        std::lock_guard<std::mutex> lk(sleep_mu_);
-        sleep_cv_.notify_all();
-    }
-}
-
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
-    // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
-    // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
-    parked_.fetch_add(1, std::memory_order_acq_rel);
+    // Arrive at the park before the first wait so set_active_workers/split_by_groups see parked_ == n_.
+    parked_.fetch_add(1u, std::memory_order_acq_rel);
     for (;;) {
-        // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the sibling
-        // hyperthread and draws little power, which leaves the package's budget to the cores still working;
-        // `epoch_` is bumped once per LAYER, not once per expert, so most of these iterations are spent here with
-        // nothing to do.
-        //
-        // **AND NOTHING ELSE HAPPENS IN HERE**: no counter is bumped per iteration (a locked read-modify-write, five
-        // workers against one cache line, would make the workers invalidate each other's caches and the very line the
-        // host writes to publish work).  See the note on the atomics in pool.hpp.
-        //
-        // Once every `kYieldEvery` the worker yields its core, and after `kSpinBeforeSleep` with no work it sleeps.
-        // The clock is read once every 64 checks.
-        const auto parked_at = std::chrono::steady_clock::now();
-        auto yield_at = parked_at + kYieldEvery;
-        uint32_t spins = 0;
-        while (epoch_.load(std::memory_order_acquire) == seen) {
-            if (stop_.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
-            if ((++spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (now - parked_at < spin_before_sleep_) {
-                if (now >= yield_at) {
-                    std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
-                }
-                continue;
-            }
-            std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
-            sleepers_.fetch_add(1, std::memory_order_seq_cst);
-            sleep_cv_.wait(lk, [&] {
-                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
-            });
-            sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        if (!ring_.wait_for_job(seen, spin_before_sleep_, kYieldEvery,
+                                [&] { wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed); },
+                                [&] { wstate_[(size_t) id].store(kParked, std::memory_order_relaxed); })) {
+            return;
         }
-        if (stop_.load(std::memory_order_acquire)) return;
-        // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
-        seen = epoch_.load(std::memory_order_acquire);
-        // An inactive worker stays counted as parked and claims nothing.  It blocks until the active count reaches it:
-        // spinning through every epoch would take power and cores from the active ones, and sleeping on `sleep_cv_`
-        // would have every publish notify it.  Back in the park it joins the batches from the next epoch on.
         if (id >= active_.load(std::memory_order_acquire)) {
-            for (int a; id >= (a = active_.load(std::memory_order_acquire)) && !stop_.load(std::memory_order_acquire);)
+            for (int a; id >= (a = active_.load(std::memory_order_acquire)) && !ring_.is_shutdown();)
                 active_.wait(a, std::memory_order_acquire);
-            // Back to the park for the NEXT published epoch: with `seen` left at the epoch this worker went inactive
-            // in, the park would pass at once and drain a batch already done while the host writes the next one.
-            seen = epoch_.load(std::memory_order_acquire);
+            if (ring_.is_shutdown()) return;
+            seen = ring_.current_seq();
             continue;
         }
-        parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
-
-        // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
-        // schedule made ahead.  Only this epoch's jobs: if the host has already moved on, the claims fail and the
-        // worker parks again.
+        parked_.fetch_sub(1u, std::memory_order_acq_rel);
         wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
-        drain(id, seen);
+        ring_.enter_and_run(seen, [&](DekkerSlot& slot, uint32_t my_seq) { drain(id, slot, my_seq); });
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
-        parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
+        parked_.fetch_add(1u, std::memory_order_acq_rel);
     }
-}
-
-int ExpertPool::claim(uint32_t epoch) {
-    uint64_t h = head_.load(std::memory_order_acquire);
-    for (;;) {
-        if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
-        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
-        if (i >= n) return -1;                                       // exhausted
-        if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
-            return (int) i;
-    }
-}
-
-uint32_t ExpertPool::begin_batch(int n) {
-    if (n < 0 || n > 0xffff) {
-        basalt::log::error("basalt", "expert pool batch of %d jobs is out of range", n);
-        std::abort();
-    }
-    // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
-    // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
-    done_.store(0, std::memory_order_relaxed);
-    const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
-    head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
-    publish();
-    return e;
 }
 
 void ExpertPool::stalled() {
@@ -306,16 +243,17 @@ void ExpertPool::wait_parked(const char* what) {
     }
 }
 
-void ExpertPool::wait_done(int n) {
+void ExpertPool::wait_slot_done(uint32_t seq, int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    const DekkerSlot& s = ring_.slot(seq);
     StallClock clock;
     YieldSpin spin(kYieldEvery);
     for (;;) {
-        const uint32_t d = done_.load(std::memory_order_acquire);
-        if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
+        const uint32_t d = s.done_tasks.load(std::memory_order_acquire);
+        if (d >= (uint32_t) n) return;
         spin();
-        if (clock.expired(d)) {                                       // progress restarts the clock
+        if (clock.expired(d)) {
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
                          d, n, parked_.load(), n_);
@@ -324,25 +262,25 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
-void ExpertPool::wait_ready(int e) {
+void ExpertPool::wait_ready(int e, const DekkerSlot& slot) {
     StallClock clock;
     YieldSpin spin(kYieldEvery);
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         spin();
-        if (clock.expired(done_.load(std::memory_order_relaxed))) {
+        if (clock.expired(slot.done_tasks.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
                                  "start it again",
-                         e, done_.load(), njobs_, parked_.load(), n_);
+                         e, slot.done_tasks.load(std::memory_order_relaxed), njobs_, parked_.load(), n_);
             stalled();
         }
     }
 }
 
-int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit) {
+int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t seq, uint32_t limit) {
     uint64_t h = head.load(std::memory_order_acquire);
     for (;;) {
-        if ((uint32_t) (h >> 32) != epoch) return -1;
+        if ((uint32_t) (h >> 32) != seq) return -1;
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
         if (i >= n || i >= limit) return -1;
         if (head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return (int) i;
@@ -355,23 +293,23 @@ int ExpertPool::part_row_tail(int part, int parts, int rows, int tail) {
     return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
 }
 
-void ExpertPool::drain_groups(int id, uint32_t epoch) {
+void ExpertPool::drain_groups(int id, DekkerSlot& slot, uint32_t seq) {
     const int G = n_groups_, mine = id >= 0 ? worker_group_[(size_t) id] : group_here();
     for (;;) {
         int g = 0, i = -1;
         for (int k = 0; k < G && i < 0; ++k) {
             g = (mine + k) % G;
-            i = claim_from(ghead_[g].h, epoch, 0xffffu);
+            i = claim_from(ghead_[g].h, seq, 0xffffu);
         }
         if (i < 0) break;
         if (id >= 0) wstate_[(size_t) id].store(i, std::memory_order_relaxed);
         else { hstate_.store(i, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        run_group_task(g, i, epoch);
-        done_.fetch_add(1, std::memory_order_release);
+        run_group_task(g, i, slot, seq);
+        DekkerRing::complete_task(slot);
     }
 }
 
-void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
+void ExpertPool::run_group_task(int g, int i, DekkerSlot& slot, uint32_t seq) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
     if (i < n * pg) {
         const int e = i / pg, part = i % pg;
@@ -394,21 +332,21 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int r1 = lo + gran * part_row_tail(part + 1, pd, (hi - lo) / gran, group_tail_);
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
-        help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
+        help_until_ready(e, slot, seq, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
     native_down_range(e, r0, r1);
 }
 
-void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes) {
+void ExpertPool::help_until_ready(int e, DekkerSlot& slot, uint32_t seq, const uint8_t* down, size_t down_bytes) {
     StallClock clock;
     YieldSpin spin(kYieldEvery);
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         int g = 0, i = -1;
-        for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, epoch, gu_tasks);
+        for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, seq, gu_tasks);
         if (i >= 0) {
-            run_group_task(g - 1, i, epoch);
-            done_.fetch_add(1, std::memory_order_release);
+            run_group_task(g - 1, i, slot, seq);
+            DekkerRing::complete_task(slot);
             continue;
         }
         if (!loaded) {   // nothing left to help with: this part's down rows into the cache meanwhile
@@ -417,25 +355,23 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
             continue;
         }
         spin();
-        if (clock.expired(done_.load(std::memory_order_relaxed))) {
+        if (clock.expired(slot.done_tasks.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
                                  "not finish (%u of %d tasks done) - stopping the engine so the server can start it again",
-                         e, done_.load(), njobs_);
+                         e, slot.done_tasks.load(std::memory_order_relaxed), njobs_);
             stalled();
         }
     }
 }
 
-void ExpertPool::drain(int id, uint32_t epoch) {
-    // A late worker can see a newer mode, but its old epoch cannot claim a new job.
-    // Acquire the group map too, since drain_groups reads it before the first claim.
-    const int mode = mode_.load(std::memory_order_acquire);
+void ExpertPool::drain(int id, DekkerSlot& slot, uint32_t seq) {
+    const int mode = slot.mode;
     if (mode == 9) {
-        drain_groups(id, epoch);
+        drain_groups(id, slot, seq);
         return;
     }
     for (;;) {
-        const int ci = claim(epoch);
+        const int ci = DekkerRing::steal_task(slot, seq);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
@@ -465,12 +401,12 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                     if (!jf.sparse_down)
                         prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
                                              (size_t) (r1 - r0) * jf.d_row);
-                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e, slot);
                 }
                 native_down_range(e, r0, r1);
             }
         }
-        done_.fetch_add(1, std::memory_order_release);
+        DekkerRing::complete_task(slot);
     }
 }
 
@@ -544,15 +480,14 @@ void ExpertPool::tune_step(double ms, double bytes) {
 void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
     // A native batch holds the gate until its last job completes. Drain a previous idle
-    // batch too, before switching to the new callback and publishing the epoch.
+    // batch too, before switching to the new callback and publishing the slot.
     batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_.store(7, std::memory_order_relaxed);
     njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
-    begin_batch(njobs_);   // the host does not drain it
+    idle_seq_ = ring_.publish_slot((uint32_t) njobs_, 7, ctx);   // host does not drain until idle_finish
     idle_live_ = true;
     batch_gate_.release();
 }
@@ -562,7 +497,20 @@ bool ExpertPool::idle_finish(const void* ctx) {
     batch_gate_.acquire();
     const bool ours = idle_live_ && idle_ctx_ == ctx;
     if (ours) {
-        wait_done(njobs_);
+        const uint32_t seq = idle_seq_;
+        DekkerSlot& slot = ring_.slot(seq);
+        const int act = active_.load(std::memory_order_relaxed);
+        // Host joins stealing remaining idle tasks (accelerates mtp_swiglu_avx2 / certified_q8_vhead_avx2).
+        for (;;) {
+            if (idle_halt_.load(std::memory_order_acquire)) break;
+            const int ci = DekkerRing::steal_task(slot, seq);
+            if (ci < 0) break;
+            hstate_.store(ci, std::memory_order_relaxed);
+            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+            idle_fn_(idle_ctx_, ci, act, idle_halt_);
+            DekkerRing::complete_task(slot);
+        }
+        wait_slot_done(seq, njobs_);
         idle_stop();
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
@@ -574,29 +522,18 @@ bool ExpertPool::idle_finish(const void* ctx) {
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);
-    // no job of the idle batch can be claimed from here on (a late worker's claim fails), and the claimed ones end
-    // before the next batch resets `done`
-    uint64_t h = head_.load(std::memory_order_acquire);
-    uint32_t claimed = 0;
-    for (;;) {
-        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
-        claimed = i < n ? i : n;
-        if (i >= n || head_.compare_exchange_weak(h, (h & ~(uint64_t) 0xffffu) | n, std::memory_order_acq_rel,
-                                                  std::memory_order_acquire))
-            break;
-    }
-    wait_done((int) claimed);
+    // Prevent further claims on the idle slot and wait for every already-claimed task to finish.
+    const uint32_t claimed = ring_.abort_slot_begin(idle_seq_);
+    wait_slot_done(idle_seq_, (int) claimed);
     idle_live_ = false;
-    mode_.store(0, std::memory_order_relaxed);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
-    mode_.store(mode, std::memory_order_relaxed);
     njobs_ = n_tasks;
-    const uint32_t e = begin_batch(n_tasks);
-    drain(-1, e);
-    wait_done(n_tasks);
+    const uint32_t seq = ring_.publish_slot((uint32_t) n_tasks, mode);
+    drain(-1, ring_.slot(seq), seq);
+    wait_slot_done(seq, n_tasks);
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -732,21 +669,16 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
         tasks = G * per;
-        mode_.store(9, std::memory_order_release);
         njobs_ = tasks;
-        done_.store(0, std::memory_order_relaxed);
-        const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
-        head_.store(pack_head(ep, 0, 0), std::memory_order_relaxed);
-        for (int g = 0; g < G; ++g) ghead_[g].h.store(pack_head(ep, (uint32_t) per, 0), std::memory_order_release);
-        publish();
-        pend_epoch_ = ep;
+        const uint32_t seq = ring_.peek_next_seq();
+        for (int g = 0; g < G; ++g) ghead_[g].h.store(pack_head(seq, (uint32_t) per, 0), std::memory_order_release);
+        pend_epoch_ = ring_.publish_slot((uint32_t) tasks, 9);
         pend_tasks_ = tasks;
         pend_n_ = n;
         return true;
     }
-    mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
-    pend_epoch_ = begin_batch(tasks);
+    pend_epoch_ = ring_.publish_slot((uint32_t) tasks, 8);
     pend_tasks_ = tasks;
     pend_n_ = n;
     return true;
@@ -759,15 +691,14 @@ void ExpertPool::finish_split_multi_native() {
     if (!batch_held_.load(std::memory_order_acquire)) return;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
-        drain(-1, pend_epoch_);
-        wait_done(pend_tasks_);
+        drain(-1, ring_.slot(pend_epoch_), pend_epoch_);
+        wait_slot_done(pend_epoch_, pend_tasks_);
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-        mode_.store(0, std::memory_order_relaxed);
         pend_tasks_ = 0;
         if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
     }
@@ -799,7 +730,6 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace basalt::kernels::cpu

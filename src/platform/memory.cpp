@@ -219,6 +219,21 @@ uint64_t total_physical_memory() {
 #endif
 }
 
+uint64_t wddm_host_numa_cap(uint64_t dxgi_nonlocal, uint64_t current_usage, uint64_t total_phys,
+                            uint64_t sys_commit_avail, uint64_t nvml_free) {
+    const uint64_t eff_budget = total_phys > 0 ? std::min<uint64_t>(dxgi_nonlocal, total_phys / 2) : dxgi_nonlocal;
+    const uint64_t free_budget = eff_budget > current_usage ? eff_budget - current_usage : 0;
+    const uint64_t reserve = pin_reserve(eff_budget);
+    const uint64_t host_cap = free_budget > reserve ? free_budget - reserve : 0;
+    constexpr uint64_t kCommitReserve = 4ull << 30, kNvmlHeadroom = 512ull << 20, kMaxNvmlDelta = (~uint64_t(0)) / 24ull;
+    const uint64_t commit_cap = sys_commit_avail == ~uint64_t(0) ? ~uint64_t(0)
+        : (sys_commit_avail > kCommitReserve ? sys_commit_avail - kCommitReserve : 0);
+    const uint64_t nvml_cap = nvml_free == ~uint64_t(0) ? ~uint64_t(0)
+        : (nvml_free > kNvmlHeadroom ? ((nvml_free - kNvmlHeadroom) > kMaxNvmlDelta ? ~uint64_t(0)
+                                        : (nvml_free - kNvmlHeadroom) * 24ull) : 0);
+    return std::min(host_cap, std::min(commit_cap, nvml_cap));
+}
+
 // ---------------------------------------------------------------------------------------------------- host regions
 
 #if !defined(_WIN32)
@@ -361,17 +376,26 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                     const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
                     budget = available + std::min<uint64_t>(info.CurrentReservation, budget - available);
                 }
-                const uint64_t reserve = pin_reserve(budget);
-                const uint64_t free = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
-                const uint64_t allowance = free > reserve ? free - reserve : 0;
+                const uint64_t total_phys = total_physical_memory();
+                const uint64_t commit_avail = available_commit().value_or(~uint64_t(0));
+                const uint64_t eff_budget = total_phys > 0 ? std::min<uint64_t>(budget, total_phys / 2) : budget;
+                const uint64_t reserve = pin_reserve(eff_budget);
+                const uint64_t allowance =
+                    wddm_host_numa_cap(budget, info.CurrentUsage, total_phys, commit_avail, ~uint64_t(0));
                 if (!found || allowance < limit) {
                     limit = allowance;
-                    char buf[224];
+                    char buf[288];
                     constexpr double GiB = 1073741824.0;
-                    std::snprintf(buf, sizeof buf,
-                                  "DXGI non-local budget %.2f GiB, mapping allowance %.2f GiB, used %.2f GiB, reserve %.2f GiB",
-                                  (double) info.Budget / GiB, (double) budget / GiB,
-                                  (double) info.CurrentUsage / GiB, (double) reserve / GiB);
+                    int n = std::snprintf(buf, sizeof buf,
+                                          "DXGI non-local budget %.2f GiB, mapping allowance %.2f GiB, used %.2f GiB, reserve %.2f GiB",
+                                          (double) info.Budget / GiB, (double) eff_budget / GiB,
+                                          (double) info.CurrentUsage / GiB, (double) reserve / GiB);
+                    if (total_phys > 0 && total_phys / 2 < budget && n > 0 && (size_t) n < sizeof buf)
+                        n += std::snprintf(buf + n, sizeof buf - (size_t) n, ", half_phys %.2f GiB", (double) (total_phys / 2) / GiB);
+                    const uint64_t commit_cap = commit_avail == ~uint64_t(0) ? ~uint64_t(0)
+                        : (commit_avail > (4ull << 30) ? commit_avail - (4ull << 30) : 0);
+                    if (commit_avail != ~uint64_t(0) && commit_cap <= allowance && n > 0 && (size_t) n < sizeof buf)
+                        (void) std::snprintf(buf + n, sizeof buf - (size_t) n, ", commit %.2f GiB", (double) commit_avail / GiB);
                     why = buf;
                 }
                 found = true;

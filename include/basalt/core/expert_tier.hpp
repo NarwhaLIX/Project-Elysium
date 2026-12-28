@@ -444,6 +444,7 @@ public:
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
+    bool read_prefill_blob(int layer, int e, uint8_t* dst, std::string& err);
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -549,6 +550,7 @@ private:
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
+    bool preallocate_ram_spans(uint64_t est_ram_bytes, bool use_compact_est, std::string& err);
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
@@ -844,7 +846,7 @@ private:
     bool open_direct_staging(uint64_t max_blob);
     bool bind_direct_staging();
     void close_direct_staging();
-    FileReads::Blob make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st = nullptr) const;
+    FileReads::Blob make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st = nullptr, bool prefill = false) const;
     void wait_stage_all();
     void drain_direct_pending();
     void seed_direct_ext();

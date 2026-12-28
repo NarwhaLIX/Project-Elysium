@@ -58,6 +58,10 @@ public:
     int hidden() const { return hidden_; }
     int ff() const { return ff_; }
     bool has_mtp_experts() const { return has_mtp_experts_; }
+    bool mapped_elsewhere() const {
+        return mapped_override_ >= 0 ? mapped_override_ != 0 : has_mtp_experts_;
+    }
+    void set_mapped_elsewhere(bool mapped) { mapped_override_ = mapped ? 1 : 0; }
     const std::vector<std::string>& shard_paths() const {
         static const std::vector<std::string> kEmpty;
         return dir_ ? dir_->shard_paths() : kEmpty;
@@ -94,6 +98,7 @@ private:
     int hidden_ = 0;
     int ff_ = 0;
     bool has_mtp_experts_ = false;
+    int8_t mapped_override_ = -1;   ///< -1 = auto (has_mtp_experts_), 0 = unbuffered, 1 = mapped elsewhere
     std::vector<LayerExpertsMeta> layers_;
     std::vector<std::vector<ExpertEntry>> entries_;
 };

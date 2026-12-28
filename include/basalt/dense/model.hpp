@@ -173,6 +173,7 @@ struct Options {
     bool lossy_fp8_prefill = false;     ///< opt-in lossy W8A8 FP8 prefill (default off)
     bool lossy_fp4_prefill = false;     ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
     bool lossy_gdn_tc = false;          ///< opt-in lossy TF32/BF16 GDN prefill (default off)
+    bool diag_residency_exact = false;  ///< opt-in 0-ULP GPU/CPU NVFP4 decode expert reduction (--diag-residency-exact)
     bool cpu_mtp = false;               ///< run MTP-1L drafter on host DDR5 CPU (0 B GPU VRAM)
     std::shared_ptr<CpuMtpWeights> cpu_mtp_weights;     ///< host-DDR5 MTP-1L weights (when cpu_mtp == true)
     std::shared_ptr<core::ExpertTier> expert_tier;      ///< optional offloaded routed-expert tier

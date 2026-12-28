@@ -145,8 +145,7 @@ void moe_apply_resident_decode(Model& m, const Layer& L, uint16_t* resid, const 
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
         kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
         const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-        kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
-        kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+        kernels::moe::decode_experts_tile(ex, tp, x, n, ms.xh, ms.h16, ms.h_repro, ms.y, m.o.diag_residency_exact, s);
         if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
         kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
     }
@@ -402,8 +401,7 @@ void moe_apply_tier_decode(Model& m, const Layer& L, uint16_t* resid, const floa
             moe_check_cuda(cudaMemcpyAsync(ms.tok, ts.h_tok, (size_t) g_entries * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, s), "moe_tier tok H2D");
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, g_entries};
-            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
-            kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            kernels::moe::decode_experts_tile(ex, tp, x, n, ms.xh, ms.h16, ms.h_repro, ms.y, m.o.diag_residency_exact, s);
         }
         if (fetched > 0) tier.release_fetch(s);
 

@@ -457,17 +457,17 @@ bool Model::ensure_chunk_sized(int want_chunk, std::string& err) {
 
 namespace {
 // The bytes moe_scratch reserves for R rows.
-size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
+size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped, bool repro = false) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
+    const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : (repro ? P * F : 0));
     const size_t a4x = grouped ? std::max(prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H),
                                           prefill::fp4::ozaki_a4_bytes((int64_t) R, (int64_t) H)) : 0;
     const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
                                           prefill::fp4::ozaki_a4_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + (repro ? 23 : 22) * 256;
 }
 
 // A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
@@ -480,7 +480,8 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
                                           prefill::fp4::ozaki_a4_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
-    if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
+    const bool repro = !grouped && m.o.diag_residency_exact;
+    if (!arena.reserve(moe_scratch_bytes(g, R, grouped, repro))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);
@@ -500,6 +501,7 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.exp = arena.take<int32_t>(P);
     ms.xh = arena.take<uint16_t>(R * H);
     ms.h16 = arena.take<uint16_t>(P * F);
+    ms.h_repro = repro ? arena.take<float>(P * F) : nullptr;
     ms.ptr = arena.take<unsigned long long>(P);
     ms.start = arena.take<int32_t>(P + 2);
     ms.n_groups = arena.take<int32_t>(1);
@@ -534,7 +536,7 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
     uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
-    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false, o.diag_residency_exact));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
     if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));

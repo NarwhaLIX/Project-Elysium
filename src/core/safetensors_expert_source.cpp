@@ -157,6 +157,7 @@ void mask_variable_expert_logits(float* logits, int ld, int n_tokens, int e_max,
 
 bool SafetensorsExpertSource::open(const SafetensorsDir& dir, std::string& err) {
     auto reset_state = [&]() {
+        mapped_override_ = -1;
         dir_ = nullptr;
         n_layers_ = max_experts_ = hidden_ = ff_ = 0;
         has_mtp_experts_ = false;

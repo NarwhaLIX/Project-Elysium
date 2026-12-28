@@ -481,6 +481,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
     }
+    if (homes_.ram > 0 && !preallocate_ram_spans(est_ram_bytes, use_compact_est, err)) return false;
     if (!open_base(per_layer_, err)) return false;
     if (any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
@@ -697,7 +698,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if ((homes_.file > 0 || lazy_ram_preload_) && (cover_ > 0 || direct_vram_ssd_)) {
         if (s_.safetensors_source != nullptr) {
             const auto& shards = s_.safetensors_source->shard_paths();
-            if (!shards.empty() && !reads_.open_shards(shards, err, /*mapped_elsewhere=*/false)) return false;
+            const bool mapped = s_.safetensors_source->mapped_elsewhere();
+            if (!shards.empty() && !reads_.open_shards(shards, err, mapped)) return false;
         } else if (s_.fd >= 0) {
             // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
             // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and

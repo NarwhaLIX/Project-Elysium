@@ -102,6 +102,25 @@ struct DirectThreadEvent {
     }
 };
 thread_local DirectThreadEvent tls_sync_event;
+
+HANDLE open_shard_handle(const std::string& p, bool& no_buffering, std::string& err) {
+    constexpr DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    const std::wstring wp = to_wide_path(p);
+    const DWORD flags = (no_buffering ? FILE_FLAG_NO_BUFFERING : 0u) | base_flags;
+    HANDLE h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+    if (h == INVALID_HANDLE_VALUE && no_buffering) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED) {
+            basalt::log::warn("basalt platform", "DirectFile: unbuffered open refused on %s (%s); using cached async reads",
+                              p.c_str(), os_error_text((uint32_t) e).c_str());
+            no_buffering = false;
+            h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, base_flags, nullptr);
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE)
+        err = "DirectFile: cannot open " + p + " (" + os_error_text((uint32_t) GetLastError()) + ")";
+    return h;
+}
 }  // namespace
 
 struct DirectFile::Impl {
@@ -232,12 +251,13 @@ bool DirectFile::open_shards(const std::vector<std::string>& paths, std::string&
     if (paths.empty()) { err = "DirectFile: no shard paths"; return false; }
     // NO_BUFFERING: the cache manager never holds these pages; left out for mapped_elsewhere (NTFS serializes
     // unbuffered reads on mapped files). RANDOM_ACCESS: no read-ahead. OVERLAPPED: async through the port below.
-    const DWORD flags = (mapped_elsewhere ? 0u : FILE_FLAG_NO_BUFFERING) | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-    impl_->no_buffering = !mapped_elsewhere;
+    bool want_direct = !mapped_elsewhere;
+    impl_->no_buffering = want_direct;
     impl_->writable = false;
     for (const std::string& p : paths) {
-        HANDLE h = CreateFileW(to_wide_path(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
-        if (h == INVALID_HANDLE_VALUE) { err = "DirectFile: cannot open " + p + " (" + os_error_text((uint32_t) GetLastError()) + ")"; close(); return false; }
+        HANDLE h = open_shard_handle(p, want_direct, err);
+        if (h == INVALID_HANDLE_VALUE) { close(); return false; }
+        impl_->no_buffering = impl_->no_buffering && want_direct;
         if (impl_->file == INVALID_HANDLE_VALUE) impl_->file = h; else impl_->extra_files.push_back(h);
     }
     return finish_open(paths[0], err, workers);

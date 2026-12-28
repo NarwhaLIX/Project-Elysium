@@ -27,6 +27,45 @@
 
 namespace basalt::core {
 
+namespace {
+int current_cuda_device() { int d = 0; return cudaGetDevice(&d) == cudaSuccess ? d : 0; }
+bool fill_ram_spans(std::vector<core::RamAllocation>& allocs, const std::vector<uint64_t>& spans, uint64_t fallback,
+                    bool all_devices, bool reuse, int dev, std::vector<uint8_t*>* ram_ptrs, const std::string& name, std::string& err) {
+    uint64_t ram_total = 0;
+    for (uint64_t s : spans) ram_total += core::ram_padded(s);
+    const bool huge = !core::pin_reaches_cma(ram_total ? ram_total : fallback);
+    char pci_bus[64] = {};
+    const int numa = cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), dev) == cudaSuccess ? platform::pci_device_numa_node(pci_bus) : -1;
+    allocs.resize(spans.size());
+    for (size_t l = 0; l < spans.size(); ++l) {
+        auto& a = allocs[l];
+        const uint64_t span = spans[l];
+        if (span == 0) { a.reset(); if (ram_ptrs) (*ram_ptrs)[l] = nullptr; continue; }
+        const bool keep = reuse && a.data() && (a.bytes() >= span || (a.allocation_pinned() && a.capacity() >= span));
+        if (!keep) {
+            if (!a.allocate(span, true, huge, all_devices)) { err = name + ": cannot allocate the RAM expert tier"; return false; }
+            if (numa >= 0 && !a.allocation_pinned()) (void) platform::bind_numa_memory(a.data(), span, numa);
+        }
+        if (ram_ptrs) (*ram_ptrs)[l] = a.data();
+    }
+    return true;
+}
+}  // namespace
+
+bool ExpertTier::preallocate_ram_spans(uint64_t est_ram_bytes, bool use_compact_est, std::string& err) {
+    ram_allocations_.clear();
+    if (homes_.ram <= 0) return true;
+    std::vector<uint64_t> spans((size_t) n_layers_, 0);
+    const int homed = std::min(n_expert_, homes_.main + homes_.peer);
+    for (int l = 0; l < n_layers_; ++l)
+        if (use_compact_est && has_per_expert(l))
+            for (int r = homed; r < n_expert_; ++r) spans[(size_t) l] += blob_bytes_at(l, ranked(l, r));
+        else spans[(size_t) l] = s_.layers[(size_t) l].blob_bytes * (uint64_t) (homes_.ram + 1);
+    if (fill_ram_spans(ram_allocations_, spans, est_ram_bytes, !peers_.empty(), false, current_cuda_device(), nullptr, s_.name, err)) return true;
+    ram_allocations_.clear();
+    return false;
+}
+
 void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const {
     main_gbps = peer_gbps = 0.0;
     if (s_.gpus.cards.empty() || peers_.empty()) return;
@@ -181,6 +220,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     cover_ = most;
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
+    if (cover_ <= 0) ram_allocations_.clear();
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
@@ -210,34 +250,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
-    ram_allocations_.resize((size_t) n_layers_);
-    uint64_t ram_total = 0;
-    for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
-    }
-    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
-    int main_device = 0;
-    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
-    char pci_bus[64] = {};
-    const int numa_node = cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), main_device) == cudaSuccess
-                              ? platform::pci_device_numa_node(pci_bus) : -1;
-    for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
-            err = s_.name + ": cannot allocate the RAM expert tier";
-            return false;
-        }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
-        if (numa_node >= 0 && !ram_allocations_[(size_t) l].allocation_pinned())
-            (void) platform::bind_numa_memory(ram_[(size_t) l], span, numa_node);
+    // the layout: one span per layer, reusing pre-allocated HOST_NUMA spans when they fit
+    const int main_device = current_cuda_device();
+    if (cover_ > 0) {
+        std::vector<uint64_t> spans((size_t) n_layers_, 0);
+        for (int l = 0; l < n_layers_; ++l)
+            spans[(size_t) l] = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l]
+                                                         : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+        if (!fill_ram_spans(ram_allocations_, spans, 0, !peers_.empty(), true, main_device, &ram_, s_.name, err)) return false;
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read; when lazy_ram_preload_ is active, RAM slots stay vacant for demand reads)

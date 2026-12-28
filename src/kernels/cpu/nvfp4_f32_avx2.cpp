@@ -69,6 +69,12 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
 }
 
+inline float swiglu_exact_f32(const SwiGlu& s, float g, float u) {
+    if (s.gelu || s.gate_softcap > 0.f) return swiglu(s, g, u);
+    if (s.limit > 0.f) { g = std::fmin(g, s.limit); u = std::fmax(std::fmin(u, s.limit), -s.limit); }
+    return (g / (1.f + (float) std::exp(-(double) g))) * u;
+}
+
 template <typename Fn>
 inline void dispatch_bm(int bm, Fn&& fn) {
     switch (bm) {
@@ -181,11 +187,11 @@ void split_gu_f32_chunk(const uint8_t* gw, const uint8_t* uw, const uint8_t* gs,
             const uint8_t* wr[4] = {gw + (size_t) r * ws, gw + (size_t) (r + 1) * ws, uw + (size_t) r * ws, uw + (size_t) (r + 1) * ws};
             const uint8_t* sr[4] = {gs + (size_t) r * ss, gs + (size_t) (r + 1) * ss, us + (size_t) r * ss, us + (size_t) (r + 1) * ss};
             float res[4]; split_rows_m1<4>(wr, sr, n_g16, d, res);
-            ff[0][r] = swiglu(glu, res[0] * sg, res[2] * su); ff[0][r + 1] = swiglu(glu, res[1] * sg, res[3] * su);
+            ff[0][r] = swiglu_exact_f32(glu, res[0] * sg, res[2] * su); ff[0][r + 1] = swiglu_exact_f32(glu, res[1] * sg, res[3] * su);
         }
         if (r < r1) {
             const uint8_t *wr[2] = {gw + (size_t) r * ws, uw + (size_t) r * ws}, *sr[2] = {gs + (size_t) r * ss, us + (size_t) r * ss};
-            float res[2]; split_rows_m1<2>(wr, sr, n_g16, d, res); ff[0][r] = swiglu(glu, res[0] * sg, res[1] * su);
+            float res[2]; split_rows_m1<2>(wr, sr, n_g16, d, res); ff[0][r] = swiglu_exact_f32(glu, res[0] * sg, res[1] * su);
         }
         return;
     }
@@ -197,7 +203,7 @@ void split_gu_f32_chunk(const uint8_t* gw, const uint8_t* uw, const uint8_t* gs,
             const int b = std::min(a + kTile, r1);
             split_mat_multi<BM>(gw, gs, k, sg, d, ff, a, b);
             split_mat_multi<BM>(uw + (size_t) a * ws, us + (size_t) a * ss, k, su, d, up, 0, b - a);
-            for (int t = 0; t < BM; ++t) for (int r = a; r < b; ++r) ff[t][r] = swiglu(glu, ff[t][r], ub[t][r - a]);
+            for (int t = 0; t < BM; ++t) for (int r = a; r < b; ++r) ff[t][r] = swiglu_exact_f32(glu, ff[t][r], ub[t][r - a]);
         }
     });
 }
@@ -313,7 +319,7 @@ void blk_gu_f32_chunk(const uint8_t* blob, size_t gu_row, size_t up_off, int n, 
         const int b = std::min(a + kTile, r1);
         blk_mat_f32(blob, gu_row, n, sg, x, bm, ff, a, b);
         blk_mat_f32(blob + up_off + (size_t) a * gu_row, gu_row, n, su, x, bm, up, 0, b - a);
-        for (int t = 0; t < bm; ++t) for (int r = a; r < b; ++r) ff[t][r] = swiglu(glu, ff[t][r], ub[t][r - a]);
+        for (int t = 0; t < bm; ++t) for (int r = a; r < b; ++r) ff[t][r] = swiglu_exact_f32(glu, ff[t][r], ub[t][r - a]);
     }
 }
 
@@ -369,7 +375,7 @@ void nvfp4_split_f32_256_gu_rows(const uint8_t* blob, int n_embd, int n_ff, cons
                         const int b = std::min(a + kTile, r1);
                         split_mat_q8(gw, gs, n_embd, sg, qs, nq, qf, a, b);
                         split_mat_q8(uw + (size_t) a * ((size_t) n_embd >> 1), us + (size_t) a * ((size_t) n_embd >> 4), n_embd, su, qs, nq, up, 0, b - a);
-                        for (int t = 0; t < nq; ++t) for (int r = a; r < b; ++r) qf[t][r] = swiglu(glu, qf[t][r], ub[t][r - a]);
+                        for (int t = 0; t < nq; ++t) for (int r = a; r < b; ++r) qf[t][r] = swiglu_exact_f32(glu, qf[t][r], ub[t][r - a]);
                     }
                 },
                 [&](const float* const* xp, int bm, float* const* fp) { split_gu_f32_chunk(gw, uw, gs, us, n_embd, sg, su, glu, xp, bm, fp, r0, r1); });

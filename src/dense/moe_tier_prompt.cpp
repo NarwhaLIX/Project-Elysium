@@ -72,7 +72,9 @@ bool stage_expert_blob(Model& m, int layer, int e, uint64_t blob_b, uint8_t* dst
     }
     if (!ck_cu(cudaStreamSynchronize(s), "moe_tier bounce sync", err)) return false;
     if (const uint8_t* hb = tier.host_backing_blob(layer, e)) std::memcpy(ts.h_stage_bounce, hb, (size_t) blob_b);
-    else if (const core::SafetensorsExpertSource* st_src = tier.safetensors_source()) {
+    else if (tier.reads_open()) {
+        if (!tier.read_prefill_blob(layer, e, ts.h_stage_bounce, err)) return false;
+    } else if (const core::SafetensorsExpertSource* st_src = tier.safetensors_source()) {
         if (!st_src->read_expert_blob(layer, e, ts.h_stage_bounce, err)) return false;
     } else { err = "moe_tier prefill: no source for layer " + std::to_string(layer) + " expert " + std::to_string(e); return false; }
     if (!ck_cu(cudaMemcpyAsync(dst_dev, ts.h_stage_bounce, (size_t) blob_b, cudaMemcpyHostToDevice, s), "moe_tier bounce H2D", err) ||

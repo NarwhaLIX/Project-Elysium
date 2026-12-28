@@ -4,6 +4,7 @@
 // than 64 logical processors has several processor groups.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <thread>
 #include <vector>
@@ -89,6 +90,16 @@ CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capaci
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
+
+/// Whole-L2 hybrid pin plan: P-cores first, then complete L2 E-core clusters until `target_threads` are covered.
+/// `hybrid_l2_cpu_sets` returns opaque OS CPU-set IDs (Windows CPU Set IDs; logical CPU IDs on Linux).
+std::vector<uint32_t> hybrid_l2_cpu_sets(int target_threads);
+std::vector<int> hybrid_l2_logical_cpus(int target_threads);
+/// Pins a worker or the calling thread to one CPU-set ID (1-to-1) or a whole-L2 CPU-set group from `hybrid_l2_cpu_sets`.
+bool pin_thread_to_cpu_set(std::thread& th, uint32_t cpu_set_id);
+bool pin_thread_to_cpu_sets(std::thread& th, const std::vector<uint32_t>& cpu_set_ids);
+bool pin_current_thread_to_cpu_set(uint32_t cpu_set_id);
+void clear_current_thread_cpu_set();
 
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();

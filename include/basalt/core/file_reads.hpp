@@ -42,7 +42,11 @@ public:
         int file_idx = 0;
         uint8_t n_slices = 0;
         Slice slices[6]{};
+        bool prefill = false;
     };
+
+    /// Balanced equal-sector chunk size (<= `max_piece`, aligned to `DirectFile::alignment()`) for prefill reads.
+    static uint32_t balanced_prefill_chunk(uint64_t aligned_len, uint32_t max_piece = 2u << 20);
 
     FileReads() = default;
     ~FileReads();
@@ -97,7 +101,7 @@ private:
     int fd_ = -1;
     std::vector<int> shard_fds_;  ///< owned fallback FDs opened by `open_shards`
     uint32_t piece_bytes_ = 1u << 20;
-    size_t stage_stride_ = (1u << 20) + platform::DirectFile::alignment();
+    size_t stage_stride_ = (2u << 20) + platform::DirectFile::alignment();
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of `stage_stride_` bytes each
     std::vector<Piece> pieces_;
     std::thread thread_;

@@ -4,21 +4,14 @@
 // exactly.  So the pool's job is not to be clever - it is to keep every physical core reading expert bytes for the
 // whole layer, and to be cheap enough that ten dispatches per layer cost less than one expert.
 //
-// WHY A FLAT BATCH AND NOT A RING.  A lock-free SPMC ring is what you need when jobs arrive while others are still
-// being computed.  Here they cannot: the host must SUM all ten outputs before the next layer starts, so a layer is a
-// barrier by construction and the queue never holds more than one batch.  A ring would add a wrap-around to get
-// wrong and buy nothing.  What is kept is the part that matters: `head`/`done` are single fetch_add counters, one
-// claim per worker, no lock.
-//
-// THE COMPLETION PROTOCOL, because this is where a pool usually goes wrong.  `run()` returns once `done == n`; it
-// does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
-// carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the
-// epoch the worker woke for, and a late worker's claim simply fails.  A worker still in the drain loop of a finished
-// batch, or one that wakes late from a sleep, reads the atomic mode to choose a queue. It reads job data only after a
-// successful claim. The host keeps the batch description intact until each claimed job signals `done`. A batch ends
-// with its last job, so a worker descheduled between claims holds up nobody.
+// THE COMPLETION PROTOCOL (preemption-immune 1024-slot Dekker ring; see dekker_ring.hpp). Each batch publishes into
+// its own cache-line-isolated DekkerSlot (`seq` 1..UINT32_MAX, with 0 reserved as the ABA-invalid sentinel). Workers
+// guard slot entry with a seq_cst Dekker pair (`active_workers++` / `slot.seq == seen_seq`), steal via fetch_add, and
+// sleep on C++20 std::atomic<uint32_t>::wait (WaitOnAddress / futex) after spinning. The host joins stealing and
+// returns immediately when `slot.done_tasks >= n_tasks` — a preempted worker never stalls the main thread.
 #pragma once
 
+#include "basalt/kernels/cpu/dekker_ring.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -27,9 +20,7 @@
 #include <cstdio>
 #include <memory>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <semaphore>
 #include <thread>
 #include <vector>
@@ -163,8 +154,8 @@ public:
     /// job index, `jobs` of them (0: one per active worker), with `workers` the active count, and must return soon after
     /// `stop` reads true.  A worker runs its jobs one after another, and a worker can miss the batch, so a job must not
     /// wait for a job after it in index order.  Returns at once unless a driver holds the batch gate (a batch in
-    /// flight), which it waits for: the idle work must never overlap a batch, and the gate is what keeps the `mode_`
-    /// switch to idle from racing a batch's in-flight claims.  The next batch, `idle_stop`
+    /// flight), which it waits for: the idle work must never overlap a batch, and the gate is what keeps the idle slot
+    /// publish from racing a batch's in-flight claims.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
@@ -184,8 +175,8 @@ public:
 
     /// **A PARKED WORKER WAITS THIS LONG, THEN SLEEPS.**  The park spins (see `kYieldEvery`) because a layer's
     /// batches are microseconds apart and a wake-up from the OS costs more than that.  But a wait that never ends
-    /// keeps every worker's core at 100% while the engine waits for a request.  Between requests the workers block on
-    /// `sleep_cv_`.
+    /// keeps every worker's core at 100% while the engine waits for a request.  Between requests the workers block in
+    /// `std::atomic<uint32_t>::wait` inside `DekkerRing`.
     /// NOT only between requests: with most experts in VRAM many layers have no CPU work, so the workers also sleep
     /// mid-request - which the claim protocol above must survive.
     static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
@@ -217,7 +208,7 @@ public:
 
 private:
     void worker(int id);
-    void drain(int id, uint32_t epoch);
+    void drain(int id, DekkerSlot& slot, uint32_t seq);
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
@@ -234,28 +225,22 @@ private:
     /// while the gate/up parts finish, stopping early once they have.
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
     void native_down_range(int e, int r0, int r1);
-    /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
-    int claim(uint32_t epoch);
-    /// claim() on `head`, and only an index below `limit`.
-    static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit);
+    /// Claim from per-group `head` only while matching `seq` and below `limit` (mode 9 grouped native).
+    static int claim_from(std::atomic<uint64_t>& head, uint32_t seq, uint32_t limit);
     /// The grouped native batch (mode 9): `id` >= 0 a worker, -1 the host thread.
-    void drain_groups(int id, uint32_t epoch);
+    void drain_groups(int id, DekkerSlot& slot, uint32_t seq);
     /// Task i of group g's list: its gate/up parts of every expert, then its down parts.
-    void run_group_task(int g, int i, uint32_t epoch);
+    void run_group_task(int g, int i, DekkerSlot& slot, uint32_t seq);
     /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
     /// of down rows at `down` into the cache (prefetch_until_ready).
-    void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
-    /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    void help_until_ready(int e, DekkerSlot& slot, uint32_t seq, const uint8_t* down, size_t down_bytes);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
-    void wait_done(int n);
+    void wait_slot_done(uint32_t seq, int n);
     /// The wait of a fused batch's down part for its expert's quantized intermediate, bounded the same way.
-    void wait_ready(int e);
+    void wait_ready(int e, const DekkerSlot& slot);
     /// After a stall was logged: release the GPU's waits, then stop the process.
     [[noreturn]] static void stalled();
-    /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
-    void publish();
     /// set_active_workers with the gate held.
     void set_active_locked(int k);
     /// One finished pair of the tuning: its time and bytes, then the next run's count (gate held).
@@ -274,13 +259,10 @@ private:
     /// Workers with id < active_ take work, the others block in `active_.wait`; written only while every worker is
     /// parked, before the next publish, and notified.
     std::atomic<int> active_{0};
-    // ---- EACH ATOMIC GETS ITS OWN CACHE LINE.
+    // ---- CACHE-LINE-ISOLATED POOL STATE.
     //
-    // `head_`, `done_`, `parked_` and `epoch_` are the four that workers and the host contend on; sharing a cache
-    // line they would invalidate each other on every access.  The line the host must WRITE to publish work
-    // (`epoch_`) must not be hammered by the very threads waiting for it, so the parked spin carries no counter (a
-    // locked read-modify-write per iteration) and `alignas(64)` stops the four sharing.  `parked_` is read only by
-    // `set_active_workers` and the diagnostics.
+    // `DekkerRing` isolates slot atomics and `job_seq_` on their own 64-byte lines (see dekker_ring.hpp); the parked
+    // spin carries no counter (a locked read-modify-write per iteration would thrash the shared sequence line).
     // Diagnostics: each worker's state (kParked, kSleeping, kBetween, or the job it runs) and the host's (kIdle,
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
@@ -288,25 +270,18 @@ private:
     std::unique_ptr<std::atomic<int32_t>[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
-    alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
-    alignas(64) std::atomic<uint32_t> done_{0};
+    // `parked_` is read only by `set_active_workers`, `split_by_groups`, and `diag` (never on the hot batch path).
     alignas(64) std::atomic<uint32_t> parked_{0};
-    alignas(64) std::atomic<uint32_t> epoch_{0};
-    alignas(64) std::atomic<bool> stop_{false};
-    // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
-    // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
-    alignas(64) std::atomic<uint32_t> sleepers_{0};
-    std::mutex sleep_mu_;
-    std::condition_variable sleep_cv_;
+    DekkerRing ring_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;
     void* idle_ctx_ = nullptr;
+    uint32_t idle_seq_ = 0;
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -361,7 +336,7 @@ private:
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
-    // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
+    // a started batch: its DekkerRing sequence, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;

@@ -138,6 +138,40 @@ CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capaci
 
 }  // namespace detail
 
+namespace {
+struct L2Entry {
+    uint32_t id;
+    int lp;
+    uint8_t eff;
+    uint64_t l2_key;
+};
+
+std::pair<std::vector<uint32_t>, std::vector<int>> pick_hybrid_l2(const std::vector<L2Entry>& e, int target_threads) {
+    std::pair<std::vector<uint32_t>, std::vector<int>> out;
+    const int n = (int) e.size();
+    const int target = (std::min)(target_threads, n);
+    if (target <= 0) return out;
+    uint8_t max_e = 0;
+    for (const auto& x : e) max_e = (std::max)(max_e, x.eff);
+    std::vector<uint8_t> picked((size_t) n, 0);
+    auto take = [&](int k) {
+        picked[(size_t) k] = 1;
+        out.first.push_back(e[(size_t) k].id);
+        out.second.push_back(e[(size_t) k].lp);
+    };
+    for (int i = 0; i < n && (int) out.first.size() < target; ++i) {
+        if (e[(size_t) i].eff == max_e) take(i);
+    }
+    for (int i = 0; i < n && (int) out.first.size() < target; ++i) {
+        if (picked[(size_t) i]) continue;
+        const uint64_t key = e[(size_t) i].l2_key;
+        for (int j = i; j < n; ++j) {
+            if (!picked[(size_t) j] && e[(size_t) j].l2_key == key) take(j);
+        }
+    }
+    return out;
+}
+}  // namespace
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
 
@@ -310,6 +344,63 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
         affinity.Mask |= KAFFINITY(1) << (cpu % 64);
     }
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
+}
+
+static std::vector<L2Entry> discover_hybrid_l2_entries() {
+    ULONG len = 0;
+    (void) GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (!len) return {};
+    std::vector<uint8_t> buf(len);
+    auto* raw = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data());
+    if (!GetSystemCpuSetInformation(raw, len, &len, GetCurrentProcess(), 0)) return {};
+    std::vector<L2Entry> e;
+    for (ULONG off = 0, sz = 0; off + 2u * sizeof(DWORD) <= len; off += sz) {
+        const auto* s = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+        sz = s->Size;
+        if (!sz || sz > len - off) break;
+        if (s->Type == CpuSetInformation && sz >= sizeof(*s) &&
+            s->CpuSet.Group == 0 && s->CpuSet.LogicalProcessorIndex < 64) {
+            const int lp = (int) s->CpuSet.LogicalProcessorIndex;
+            e.push_back({(uint32_t) s->CpuSet.Id, lp, s->CpuSet.EfficiencyClass, 1ULL << lp});
+        }
+    }
+    std::sort(e.begin(), e.end(), [](const L2Entry& a, const L2Entry& b) { return a.lp < b.lp; });
+    DWORD clen = 0;
+    (void) GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+    std::vector<uint8_t> cb(clen);
+    auto* craw = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cb.data());
+    if (clen && GetLogicalProcessorInformationEx(RelationCache, craw, &clen)) {
+        for (DWORD off = 0, sz = 0; off + 2u * sizeof(DWORD) <= clen; off += sz) {
+            const auto* c = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(cb.data() + off);
+            sz = c->Size;
+            if (!sz || sz > clen - off) break;
+            if (c->Relationship != RelationCache || c->Cache.Level != 2 || c->Cache.GroupMask.Group != 0) continue;
+            const uint64_t mask = (uint64_t) c->Cache.GroupMask.Mask;
+            for (auto& x : e) {
+                if (mask & (1ULL << x.lp)) x.l2_key = mask;
+            }
+        }
+    }
+    return e;
+}
+
+bool pin_thread_to_cpu_sets(std::thread& th, const std::vector<uint32_t>& ids) {
+    if (!th.joinable() || ids.empty()) return false;
+    return SetThreadSelectedCpuSets(th.native_handle(), reinterpret_cast<const ULONG*>(ids.data()),
+                                    (ULONG) ids.size()) != 0;
+}
+
+bool pin_thread_to_cpu_set(std::thread& th, uint32_t id) {
+    return pin_thread_to_cpu_sets(th, {id});
+}
+
+bool pin_current_thread_to_cpu_set(uint32_t id) {
+    ULONG u = id;
+    return SetThreadSelectedCpuSets(GetCurrentThread(), &u, 1) != 0;
+}
+
+void clear_current_thread_cpu_set() {
+    (void) SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
 }
 
 bool lower_thread_priority() {
@@ -573,6 +664,45 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
 }
 
+static std::vector<L2Entry> discover_hybrid_l2_entries() {
+    const CpuTopology topo = detect_cpu_topology(false, CpuAffinity::Auto);
+    std::vector<L2Entry> e;
+    std::vector<char> m;
+    for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
+        const int c = topo.worker_cores[i];
+        uint64_t key = (uint64_t) (std::max)(0, c);
+        if (topo.is_hybrid && (int) i >= topo.p_threads && c >= 0) {
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index";
+            for (int idx = 0, lv = 0; idx < 8; ++idx) {
+                std::ifstream level_f(base + std::to_string(idx) + "/level");
+                if (!(level_f >> lv)) break;
+                const std::string list_p = base + std::to_string(idx) + "/shared_cpu_list";
+                if (lv == 2 && read_cpu_list(list_p.c_str(), m)) {
+                    key = (uint64_t) (std::find(m.begin(), m.end(), char{1}) - m.begin());
+                    break;
+                }
+            }
+        }
+        const uint8_t eff = (uint8_t) (!topo.is_hybrid || (int) i < topo.p_threads);
+        e.push_back({(uint32_t) (std::max)(0, c), c, eff, key});
+    }
+    return e;
+}
+
+bool pin_thread_to_cpu_sets(std::thread& th, const std::vector<uint32_t>& ids) {
+    std::vector<int> cpus;
+    cpus.reserve(ids.size());
+    for (uint32_t u : ids) cpus.push_back((int) u);
+    return pin_thread_to_cpus(th, cpus);
+}
+
+bool pin_thread_to_cpu_set(std::thread& th, uint32_t id) {
+    return pin_thread_to_cpus(th, {(int) id});
+}
+
+bool pin_current_thread_to_cpu_set(uint32_t) { return false; }
+void clear_current_thread_cpu_set() {}
+
 bool lower_thread_priority() {
     errno = 0;
     return nice(10) != -1 || errno == 0;
@@ -581,7 +711,8 @@ bool lower_thread_priority() {
 int current_cpu() { return sched_getcpu(); }
 
 #endif
-
+std::vector<uint32_t> hybrid_l2_cpu_sets(int n) { return pick_hybrid_l2(discover_hybrid_l2_entries(), n).first; }
+std::vector<int> hybrid_l2_logical_cpus(int n) { return pick_hybrid_l2(discover_hybrid_l2_entries(), n).second; }
 #if defined(__aarch64__) || defined(_M_ARM64)
 #if defined(_WIN32)
 bool cpu_has_arm_dotprod() { return IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0; }

@@ -65,6 +65,13 @@ struct TilePlan {
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+/// Exact Block-16/32 IEEE-fmaf FP32 decode experts matching the CPU AVX2 FP32 kernels bit-for-bit (0-ULP) for NVFP4_SPLIT
+/// (47) and GGML NVFP4 (40). `h_f32` is device [p.pairs][e.ff] FP32 scratch; `y` is device [pairs][e.hidden] FP32.
+void expert_tile_repro(const Experts& e, const TilePlan& p, const float* x, int rows, float* h_f32, float* y, void* stream);
+/// Decode routed-expert tile dispatch: routes NVFP4_SPLIT/NVFP4 through `expert_tile_repro` when `residency_exact` is true
+/// and `h_repro` is non-null; otherwise runs the fast tensor-core `gate_up_tile` + `down_tile` path.
+void decode_experts_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h16,
+                         float* h_repro, float* y, bool residency_exact, void* stream);
 
 
 /// The peer tier's tile products: a layer whose layout is NVFP4 or MXFP8 (gate, up and down one type, the SwiGLU as the

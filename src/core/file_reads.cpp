@@ -14,6 +14,7 @@ namespace {
 constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
+constexpr uint32_t kPrefillMaxPiece = 2u << 20;
 
 template<class Fn>
 void for_each_span(const FileReads::Blob& b, Fn&& fn) {
@@ -38,6 +39,16 @@ static void close_fd_list(std::vector<int>& fds) {
 
 }  // namespace
 
+uint32_t FileReads::balanced_prefill_chunk(uint64_t aligned_len, uint32_t max_piece) {
+    const uint64_t a = kAlign;
+    const uint64_t mp = std::max<uint64_t>(a, ((uint64_t) max_piece / a) * a);
+    if (aligned_len == 0) return (uint32_t) a;
+    if (aligned_len <= mp) return (uint32_t) (((aligned_len + a - 1) / a) * a);
+    const uint64_t n = aligned_len / mp + (aligned_len % mp != 0 ? 1ull : 0ull);
+    const uint64_t raw = aligned_len / n + (aligned_len % n != 0 ? 1ull : 0ull);
+    return (uint32_t) (((raw + a - 1) / a) * a);
+}
+
 FileReads::~FileReads() {
     if (thread_.joinable()) {
         std::string e;
@@ -55,7 +66,7 @@ bool FileReads::finish_open(std::string& err) {
     if (direct_.is_open()) {
         const uint32_t max_r = direct_.max_read_bytes();
         piece_bytes_ = std::max<uint32_t>((uint32_t) kAlign, (max_r / (uint32_t) kAlign) * (uint32_t) kAlign);
-        stage_stride_ = (size_t) piece_bytes_ + kAlign;
+        stage_stride_ = (size_t) std::max<uint32_t>(piece_bytes_, kPrefillMaxPiece) + kAlign;
         stage_ = (uint8_t*) platform::alloc_aligned(stage_stride_ * kDepth, kAlign);
         if (stage_ == nullptr) { direct_.close(); err = "cannot allocate the file read buffers"; return false; }
     }
@@ -215,8 +226,12 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     for (size_t i = 0; i < blobs.size(); ++i) {
         for_each_span(blobs[i], [&](int fidx, uint64_t off, uint64_t bytes, uint8_t* base_dst, bool is_dn) {
             const uint64_t end = off + bytes;
-            for (uint64_t at = off / kAlign * kAlign; at < end; at += piece_bytes_) {
-                const uint64_t lo = std::max(at, off), hi = std::min(at + piece_bytes_, end);
+            const uint64_t start_at = off / kAlign * kAlign;
+            const uint64_t end_at = (end + kAlign - 1) / kAlign * kAlign;
+            const uint32_t step =
+                blobs[i].prefill ? balanced_prefill_chunk(end_at - start_at, kPrefillMaxPiece) : piece_bytes_;
+            for (uint64_t at = start_at; at < end; at += step) {
+                const uint64_t lo = std::max(at, off), hi = std::min(at + step, end);
                 const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
                 uint8_t* dst = base_dst + (lo - off);
                 // the O_DIRECT contract holds: land the piece in its slot, no staging copy

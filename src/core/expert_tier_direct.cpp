@@ -97,10 +97,11 @@ void ExpertTier::close_direct_staging() {
     direct_pending_.clear();
 }
 
-FileReads::Blob ExpertTier::make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st) const {
+FileReads::Blob ExpertTier::make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st, bool prefill) const {
     FileReads::Blob b{};
     b.dst = dst;
     b.state = st;
+    b.prefill = prefill;
     if (s_.safetensors_source != nullptr) {
         const LayerExpertsMeta* meta = s_.safetensors_source->layer_meta(layer);
         const ExpertEntry* ent = s_.safetensors_source->expert(layer, e);
@@ -122,11 +123,24 @@ FileReads::Blob ExpertTier::make_read_blob(int layer, int e, uint8_t* dst, FileR
     }
     b.off = blob_off_at(layer, e);
     b.bytes = blob_bytes_at(layer, e);
-    if (!has_per_expert(layer) && (size_t) layer < fmt_.size()) {
+    if (!prefill && !has_per_expert(layer) && (size_t) layer < fmt_.size()) {
         const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
         if (f.tail == 0 && f.down_off > 0 && f.down_off < b.bytes) b.gu_bytes = f.down_off;
     }
     return b;
+}
+
+bool ExpertTier::read_prefill_blob(int layer, int e, uint8_t* dst, std::string& err) {
+    if (!reads_.is_open() || dst == nullptr || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) {
+        err = "expert tier: prefill file read unavailable";
+        return false;
+    }
+    drain_direct_pending();
+    if (!reads_.wait(err)) return false;
+    const FileReads::Blob b = make_read_blob(layer, e, dst, nullptr, /*prefill=*/true);
+    if (b.bytes == 0) { err = "expert tier: empty prefill expert blob"; return false; }
+    reads_.start({b});
+    return reads_.wait(err);
 }
 
 void ExpertTier::wait_stage_all() {
@@ -222,7 +236,7 @@ void ExpertTier::seed_direct_ext() {
         for (size_t j = 0; j < n; ++j) {
             const Item& it = items[i + j];
             uint8_t* stage = stage_buf_ + j * stage_stride_;
-            batch.push_back(make_read_blob(it.layer, it.expert, stage));
+            batch.push_back(make_read_blob(it.layer, it.expert, stage, nullptr, /*prefill=*/true));
             spans[j] = {const_cast<uint8_t*>(slot_ptr(it.slot)), src_base + j * stage_stride_, it.bytes};
         }
         reads_.start(batch);

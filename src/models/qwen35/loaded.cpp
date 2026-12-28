@@ -224,6 +224,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     o.lossy_fp8_prefill = req.lossy_fp8_prefill;
     o.lossy_fp4_prefill = req.lossy_fp4_prefill;
     o.lossy_gdn_tc = req.lossy_gdn_tc;
+    o.diag_residency_exact = req.diag_residency_exact;
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already

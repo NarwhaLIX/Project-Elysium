@@ -153,6 +153,10 @@ std::string arena_source_version(const std::string& path);
 uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
 void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
 
+/// The Win11 WDDM HOST_NUMA mapping cap clamped by half physical RAM, commit headroom, and NVML free VRAM.
+uint64_t wddm_host_numa_cap(uint64_t dxgi_nonlocal, uint64_t current_usage, uint64_t total_phys,
+                            uint64_t sys_commit_avail, uint64_t nvml_free = ~uint64_t(0));
+
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
