@@ -11,6 +11,12 @@ basalt_embed_manifest(safetensors_reader_test)
 basalt_cpu_test(NAME safetensors_reader_test COMMAND safetensors_reader_test)
 set_tests_properties(safetensors_reader_test PROPERTIES TIMEOUT 120)
 
+add_executable(safetensors_tokenizer_test tests/core/safetensors_tokenizer_test.cpp)
+target_link_libraries(safetensors_tokenizer_test PRIVATE model_file grammar tokenizer platform warnings)
+basalt_embed_manifest(safetensors_tokenizer_test)
+basalt_cpu_test(NAME safetensors_tokenizer_test COMMAND safetensors_tokenizer_test)
+set_tests_properties(safetensors_tokenizer_test PROPERTIES TIMEOUT 120)
+
 add_executable(nvfp4_split_ozaki_parity tests/kernels/nvfp4_split_ozaki_parity.cu)
 set_target_properties(nvfp4_split_ozaki_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(nvfp4_split_ozaki_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

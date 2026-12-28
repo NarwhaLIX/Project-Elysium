@@ -1,0 +1,261 @@
+"""Direct Hugging Face .safetensors directory serving checks, config synthesis, and tokenizer round-trip."""
+from __future__ import annotations
+
+import errno
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from serve.engine import modelfile
+from serve.models import dialect_for
+from serve.models.qwen import Qwen
+from serve.server import tokenizer_of
+from serve.start_checks import model_file_problems
+
+
+def _byte_alphabet() -> list[str]:
+    out = [""] * 256
+    nxt = 256
+    for b in range(256):
+        if (33 <= b <= 126) or (161 <= b <= 172) or (174 <= b <= 255):
+            out[b] = chr(b)
+        else:
+            out[b] = chr(nxt)
+            nxt += 1
+    return out
+
+
+def _make_tokenizer_json(*, ignore_merges: bool = False, model_type: str = "BPE") -> dict:
+    alpha = _byte_alphabet()
+    vocab = {alpha[b]: b for b in range(256)}
+    merges: list = [
+        "H e",
+        ["l", "l"],
+        "ll o",
+        ["He", "llo"],
+        "u s",
+        ["e", "r"],
+        "us er",
+    ]
+    nxt = 256
+    for m in merges:
+        a, b = m.split(" ") if isinstance(m, str) else m
+        vocab[a + b] = nxt
+        nxt += 1
+    # Duplicate string collision: model.vocab holds "<think>" at 270 while added_tokens holds it at 280.
+    vocab["<think>"] = 270
+    added = [
+        {"id": 280, "content": "<think>", "special": False},
+        {"id": 281, "content": "</think>", "special": False},
+        {"id": 282, "content": "<|im_start|>", "special": True},
+        {"id": 283, "content": "<|im_end|>", "special": True},
+        {"id": 284, "content": "<|endoftext|>", "special": False},
+    ]
+    return {
+        "version": "1.0",
+        "added_tokens": added,
+        "model": {
+            "type": model_type,
+            "ignore_merges": ignore_merges,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
+
+
+def _write_hf_dir(
+    root: Path,
+    *,
+    config: dict | None = None,
+    tokenizer: dict | None = None,
+    compat_tokenizer: bool = False,
+    shard: bool = True,
+    index: bool = False,
+    chat_template_file: str | None = None,
+    tokenizer_config: dict | None = None,
+    generation_config: dict | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    if tokenizer is not None:
+        tdir = root / "tokenizer-compat" if compat_tokenizer else root
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
+    if shard:
+        (root / "model-00001-of-00001.safetensors").write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+    if index:
+        (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}), encoding="utf-8")
+    if chat_template_file is not None:
+        (root / "chat_template.jinja").write_text(chat_template_file, encoding="utf-8")
+    if tokenizer_config is not None:
+        (root / "tokenizer_config.json").write_text(json.dumps(tokenizer_config), encoding="utf-8")
+    if generation_config is not None:
+        (root / "generation_config.json").write_text(json.dumps(generation_config), encoding="utf-8")
+    return root
+
+
+MOE_VLM_CFG = {
+    "model_type": "qwen3_5_moe",
+    "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+    "text_config": {"model_type": "qwen3_5_moe_text", "vocab_size": 290},
+}
+DENSE_CFG = {"model_type": "qwen3_5", "architectures": ["Qwen3_5ForCausalLM"], "vocab_size": 290}
+
+
+class SafetensorsServeTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.dir = Path(self.td.name)
+        patch = mock.patch.object(modelfile, "cache_root", lambda: self.dir / "cache")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.engine_bin = self.dir / "bin" / "basalt"
+        self.engine_bin.parent.mkdir()
+        self.engine_bin.write_text("", encoding="utf-8")
+
+    def _setting(self, model_path: Path, alias: str | None = None):
+        return (SimpleNamespace(model=str(model_path), engine_bin=str(self.engine_bin),
+                                mock_engine=False, config=None, alias=alias),)
+
+    def test_start_checks_model_file_problems(self):
+        ok_dir = _write_hf_dir(self.dir / "ok", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json())
+        self.assertEqual(model_file_problems([self._setting(ok_dir)]), [])
+
+        ok_compat = _write_hf_dir(self.dir / "compat", config=DENSE_CFG, tokenizer=_make_tokenizer_json(),
+                                  compat_tokenizer=True, shard=False, index=True)
+        self.assertEqual(model_file_problems([self._setting(ok_compat)]), [])
+
+        empty = self.dir / "empty"
+        empty.mkdir()
+        probs = model_file_problems([self._setting(empty)])
+        self.assertEqual(len(probs), 1)
+        self.assertIn(f"{empty} is a directory", probs[0])
+        self.assertIn("config.json", probs[0])
+
+        no_cfg = _write_hf_dir(self.dir / "no_cfg", config=None, tokenizer=_make_tokenizer_json())
+        self.assertEqual(len(model_file_problems([self._setting(no_cfg)])), 1)
+
+        no_tok = _write_hf_dir(self.dir / "no_tok", config=MOE_VLM_CFG, tokenizer=None)
+        probs = model_file_problems([self._setting(no_tok)])
+        self.assertEqual(len(probs), 1)
+        self.assertIn("tokenizer.json", probs[0])
+
+        no_shards = _write_hf_dir(self.dir / "no_shards", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(),
+                                  shard=False, index=False)
+        probs = model_file_problems([self._setting(no_shards)])
+        self.assertEqual(len(probs), 1)
+        self.assertIn("safetensors", probs[0])
+
+    def test_model_config_qwen35moe_vlm_and_conversation_dir(self):
+        d = _write_hf_dir(
+            self.dir / "q35moe",
+            config=MOE_VLM_CFG,
+            tokenizer=_make_tokenizer_json(),
+            generation_config={"temperature": 0.7, "top_p": 0.95, "top_k": 20, "repetition_penalty": 1.05},
+            chat_template_file="{{ messages }}",
+        )
+        spec = modelfile.ModelSpec(str(d), alias="q36", engine_words=("--conversation-cache-disk-mib", "4096"))
+        cfg = modelfile.model_config(spec, str(self.engine_bin))
+        self.assertEqual(cfg["arch"], "qwen35moe")
+        self.assertIsNone(cfg["chat_protocol"])
+        self.assertEqual(cfg["model_name"], "q36")
+        self.assertEqual(cfg["sampling"], {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "repetition_penalty": 1.05})
+        self.assertEqual(cfg["args"][:2], ["--model", str(d.resolve())])
+        self.assertIn("--conversation-cache-dir", cfg["args"])
+        conv_dir = cfg["args"][cfg["args"].index("--conversation-cache-dir") + 1]
+        self.assertEqual(Path(conv_dir), Path(cfg["log"]).parent / "conversations")
+        self.assertEqual(cfg["tokenizer"]["chat_template.jinja"], b"{{ messages }}")
+
+        # Explicit --conversation-cache-dir is preserved
+        spec2 = modelfile.ModelSpec(str(d), engine_words=("--conversation-cache-disk-mib", "4096",
+                                                          "--conversation-cache-dir", "/custom"))
+        args2 = modelfile.model_config(spec2, str(self.engine_bin))["args"]
+        self.assertEqual(args2[args2.index("--conversation-cache-dir") + 1], "/custom")
+
+    def test_model_config_qwen35_dense_and_chat_template_variants(self):
+        # 1. list chat_template with default entry
+        d1 = _write_hf_dir(
+            self.dir / "dense_list",
+            config=DENSE_CFG,
+            tokenizer=_make_tokenizer_json(),
+            tokenizer_config={"chat_template": [{"name": "rag", "template": "R"},
+                                                {"name": "default", "template": "DEF_TPL"}]},
+        )
+        cfg1 = modelfile.model_config(modelfile.ModelSpec(str(d1)), str(self.engine_bin))
+        self.assertEqual(cfg1["arch"], "qwen35")
+        self.assertIsNone(cfg1["chat_protocol"])
+        self.assertEqual(cfg1["tokenizer"]["chat_template.jinja"], b"DEF_TPL")
+        self.assertIs(type(dialect_for(cfg1["arch"], "DEF_TPL", cfg1["chat_protocol"])), Qwen)
+
+        # 2. chat_template: None -> cleanly omitted
+        d2 = _write_hf_dir(self.dir / "dense_none", config=DENSE_CFG, tokenizer=_make_tokenizer_json(),
+                           tokenizer_config={"chat_template": None})
+        cfg2 = modelfile.model_config(modelfile.ModelSpec(str(d2)), str(self.engine_bin))
+        self.assertNotIn("chat_template.jinja", cfg2["tokenizer"])
+
+        # 3. missing tokenizer_config.json -> cleanly omitted
+        d3 = _write_hf_dir(self.dir / "dense_missing", config=DENSE_CFG, tokenizer=_make_tokenizer_json())
+        cfg3 = modelfile.model_config(modelfile.ModelSpec(str(d3)), str(self.engine_bin))
+        self.assertNotIn("chat_template.jinja", cfg3["tokenizer"])
+        self.assertNotEqual(cfg1["log"], cfg3["log"])
+
+    def test_tokenizer_unique_keys_merges_and_server_round_trip(self):
+        d = _write_hf_dir(self.dir / "tok_rt", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json())
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(d)), str(self.engine_bin))
+        files = cfg["tokenizer"]
+        self.assertEqual(files["tokenizer.json"], b'{"pre": "qwen35"}')
+        self.assertFalse(files["merges.txt"].endswith(b"\n"))
+        vocab = json.loads(files["vocab.json"].decode("utf-8"))
+        types = json.loads(files["token_type.json"].decode("utf-8"))
+        self.assertEqual(len(vocab), 290)
+        self.assertEqual(len(types), 290)
+        self.assertEqual(vocab["[DUP270]"], 270)
+        self.assertEqual(types[270], 5)
+        self.assertEqual(vocab["<think>"], 280)
+        self.assertEqual(types[280], 4)
+        self.assertEqual(vocab["<|im_start|>"], 282)
+        self.assertEqual(types[282], 3)
+        self.assertEqual(vocab["<|endoftext|>"], 284)
+        self.assertEqual(types[284], 3)
+        self.assertEqual(vocab["[PAD289]"], 289)
+        self.assertEqual(types[289], 5)
+
+        # End-to-end round-trip through serve.server.tokenizer_of (requires tools/ on sys.path)
+        tok = tokenizer_of(files)
+        text = "<|im_start|>user\nHello<|im_end|>"
+        ids = tok.encode(text, parse_special=True)
+        self.assertEqual(ids[0], 282)
+        self.assertEqual(ids[-1], 283)
+        self.assertEqual(len(ids), 5)  # <|im_start|>, merged 'user', '\n', merged 'Hello', <|im_end|>
+        self.assertEqual(tok.decode(ids), text)
+
+    def test_rejections_arch_vision_ignore_merges_and_cache_perms(self):
+        bad_arch = _write_hf_dir(self.dir / "llama", config={"model_type": "llama", "vocab_size": 290},
+                                 tokenizer=_make_tokenizer_json())
+        with self.assertRaisesRegex(ValueError, r"\.basalt"):
+            modelfile.model_config(modelfile.ModelSpec(str(bad_arch)), str(self.engine_bin))
+
+        good = _write_hf_dir(self.dir / "good", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json())
+        for vmode in (True, "dynamic", "cpu"):
+            with self.subTest(vision=vmode), self.assertRaisesRegex(ValueError, "text-only"):
+                modelfile.model_config(modelfile.ModelSpec(str(good), vision=vmode), str(self.engine_bin))
+
+        ign = _write_hf_dir(self.dir / "ign", config=MOE_VLM_CFG,
+                            tokenizer=_make_tokenizer_json(ignore_merges=True))
+        with self.assertRaisesRegex(ValueError, "ignore_merges"):
+            modelfile.model_config(modelfile.ModelSpec(str(ign)), str(self.engine_bin))
+
+        exc = PermissionError(errno.EACCES, "Permission denied")
+        with mock.patch.object(Path, "mkdir", side_effect=exc), self.assertRaises(PermissionError) as err:
+            modelfile.model_config(modelfile.ModelSpec(str(good)), str(self.engine_bin))
+        self.assertIn("engine.log", str(err.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

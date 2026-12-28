@@ -94,11 +94,11 @@ Executed twice under identical protocol on display-attached Windows 11 (`12 GB` 
 
 ## 5. Separate Direct-HF Side-Table (Asymmetric — Never Conflated with Stock Basalt 1v1s)
 
-Stock Basalt (`8799025`) cannot load raw multi-shard HF `.safetensors` checkpoints directly. Direct-HF `0×`-conversion models are tracked separately (CLI / `basalt-bench --eos-ids` without `grammar` until PR-2 wires `basalt serve`, for comparison against external engines such as `llama.cpp` or `Magnitude`, never merged into Stock Basalt 1v1 tables):
+Stock Basalt (`8799025`) cannot load raw multi-shard HF `.safetensors` checkpoints directly. Direct-HF `0×`-conversion checkpoints (`qwen35`/`qwen35moe` text-only directories across `basalt serve`, `basalt doctor`, and `basalt-bench -t conv,struct,prose,grammar`) are tracked separately for comparison against external engines such as `llama.cpp` or `Magnitude`, never merged into Stock Basalt 1v1 tables:
 
-| ID | Checkpoint (HF `.safetensors`) | Arch & Status at `61160e8` | Capabilities Exercised | Result |
+| ID | Checkpoint (HF `.safetensors`) | Arch & Status | Capabilities Exercised | Result |
 | :---: | :--- | :--- | :--- | :---: |
-| **S1** | `Qwen3.5-122B-A10B` NVFP4 (`9` shards) | `qwen35moe` (**supported, CLI/dry-run until PR-2**) | Direct-HF `0×` conversion, multi-shard `io_uring`, Layer-Outer prefill, `CpuMtpDrafter` (`0 B` VRAM), `W6-02b` SSD leaf shedding | — |
+| **S1** | `Qwen3.5-122B-A10B` NVFP4 (`9` shards) | `qwen35moe` (**supported, text-only dir**) | Direct-HF `0×` conversion, multi-shard `io_uring`, Layer-Outer prefill, `CpuMtpDrafter` (`0 B` VRAM), `W6-02b` SSD leaf shedding | — |
 | **S2** | `Qwen3-235B-A22B` NVFP4 | Absent (`qwen3moe` not in `61160e8`) | Deferred pending adapter support | `N/A` |
 | **S3** | `Qwen3-Coder-480B-A35B` NVFP4 | Absent (`qwen3moe` not in `61160e8`) | Deferred pending adapter support | `N/A` |
 
@@ -137,8 +137,8 @@ bin/basalt-bench --hardware
 bin/basalt-bench --model <PATH_TO_MODEL.basalt> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
 bin/basalt-bench --model <PATH_TO_MODEL.basalt> --spec 0 -t conv,struct,prose -r 3 --seed 1 -o json
 
-# Direct HF .safetensors CLI / basalt-bench sweep (pass --eos-ids and omit grammar until PR-2 lands)
-bin/basalt-bench --model <PATH_TO_HF_SAFETENSORS_DIR> --eos-ids 248044,248046 -t conv,struct,prose -r 3 --seed 1 -o json
+# Direct HF .safetensors basalt-bench sweep (qwen35/qwen35moe directories; no manual --eos-ids needed)
+bin/basalt-bench --model <PATH_TO_HF_SAFETENSORS_DIR> -t conv,struct,prose,grammar -r 3 --seed 1 -o json
 
 # Paired 1v1 server startup (.basalt packs; run Stock 8799025 and Elysium separately; verify /health purity)
 bin/basalt serve <PACK.basalt> --port 18082 --kv <fp16|int8|fp8> --max-context 36864 --max-running 1 --spec 0 --prompt-cache 0 --grammar on --reproducible

@@ -713,9 +713,8 @@ ConversationsToStore conversation_cache_to_store(ConversationCache& cache, Conve
     return r;
 }
 
-uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
-    uint64_t h = seed, size = 0;
-    basalt::platform::file_size(path, size);
+namespace {
+uint64_t hash_one_file(const std::string& path, uint64_t h, uint64_t size) {
     h = conversation_store_hash(&size, sizeof size, h);
     const int fd = basalt::platform::open_fd_utf8(path);
     std::vector<uint8_t> buf((size_t) 64 << 10);
@@ -726,6 +725,27 @@ uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
         h = conversation_store_hash(buf.data(), (size_t) n, h);
     }
     basalt::platform::close_fd(fd);
+    return h;
+}
+}  // namespace
+
+uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
+    uint64_t size = 0;
+    if (basalt::platform::file_size(path, size)) return hash_one_file(path, seed, size);
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(path, files)) return hash_one_file(path, seed, 0);
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    uint64_t h = conversation_store_hash("dir", 3, seed);
+    const bool slash = !path.empty() && (path.back() == '/' || path.back() == '\\');
+    for (const auto& f : files) {
+        if (f.name != "config.json" && f.name != "model.safetensors.index.json" && !f.name.ends_with(".safetensors"))
+            continue;
+        h = conversation_store_hash(f.name.data(), f.name.size() + 1, h);
+        const std::string full = slash ? (path + f.name) : (path + "/" + f.name);
+        uint64_t fsz = 0;
+        basalt::platform::file_size(full, fsz);
+        h = hash_one_file(full, h, fsz);
+    }
     return h;
 }
 

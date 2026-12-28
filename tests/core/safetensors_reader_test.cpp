@@ -1,6 +1,7 @@
 // tests/core/safetensors_reader_test.cpp - CPU tests for multi-shard HF safetensors reader,
 // unbounded JSON quant manifests, exact FP64 host transforms, SafetensorsExpertSource, C-20a masking,
 // lossless default flags, and optional real cached HF snapshot verification + dump for Python cross-check.
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
@@ -759,6 +760,42 @@ void test_d11_header_and_slice_bounds() {
     }
 }
 
+void test_conversation_store_hash_dir() {
+    TempDirGuard td_a("conv_hash_a"), td_b("conv_hash_b"), td_c("conv_hash_c"), td_empty("conv_hash_empty");
+    const std::string cfg1 = "{\"model_type\":\"qwen3_5_moe\",\"vocab_size\":64}";
+    const std::string cfg2 = "{\"model_type\":\"qwen3_5_moe\",\"vocab_size\":128}";
+    std::vector<uint8_t> w1(128, 0x11), w2(128, 0x22);
+    check(write_text(td_a.dir / "config.json", cfg1) &&
+          write_shard(td_a.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w1}}) &&
+          write_text(td_b.dir / "config.json", cfg2) &&
+          write_shard(td_b.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w1}}) &&
+          write_text(td_c.dir / "config.json", cfg1) &&
+          write_shard(td_c.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w2}}),
+          "conv_hash: write HF directory fixtures");
+    const uint64_t seed = 0x123456789abcdef0ull;
+    const uint64_t ha1 = conversation_store_hash_file(from_path(td_a.dir), seed);
+    const uint64_t ha2 = conversation_store_hash_file(from_path(td_a.dir), seed);
+    const uint64_t hb = conversation_store_hash_file(from_path(td_b.dir), seed);
+    const uint64_t hc = conversation_store_hash_file(from_path(td_c.dir), seed);
+    const uint64_t he = conversation_store_hash_file(from_path(td_empty.dir), seed);
+    check(ha1 == ha2, "conv_hash: HF directory hash is deterministic");
+    check(ha1 != hb, "conv_hash: distinct config.json yields distinct directory identity");
+    check(ha1 != hc, "conv_hash: identical-size shard byte change yields distinct directory identity");
+    check(ha1 != he, "conv_hash: populated HF directory differs from empty directory");
+    std::string home;
+    if (const char* up = std::getenv("USERPROFILE")) home = up;
+    else if (const char* hm = std::getenv("HOME")) home = hm;
+    if (!home.empty()) {
+        const fs::path snap = to_path(home) / ".cache" / "huggingface" / "hub" /
+                              "models--Cadododoom--Qwen3.6-35B-A3B-TextOnly-FP4" / "snapshots" /
+                              "d5a133031b08a21f59c8c57478c1ef1134e66e64";
+        if (fs::exists(snap)) {
+            const uint64_t hs = conversation_store_hash_file(from_path(snap), seed);
+            check(hs != he && hs != ha1, "conv_hash: live symlinked Qwen3.6-35B snapshot hashes real shard bytes");
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -767,6 +804,7 @@ int main(int argc, char** argv) {
     test_fix1b_fp8_hardening();
     test_fix1a_expert_source();
     test_d11_header_and_slice_bounds();
+    test_conversation_store_hash_dir();
 
     std::string dump_root;
     for (int i = 1; i + 1 < argc; ++i)

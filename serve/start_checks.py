@@ -8,6 +8,7 @@ from pathlib import Path
 
 from serve.config import check_engine_flags
 from serve.engine import suspend
+from serve.engine.safetensors_dir import safetensors_dir_problem
 from serve.engine.vision import check_gpu, gpu_text
 
 
@@ -24,7 +25,9 @@ def model_file_problems(settings) -> list[str]:
         else:
             who, where = "model", " (--model)"
         if os.path.isdir(m.model):
-            why = f"{m.model} is a directory, not a model file"
+            why = safetensors_dir_problem(m.model)
+            if why is None:
+                continue
         elif not os.path.exists(m.model):
             why = f"file not found: {m.model}"
         else:

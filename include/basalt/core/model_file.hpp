@@ -38,7 +38,7 @@ struct FileRange {
     FileRange() = default;
     explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0) : path(std::move(p)), offset(off), bytes(n) {}
 
-    bool empty() const { return path.empty(); }
+    bool empty() const { return !held && path.empty(); }
     /// Whether the file exists and, for a bounded range, holds the range.
     bool exists() const;
     /// The range's size (the file's size past `offset` when unbounded); 0 when the file cannot be read.
@@ -96,6 +96,7 @@ public:
         uint64_t offset = 0;
         uint64_t bytes = 0;
         std::string path;   ///< the part file that holds it; `offset` is inside that file
+        std::shared_ptr<const std::vector<uint8_t>> held;
     };
 
     /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
@@ -126,14 +127,17 @@ public:
     bool register_gguf_view(std::string& err) const;
 
 private:
+    void ensure_safetensors_tokenizer() const;
+
     std::string path_;
     uint64_t file_bytes_ = 0, pack_bytes_ = 0;
     std::vector<std::string> part_paths_;
-    std::vector<Section> sections_;
+    mutable std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
     ModelSourceKind source_kind_ = ModelSourceKind::Basalt;
     std::shared_ptr<SafetensorsDir> safetensors_;
+    mutable bool tokenizer_loaded_ = false;
 };
 
 /// Where each loader reads from: the sections of the .basalt.

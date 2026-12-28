@@ -80,7 +80,8 @@ endif()
 # place, link the one copy.
 add_library(model_file STATIC
   ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp
-  ${BASALT_CMAKE_ROOT}/src/core/safetensors_reader.cpp)
+  ${BASALT_CMAKE_ROOT}/src/core/safetensors_reader.cpp
+  ${BASALT_CMAKE_ROOT}/src/core/safetensors_tokenizer.cpp)
 target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)
 

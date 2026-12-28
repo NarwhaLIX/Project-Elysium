@@ -2,6 +2,7 @@
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/safetensors_reader.hpp"
+#include "basalt/core/safetensors_tokenizer.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
@@ -335,6 +336,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     part_paths_.clear();
     meta_ = Json{};
     meta_loaded_ = false;
+    tokenizer_loaded_ = false;
     source_kind_ = ModelSourceKind::Basalt;
     safetensors_.reset();
     if (is_safetensors_path(path)) {
@@ -442,7 +444,15 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     return true;
 }
 
+void ModelFile::ensure_safetensors_tokenizer() const {
+    if (tokenizer_loaded_ || source_kind_ != ModelSourceKind::Safetensors || !safetensors_) return;
+    tokenizer_loaded_ = true;
+    populate_safetensors_tokenizer(path_, *safetensors_, sections_);
+}
+
 const ModelFile::Section* ModelFile::find(const std::string& name) const {
+    if (source_kind_ == ModelSourceKind::Safetensors && !tokenizer_loaded_ && name.starts_with("tokenizer/"))
+        ensure_safetensors_tokenizer();
     for (const Section& s : sections_)
         if (s.name == name) return &s;
     return nullptr;
@@ -451,13 +461,16 @@ const ModelFile::Section* ModelFile::find(const std::string& name) const {
 FileRange ModelFile::range(const std::string& name) const {
     const Section* s = find(name);
     // an empty section reads as absent (a zero size would mean "to the end of the file")
-    if (s == nullptr || s->bytes == 0) return {};
-    return FileRange(s->path, s->offset, s->bytes);
+    if (s == nullptr || (s->held ? s->held->empty() : s->bytes == 0)) return {};
+    FileRange r(s->path.empty() ? path_ : s->path, s->held ? 0 : s->offset, s->held ? s->held->size() : s->bytes);
+    r.held = s->held;
+    return r;
 }
 
 bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const {
     const Section* s = find(name);
     if (s == nullptr) { err = path_ + " has no '" + name + "' section"; return false; }
+    if (s->held) { out = *s->held; return true; }
     out.resize((size_t) s->bytes);
     if (s->bytes == 0) return true;
     return read_range_at(FileRange(s->path, s->offset, s->bytes), 0, out.data(), s->bytes, err);

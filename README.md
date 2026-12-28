@@ -18,9 +18,9 @@
 Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Core snapshot: `main @ 61160e8` (Stages E0–E3 Core complete).
 
 > [!IMPORTANT]
-> **Load Hugging Face `.safetensors` directly — zero conversion (CLI & `--gpu-plan` today; `basalt serve` lands in PR-2).**
+> **Load Hugging Face `.safetensors` directly — zero conversion (`qwen35` / `qwen35moe` text-only).**
 >
-> **Point `bin/basalt` directly at a sharded HF checkpoint folder (`qwen35moe` / `qwen35`) with zero offline `.basalt` repack.** Synthesizes a `VirtualGguf` view (`no_mmap=true`), indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`. Direct `.safetensors` is currently CLI/dry-run-only (`bin/basalt --model <DIR> --tokens ...`, `bin/basalt --gpu-plan --model <DIR>`, or `bin/basalt-bench --model <DIR> --eos-ids <IDS>` without `grammar`); `bin/basalt serve` and `bin/basalt doctor` use `.basalt` packs until PR-2 lands.
+> **Point `bin/basalt serve`, `bin/basalt doctor`, `bin/basalt --serve`, or `bin/basalt-bench` directly at a sharded Hugging Face checkpoint directory (`qwen35moe` / `qwen35`) with zero offline `.basalt` repack.** Synthesizes a `VirtualGguf` view (`no_mmap=true`) and lazy in-memory `tokenizer/*` sections, indexes raw multi-shard experts in place as `SliceSpec[2..6]` with variable per-layer expert counts `E_l`, and parses ModelOpt / compressed-tensors manifests for `NVFP4_SPLIT=47`, `BF16`, and `F8_E4M3`. Direct `.safetensors` serving is directory-only and text-only (`--vision`, single-shard direct serve paths, and non-`qwen35`/`qwen35moe` HF families require `.basalt` packs or CLI-only flags).
 
 - **Exact-by-default Blackwell math**
   - **Ozaki-FP4 (`S=3`)** (`qwen35moe` HF `.safetensors` `Type-47` only): 3-slice dyadic EFT quantization feeding split-plane FP4 Blackwell GEMM / MoE SwiGLU kernels with exact IEEE `expf` (zero `__expf`, zero fast-math), `0-ULP` row independence, and `gridDim.y` chunking past `65,535`. (`.basalt` `qwen35moe` `Type-40` uses W4A16 prefill.)
@@ -154,7 +154,7 @@ bin/basalt doctor                   # Windows PowerShell: .\bin\basalt.exe docto
 
 ### 3. Configure and serve
 
-Create `basalt_config.json` pointing to a `.basalt` pack (direct HF `.safetensors` for `qwen35`/`qwen35moe` is currently CLI/dry-run-only via `bin/basalt --model <DIR> --tokens ...` or `bin/basalt --gpu-plan --model <DIR>`, with `basalt serve` support landing in PR-2):
+Create `basalt_config.json` pointing to a `.basalt` pack **or** directly to a Hugging Face `qwen35`/`qwen35moe` `.safetensors` checkpoint directory (text-only; `--vision`, single-shard direct serve paths, and non-`qwen35*` HF families require `.basalt` packs):
 
 ```json
 {
@@ -197,10 +197,9 @@ $body = '{"model":"default","messages":[{"role":"user","content":"Reply with the
 python3 tools/check_lossless_purity.py
 python3 tools/check_graveyard_blocklist.py
 bin/basalt-bench --hardware
-bin/basalt-bench --model <MODEL.basalt> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
-# Direct HF .safetensors CLI / dry-run (pass --eos-ids and omit grammar in basalt-bench until PR-2):
+bin/basalt-bench --model <MODEL.basalt_or_HF_SAFETENSORS_DIR> -t conv,struct,prose,grammar -p 16384,32768,65536 -r 3 --seed 1 -o json
+# Dry-run memory plan (0 B CUDA allocation) on a raw HF .safetensors directory:
 bin/basalt --gpu-plan --model <HF_SAFETENSORS_DIR>
-bin/basalt-bench --model <HF_SAFETENSORS_DIR> --eos-ids 248044,248046 -t conv,struct,prose -r 3 --seed 1 -o json
 ```
 
 ---
@@ -222,15 +221,15 @@ bin/basalt-bench --model <HF_SAFETENSORS_DIR> --eos-ids 248044,248046 -t conv,st
 
 ## Models
 
-Supply `.basalt` packs (or HF `.safetensors` directories for `qwen35`/`qwen35moe` CLI/dry-run). Full 11-model matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
+Supply `.basalt` packs (or Hugging Face `.safetensors` checkpoint directories for text-only `qwen35`/`qwen35moe`). Full 11-model matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
 
 | Model | Context | Elysium stack | Input | Format |
 | :--- | :---: | :--- | :--- | :--- |
 | [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (FP32 GDN, standalone `adapt()` + OS `mmap`) | text, image, video | `.basalt` |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text, image | `.basalt` |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (safetensors CLI, FP32 GDN, `TreeWY`) | text, image, video | `.basalt` or HF `.safetensors` (CLI) |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (direct HF safetensors, FP32 GDN, `TreeWY`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (FP32 GDN, standalone `adapt()` + OS `mmap`) | text, image, video | `.basalt` |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (full Elysium stack + RLS + E3 exact) | text, image, video | `.basalt` or HF `.safetensors` (CLI) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (full Elysium stack + RLS + E3 exact) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
 | [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`ExpertTier`, `kBusShareMin=0`) | text, image | `.basalt` |
 | [Inkling 2 Mini](docs/models/inkling2.md) | 1M | `inkling2` (`--serve` only) | text, image | `.basalt` |
 | [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`, `kBusShareMin=0`) | text | `.basalt` |
