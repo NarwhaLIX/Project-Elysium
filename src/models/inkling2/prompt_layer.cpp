@@ -387,6 +387,33 @@ bool Prompt::experts_mxfp8(const LayerWeights& w, int n, int rows) {
 bool Prompt::experts_fp4(const LayerWeights& w, int n, int rows) {
     const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
     const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+    if (!m_.flags().lossy_fp4_prefill && ((E | F) & 63) == 0 && n <= 1024) {
+        const bool small_m = pairs <= n * 12;
+        fp4::ozaki_plan_blocks(b().bounds, n, b().blk_off, small_m, strm());
+        fp4::ozaki_quantize_type40_f32(b().nrm, nullptr, rows, E, E, b().a4x, strm());
+        fp4::OzakiMoeArgs gu{};
+        gu.base = w.experts; gu.stride = w.expert_stride;
+        gu.bounds = b().bounds; gu.blk_off = b().blk_off; gu.ids = b().tok;
+        gu.n_experts = n; gu.hidden = E; gu.ff = F;
+        gu.blocks = fp4::ozaki_max_blocks(pairs, n, small_m);
+        gu.w_rows = 2 * F; gu.w_cols = E; gu.a4 = b().a4x; gu.a4_rows = rows;
+        gu.swiglu = true; gu.tail_off = L.bytes - 16;
+        gu.gate_softcap = g_.gate_softcap; gu.up_softcap = g_.up_softcap;
+        auto* h_bf16 = reinterpret_cast<uint16_t*>(b().h);
+        gu.dst_bf16 = h_bf16; gu.ld_dst = F; gu.small_m = small_m;
+        if (!staged_ready(w)) return false;
+        fp4::ozaki_moe_type40(gu, strm());
+        fp4::ozaki_quantize_type40_bf16(h_bf16, nullptr, pairs, F, F, b().a4h, strm());
+        fp4::OzakiMoeArgs d = gu;
+        d.swiglu = false; d.ids = nullptr; d.gate_softcap = 0.0f; d.up_softcap = 0.0f;
+        d.w_off = L.down_off; d.w_rows = E; d.w_cols = F;
+        d.a4 = b().a4h; d.a4_rows = pairs; d.dst_bf16 = nullptr; d.dst_f32 = b().gu;
+        d.dst_ids = b().dst; d.ld_dst = E;
+        fp4::ozaki_moe_type40(d, strm());
+        if (w.slot_map && !staging_read()) return false;
+        moe_combine(b().gu, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+        return true;
+    }
     fp4::plan_blocks(b().bounds, n, b().tile_off, b().blk_off, strm());
     fp4::quantize_tokens(b().nrm, rows, E, E, b().a4x, b().gsx, strm(), true);
     fp4::Product gu;

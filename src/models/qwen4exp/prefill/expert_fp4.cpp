@@ -64,8 +64,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
-    // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
-    // expert is resident under TP
+    // TP=2: Ozaki-S3 runs independent local 3-slice quant per rank (no tp_amax_exchange); lossy S=1 runs together
+    // via run_batches_tp so both ranks share one full-row amax. Every expert is resident under TP.
     const bool tp = m.tp_sync != nullptr;
     std::vector<fp4::Batch> tp_batches;
     for (int32_t e = 0; e < E;) {
@@ -118,8 +118,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
-        if (tp && k == k0) { tp_batches.push_back(b); continue; }
-        if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
+        if (tp && k > k0) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
+        if (tp && !ozaki_ok) { tp_batches.push_back(b); continue; }
         if (ozaki_ok) {
             run_ozaki_type40_batch(b.blob, b.n, off_dev + e0, fp.blk_off, fp.blobs, m.src_dev, fp.a4x, T,
                                    reinterpret_cast<uint16_t*>(m.H), fp.a4h, T * K, T * K, off_dev + e0,
@@ -136,7 +136,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             give_back(consumed);
         }
     }
-    if (tp) {   // E > 0: never empty, so both ranks reach the exchange
+    if (tp && !ozaki_ok) {   // E > 0: never empty, so both ranks reach the exchange
         fp4::TpAmax h;
         h.buf = m.tp_amax;
         h.rank = m.tp_sync->rank;

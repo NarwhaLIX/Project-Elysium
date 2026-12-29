@@ -362,10 +362,16 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     return true;
 }
 
-// Whether layer `l` can run its prompt routed experts on the GPU-grouped 2-term W4A8 FP4 tensor-core kernels.
+// Whether layer `l` can run its prompt routed experts on the GPU-grouped FP4 tensor-core kernels (Ozaki-S3 or S=2).
 bool Session::fp4_bufs_fit(int R) const {
     namespace fp4 = basalt::prefill::fp4;
     const int64_t np = (int64_t) R * g_.n_used;
+    if (!m_.flags().lossy_fp4_prefill) {
+        const size_t out_b = ((size_t) np * std::max<size_t>((size_t) g_.n_ff_exp * 2, (size_t) g_.n_latent * 4) + 255) & ~(size_t) 255;
+        const size_t a4h_b = (fp4::ozaki_a4_bytes(np, g_.n_ff_exp) + 255) & ~(size_t) 255;
+        const size_t a4x_b = (fp4::ozaki_a4_bytes(R, g_.n_latent) + 255) & ~(size_t) 255;
+        return a4x_b <= h_bytes_ && out_b <= pair_rows_bytes_ && a4h_b <= gu_bytes_;
+    }
     const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
     const size_t a4h_b = (fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
     const size_t a4x_b = (2 * fp4::token_bytes(R, g_.n_latent) + 255) & ~(size_t) 255;

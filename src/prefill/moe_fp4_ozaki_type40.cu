@@ -168,18 +168,24 @@ void ozaki_quantize_type40_f32(const float* x, const int32_t* ids, int64_t rows,
     launch_quant_type40<float>(x, ids, rows, cols, ld, a4, stream, uf, row_begin, row_end, a4_rows, "quantize f32");
 }
 
+void ozaki_moe_type40_unaligned(const OzakiMoeArgs& m, void* stream);
+
 void ozaki_moe_type40(const OzakiMoeArgs& m, void* stream) {
     if (m.n_experts <= 0 || m.blocks <= 0 || m.w_rows <= 0) return;
-    if (m.w_cols <= 0 || (m.w_cols & 127) != 0 || m.a4 == nullptr || m.a4_rows <= 0) {
-        basalt::log::error("basalt", "prefill ozaki-fp4 type40: aligned path requires (K&127)==0 and valid a4 (K=%lld)", (long long) m.w_cols);
+    if (m.w_cols <= 0 || (m.w_cols & 63) != 0 || m.a4 == nullptr || m.a4_rows <= 0) {
+        basalt::log::error("basalt", "prefill ozaki-fp4 type40: requires (K&63)==0 and valid a4 (K=%lld)", (long long) m.w_cols);
         core::end_engine(1);
     }
     const size_t row_bytes = (size_t) (m.w_cols >> 6) * 36u;
     const uintptr_t align_mask = (uintptr_t) row_bytes | (uintptr_t) m.w_off |
                                  (m.blobs ? (uintptr_t) 0u : ((uintptr_t) m.base | (uintptr_t) m.stride));
-    if ((align_mask & 7u) != 0u || (m.tail_off & 3u) != 0u) {
-        basalt::log::error("basalt", "prefill ozaki-fp4 type40: aligned path requires 8B weight layout and 4B tail_off");
+    if ((align_mask & 3u) != 0u || (m.tail_off & 3u) != 0u) {
+        basalt::log::error("basalt", "prefill ozaki-fp4 type40: requires 4B weight layout and 4B tail_off");
         core::end_engine(1);
+    }
+    if (((m.w_cols & 127) != 0) || ((align_mask & 7u) != 0u)) {
+        ozaki_moe_type40_unaligned(m, stream);
+        return;
     }
     const auto* a4_base = static_cast<const uint8_t*>(m.a4);
     oz::OzakiKernelArgs a{};

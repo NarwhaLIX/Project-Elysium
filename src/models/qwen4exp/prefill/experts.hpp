@@ -21,8 +21,8 @@
 namespace basalt::prefill {
 using namespace detail;
 
-inline bool ozaki_type40_enabled(bool lossy, const kernels::TpSync* tp_sync) {
-    return !lossy && tp_sync == nullptr && ((N | FF) & 127) == 0 && (((size_t) FF / 64u) * 36u) % 8u == 0u;
+inline bool ozaki_type40_enabled(bool lossy, const kernels::TpSync* /*tp_sync*/ = nullptr) {
+    return !lossy && ((N | FF) & 63) == 0;
 }
 
 struct Prefill::Run::Chunk::Experts {
@@ -107,7 +107,7 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: lossless Ozaki-S3 at T>=1 on aligned shapes; non-Ozaki FP4 stays gated on T>=FP4_MIN_TOKENS
+    // NVFP4 experts: lossless Ozaki-S3 at T>=1 on 64-aligned shapes (incl. TP=2); lossy FP4 stays gated on T>=FP4_MIN_TOKENS
     const bool ozaki_ok = ozaki_type40_enabled(m.lossy_fp4_prefill, m.tp_sync);
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && (ozaki_ok || T >= FP4_MIN_TOKENS);

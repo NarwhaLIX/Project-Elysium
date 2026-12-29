@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 18b9a83ed554c7708608132dc10afb30bea32d5376736e8eb440a41a29ddb985
+// table sha256 96b9d833c67cfacfaecfe4ca95a776bbe82f34e62c7b6f7cbf3c2791e27bda78
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -89,7 +89,7 @@ BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "bas
 BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(lossy_cpu_act_quant, "--lossy-cpu-act-quant", Choice, false, false, 0x98, 0x0, 0, "f32|q8", "--lossy-cpu-act-quant: f32 or q8", "basalt")
-BASALT_FLAG(lossy_fp4_prefill, "--lossy-fp4-prefill", Switch, false, false, 0xd, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(lossy_fp4_prefill, "--lossy-fp4-prefill", Switch, false, false, 0xbd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lossy_fp8_prefill, "--lossy-fp8-prefill", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lossy_gdn_tc, "--lossy-gdn-tc", Switch, false, false, 0xc, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")

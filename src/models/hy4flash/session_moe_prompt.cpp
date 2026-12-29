@@ -18,55 +18,83 @@ void Session::moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLa
     cudaEventRecord(h_done_[slot], st);
 
     const int64_t np = (int64_t) R * K;
-    const size_t out_b = ((size_t) np * std::max(F, L) * 2 + 255) & ~(size_t) 255;
-    const size_t a4h_b = (fp4::a4_bytes(np, 2 * F, NE) + 255) & ~(size_t) 255;
-    uint16_t* h16 = reinterpret_cast<uint16_t*>(pair_rows_);
-    void* a4h = (out_b + a4h_b <= pair_rows_bytes_)
-                    ? (reinterpret_cast<uint8_t*>(pair_rows_) + out_b)
-                    : reinterpret_cast<uint8_t*>(gu_);
-    void* a4x = h_;
+    if (!m_.flags().lossy_fp4_prefill) {
+        const bool small_m = np <= (int64_t) NE * 12;
+        void* a4x = h_;
+        void* a4h = gu_;   // unconditional gu_ placement avoids down-proj FP32 pair_rows_ overwrite (CF-03)
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(pair_rows_);
+        fp4::ozaki_quantize_type40_f32(xlat_, nullptr, R, L, L, a4x, st);
+        bk::moe_sort(ids_, R, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
+        fp4::ozaki_plan_blocks(fp4_bounds_, NE, fp4_blk_off_, small_m, st);
+        fp4::OzakiMoeArgs gu{};
+        gu.blobs = fp4_blobs_[slot];
+        gu.bounds = fp4_bounds_; gu.blk_off = fp4_blk_off_; gu.ids = fp4_tok_;
+        gu.n_experts = NE; gu.hidden = L; gu.ff = F;
+        gu.blocks = fp4::ozaki_max_blocks(np, NE, small_m);
+        gu.w_rows = 2 * F; gu.w_cols = L; gu.a4 = a4x; gu.a4_rows = R;
+        gu.swiglu = true; gu.tail_off = (size_t) el.blob_bytes - 16;
+        gu.swiglu_limit = g_.clamp_exp[(size_t) l];
+        gu.dst_bf16 = h_bf16; gu.ld_dst = F; gu.small_m = small_m;
+        fp4::ozaki_moe_type40(gu, st);
+        fp4::ozaki_quantize_type40_bf16(h_bf16, nullptr, np, F, F, a4h, st);
+        fp4::OzakiMoeArgs dn = gu;
+        dn.swiglu = false; dn.swiglu_limit = 0.0f; dn.ids = nullptr;
+        dn.w_off = lay.down_off; dn.w_rows = L; dn.w_cols = F;
+        dn.a4 = a4h; dn.a4_rows = np; dn.dst_bf16 = nullptr; dn.dst_f32 = pair_rows_;
+        dn.dst_ids = fp4_dst_; dn.ld_dst = L;
+        fp4::ozaki_moe_type40(dn, st);
+        weighted_sum_tokens(pair_rows_, pair_ident_, rw_, R, K, L, lat_out_, st);
+    } else {
+        const size_t out_b = ((size_t) np * std::max(F, L) * 2 + 255) & ~(size_t) 255;
+        const size_t a4h_b = (fp4::a4_bytes(np, 2 * F, NE) + 255) & ~(size_t) 255;
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(pair_rows_);
+        void* a4h = (out_b + a4h_b <= pair_rows_bytes_)
+                        ? (reinterpret_cast<uint8_t*>(pair_rows_) + out_b)
+                        : reinterpret_cast<uint8_t*>(gu_);
+        void* a4x = h_;
 
-    fp4::quantize_tokens(xlat_, R, L, L, a4x, fp4_gsx_, st, /*two=*/true);
-    bk::moe_sort(ids_, R, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
-    fp4::plan_blocks(fp4_bounds_, NE, fp4_tile_off_, fp4_blk_off_, st);
+        fp4::quantize_tokens(xlat_, R, L, L, a4x, fp4_gsx_, st, /*two=*/true);
+        bk::moe_sort(ids_, R, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
+        fp4::plan_blocks(fp4_bounds_, NE, fp4_tile_off_, fp4_blk_off_, st);
 
-    fp4::Product gu;
-    gu.blobs = fp4_blobs_[slot];
-    gu.blk_off = fp4_blk_off_;
-    gu.blocks = fp4::max_blocks(np, NE);
-    gu.n = NE;
-    gu.w_rows = 2 * F;
-    gu.w_cols = L;
-    gu.a4 = a4x;
-    gu.gs = fp4_gsx_;
-    gu.bounds = fp4_bounds_;
-    gu.ids = fp4_tok_;
-    gu.tokens = R;
-    gu.swiglu = true;
-    gu.tail_off = (size_t) el.blob_bytes - 16;
-    gu.swiglu_limit = g_.clamp_exp[(size_t) l];
-    gu.dst_f16 = h16;
-    gu.ld_dst = F;
-    gu.two = true;
-    fp4::run(gu, st);
+        fp4::Product gu;
+        gu.blobs = fp4_blobs_[slot];
+        gu.blk_off = fp4_blk_off_;
+        gu.blocks = fp4::max_blocks(np, NE);
+        gu.n = NE;
+        gu.w_rows = 2 * F;
+        gu.w_cols = L;
+        gu.a4 = a4x;
+        gu.gs = fp4_gsx_;
+        gu.bounds = fp4_bounds_;
+        gu.ids = fp4_tok_;
+        gu.tokens = R;
+        gu.swiglu = true;
+        gu.tail_off = (size_t) el.blob_bytes - 16;
+        gu.swiglu_limit = g_.clamp_exp[(size_t) l];
+        gu.dst_f16 = h16;
+        gu.ld_dst = F;
+        gu.two = true;
+        fp4::run(gu, st);
 
-    fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
+        fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
 
-    fp4::Product dn = gu;
-    dn.swiglu = false;
-    dn.ids = nullptr;
-    dn.w_off = lay.down_off;
-    dn.w_rows = L;
-    dn.w_cols = F;
-    dn.a4 = a4h;
-    dn.gs = fp4_gsh_;
-    dn.tile_off = fp4_tile_off_;
-    dn.dst_f16 = h16;
-    dn.dst_ids = fp4_dst_;
-    dn.ld_dst = L;
-    fp4::run(dn, st);
+        fp4::Product dn = gu;
+        dn.swiglu = false;
+        dn.ids = nullptr;
+        dn.w_off = lay.down_off;
+        dn.w_rows = L;
+        dn.w_cols = F;
+        dn.a4 = a4h;
+        dn.gs = fp4_gsh_;
+        dn.tile_off = fp4_tile_off_;
+        dn.dst_f16 = h16;
+        dn.dst_ids = fp4_dst_;
+        dn.ld_dst = L;
+        fp4::run(dn, st);
 
-    weighted_sum_tokens_f16(h16, rw_, R, K, L, lat_out_, st);
+        weighted_sum_tokens_f16(h16, rw_, R, K, L, lat_out_, st);
+    }
     if (ringed) cudaEventRecord(ring_done_[slot], st);
     const double t2 = now_ms();
     t_issue_ms_ += t2 - t1;

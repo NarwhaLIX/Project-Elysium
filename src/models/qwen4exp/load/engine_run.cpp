@@ -492,9 +492,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                 basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                 basalt::prefill::mmq::fits(f.d_type, f.n_embd);
             const bool nvfp4 = f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.tail != 0 && mmq_ok;
-            const bool nvfp4_ozaki = nvfp4 && !o.lossy_fp4_prefill && !tensor_mode &&
-                                     ((f.n_embd | f.n_ff) & 127) == 0 &&
-                                     (((size_t) f.n_ff / 64u) * 36u) % 8u == 0u;
+            const bool nvfp4_ozaki = nvfp4 && !o.lossy_fp4_prefill && ((f.n_embd | f.n_ff) & 63) == 0;
             const char* prefill_mode =
                 mx8 ? "MXFP8 tensor cores"
                     : nvfp4_ozaki ? "Ozaki-S3 NVFP4"

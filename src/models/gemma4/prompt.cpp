@@ -66,8 +66,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     bounds_ = c.take<int32_t>(NE + 1), tile_off_ = c.take<int32_t>(NE + 1), blk_off_ = c.take<int32_t>(NE + 1);
     tok_ = c.take<int32_t>(P), dst_ = c.take<int32_t>(P), exp_ = c.take<int32_t>(P);
     sort_scr_ = c.take<uint8_t>(bk::moe_sort_scratch((int) P, (int) NE));
-    a4x_ = c.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = c.take<float>(C);
-    a4h_ = c.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE));
+    a4x_ = c.take<uint8_t>(std::max(fp4::token_bytes((int64_t) C, 2 * (int64_t) E),
+                                    fp4::ozaki_a4_bytes((int64_t) C, (int64_t) E)));
+    gsx_ = c.take<float>(C);
+    a4h_ = c.take<uint8_t>(std::max(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE),
+                                    fp4::ozaki_a4_bytes((int64_t) P, (int64_t) Fe)));
     gsh_ = c.take<float>(fp4::scale_count((int64_t) P, (int) NE));
     h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
     if (!mxfp8) return;
@@ -331,7 +334,22 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fk;
                 dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
                 mx8::run(dn, moe_);
-            } else {   // NVFP4
+            } else if (!m.flags().lossy_fp4_prefill && ((E | Fe) & 63) == 0 && NE <= 1024) {   // NVFP4 Ozaki-S3
+                const bool small_m = rows <= 8;
+                fp4::ozaki_plan_blocks(bounds_, NE, blk_off_, small_m, moe_);
+                fp4::ozaki_quantize_type40_f32(xn_, nullptr, rows, E, E, a4x_, moe_);
+                fp4::OzakiMoeArgs up{};
+                up.blobs = blobs, up.bounds = bounds_, up.blk_off = blk_off_, up.ids = tok_;
+                up.n_experts = NE, up.hidden = E, up.ff = Fe, up.blocks = fp4::ozaki_max_blocks(P, NE, small_m);
+                up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.a4_rows = rows;
+                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst_f32 = h_, up.ld_dst = Fe, up.small_m = small_m;
+                fp4::ozaki_moe_type40(up, moe_);
+                fp4::ozaki_quantize_type40_f32(h_, nullptr, P, Fe, Fe, a4h_, moe_);
+                fp4::OzakiMoeArgs dn = up;
+                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
+                dn.a4 = a4h_, dn.a4_rows = P, dn.dst_f32 = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                fp4::ozaki_moe_type40(dn, moe_);
+            } else {   // NVFP4 S=2 (--lossy-fp4-prefill)
                 fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, moe_);
                 fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, moe_, true);
                 fp4::Product up;

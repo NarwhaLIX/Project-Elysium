@@ -182,17 +182,23 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
     const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
     int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
-    const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
+    int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
     const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                           (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
     const size_t pair_rows_b = (size_t) R * g_.n_used * g_.n_latent * 4;
     if (fp4_geom) {
+        namespace fp4 = basalt::prefill::fp4;
         const int64_t np = (int64_t) R * g_.n_used;
-        const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
-        const size_t a4h_b = (basalt::prefill::fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
-        if (out_b + a4h_b > pair_rows_b) gu_n = std::max<int64_t>(gu_n, (int64_t) ((a4h_b + 3) / 4));
+        const size_t a4h_s2 = (fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
+        const size_t a4h_oz = (fp4::ozaki_a4_bytes(np, g_.n_ff_exp) + 255) & ~(size_t) 255;
+        const size_t a4h_b = std::max(a4h_s2, a4h_oz);
+        const size_t a4x_s2 = (2 * fp4::token_bytes(R, g_.n_latent) + 255) & ~(size_t) 255;
+        const size_t a4x_oz = (fp4::ozaki_a4_bytes(R, g_.n_latent) + 255) & ~(size_t) 255;
+        const size_t a4x_b = std::max(a4x_s2, a4x_oz);
+        gu_n = std::max<int64_t>(gu_n, (int64_t) ((a4h_b + 3) / 4));
+        h_n = std::max<int64_t>(h_n, (int64_t) ((a4x_b + 3) / 4));
     }
     b.gu = f(gu_n); b.h = f(h_n);
     b.gu_bytes = (size_t) gu_n * 4;
