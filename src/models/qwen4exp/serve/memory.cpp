@@ -189,6 +189,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };
         std::vector<Fill> fills;
         std::vector<char> filled(host_res.size(), 0);   // picks queued below; host_res updates land after the sync
+        bool any_non_resident = false;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
@@ -208,18 +209,14 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 }
             }
             if (pick < 0) continue;
-            const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-            if (b == nullptr) {
-                e = "VRAM: refilling the cache failed: an expert has no RAM copy";
-                release_quota_homes();
-                return false;
-            }
+            const uint8_t* b = srcp->resident_blob(layer, pick % g.n_expert);
+            if (b == nullptr) any_non_resident = true;
             fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
             filled[(size_t) pick] = 1;
         }
-        // Without a RAM complement, faulting in thousands of individual blobs on wake serializes the disk reads.
-        // Reuse the startup loader's parallel reads, and publish the slots only once the whole pass succeeds.
-        if (!fills.empty() && o.resident_cpu_experts && srcp == &src && !src.complement_ready()) {
+        // Without a RAM complement (or when any wake-refill expert is a non-resident miss), batch through
+        // plan_cache_slots() + Loader instead of retaining transient blob() pointers in fills[].
+        if (!fills.empty() && ((o.resident_cpu_experts && srcp == &src && !src.complement_ready()) || any_non_resident)) {
             std::vector<std::pair<int32_t, int32_t>> pairs;
             std::vector<int32_t> slots;
             for (const Fill& f : fills) {
@@ -228,9 +225,31 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
             basalt::core::LoadPlan reads;
             basalt::core::Loader loader;
-            if (!basalt::core::plan_cache_slots(reads, src, xcache, 0, pairs.data(), slots.data(),
-                                                (int64_t) pairs.size(), ferr) || !loader.run(reads, ferr)) {
+            if (!basalt::core::plan_cache_slots(reads, *srcp, xcache, 0, pairs.data(), slots.data(),
+                                                (int64_t) pairs.size(), ferr)) {
                 e = "VRAM: refilling the cache failed: " + ferr;
+                release_quota_homes();
+                return false;
+            }
+            if (srcp == &src && src.complement_unpinned()) {
+                std::vector<std::pair<const uint8_t*, uint64_t>> wait_ranges;
+                for (const Fill& f : fills)
+                    if (f.b != nullptr) wait_ranges.emplace_back(f.b, (uint64_t) f.bytes);
+                std::sort(wait_ranges.begin(), wait_ranges.end(),
+                          [](const auto& x, const auto& y) { return std::less<const uint8_t*>()(x.first, y.first); });
+                reads.after_reads([this, wait_ranges = std::move(wait_ranges)](std::string& werr) {
+                    for (const auto& [ptr, nbytes] : wait_ranges) {
+                        if (!src.repin_wait(ptr, nbytes)) {
+                            werr = "the RAM copy could not be registered again";
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+            }
+            if (!loader.run(reads, ferr)) {
+                e = "VRAM: refilling the cache failed: " + ferr;
+                release_quota_homes();
                 return false;
             }
         } else {

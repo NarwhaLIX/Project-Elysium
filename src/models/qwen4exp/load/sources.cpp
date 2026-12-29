@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "safetensors_experts.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -22,6 +23,8 @@ int sources(Context& context) {
     // fills and the PCIe share of the misses.  When `cudaHostRegister` fails the arena falls back to 4 KB anonymous
     // pages, reported by `note()`.  A stale CUDA error left set by a failed `cudaHostRegister` would be read later by
     // `gr_read`'s launch check: see the note in `pinned.cu`.
+    // st_exp_backend is declared BEFORE src so src::close() runs while the backend is still alive.
+    std::unique_ptr<basalt::core::SafetensorsExpertSource> st_exp_backend;
     basalt::core::FileExpertSource src;
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
@@ -50,9 +53,31 @@ int sources(Context& context) {
         }
     }
     basalt::core::ArenaExpertSource arena_src;
+    SafetensorsExpertArena st_arena_src;
     basalt::core::ExpertSource* srcp = nullptr;
+    const basalt::core::SafetensorsDir* const st_dir = context.model_file->safetensors();
     if (g.dense()) {
         // a dense model has no experts: no source, arena or pool (the stages that read them skip themselves)
+    } else if (st_dir != nullptr) {
+        if (o.mmap_experts) {
+            if (!build_qwen4exp_st_expert_source(*st_dir, g, st_exp_backend, err) ||
+                !src.open_safetensors(st_exp_backend.get(), g.n_layers, g.n_expert, err)) {
+                return fatal_start_error(err);
+            }
+            basalt::log::info("basalt generate", "experts via safetensors%s",
+                              o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
+            srcp = &src;
+        } else {
+            if (!o.shared_expert_arena.empty())
+                return fatal_start_error("--shared-expert-arena is not supported with direct .safetensors");
+            if (!st_arena_src.open(*st_dir, g, /*threads=*/6, err)) return fatal_start_error(err);
+            basalt::log::info("basalt generate", "expert arena: %s", st_arena_src.note().c_str());
+            if (st_arena_src.load_gib_per_second() > 0)
+                basalt::log::info("basalt generate", "repacked %.2f GiB at %.2f GiB/s",
+                                  (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024.0 * 1024),
+                                  st_arena_src.load_gib_per_second());
+            srcp = &st_arena_src;
+        }
     } else if (o.mmap_experts) {
         // The low-RAM mode: the experts come from the model file through the OS cache instead of a pinned copy in
         // RAM, for a machine whose GPU holds most of them but whose RAM cannot hold them all.

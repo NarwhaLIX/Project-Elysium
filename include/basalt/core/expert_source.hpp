@@ -45,6 +45,7 @@ namespace basalt::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
 class LoadPlan;
+class SafetensorsExpertSource;
 
 namespace detail {
 
@@ -200,6 +201,13 @@ public:
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
     }
+    /// Optional batch VRAM cache-slot fill hook (returns true if handled; false with err.empty() falls back).
+    virtual bool queue_vram_slots(LoadPlan& plan, ExpertCache& cache, int device,
+                                  const std::pair<int32_t, int32_t>* pairs, const int32_t* slots,
+                                  int64_t n, std::string& err) {
+        (void) plan; (void) cache; (void) device; (void) pairs; (void) slots; (void) n; (void) err;
+        return false;
+    }
 };
 
 /// Queues in `reads` the copies of the pairs' blobs into the cache's slots (`slots[i]` for `pairs[i]`) on `device`: a
@@ -266,6 +274,8 @@ public:
     /// The size check is not a formality: a short file would fault at the END of a long sequence, and an over-long one
     /// means the file is not the one the geometry came from.  Refuses with the two numbers.
     bool open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// Binds a non-owning direct safetensors expert backend (caller guarantees `backend` outlives this source).
+    bool open_safetensors(SafetensorsExpertSource* backend, int64_t n_layers, int64_t n_expert, std::string& err);
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open as a
     /// fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -314,7 +324,7 @@ public:
     uint64_t pin_pending() const;
     void close();
 
-    bool mapped() const { return base_ != nullptr; }
+    bool mapped() const { return base_ != nullptr || st_backend_ != nullptr; }
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
@@ -441,6 +451,9 @@ public:
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    bool queue_vram_slots(LoadPlan& plan, ExpertCache& cache, int device,
+                          const std::pair<int32_t, int32_t>* pairs, const int32_t* slots,
+                          int64_t n, std::string& err) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
     int64_t reads() const override { return reads_; }
@@ -555,6 +568,7 @@ private:
     int64_t reads_ = 0;
     int fd_ = -1;
     std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    SafetensorsExpertSource* st_backend_ = nullptr;   ///< non-owning direct safetensors backend
 };
 
 // ================================ THE RESIDENT ARENA ================================

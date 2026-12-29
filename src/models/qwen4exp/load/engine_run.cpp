@@ -23,6 +23,8 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/safetensors_layout.hpp"
+#include "safetensors_weights.hpp"
 
 namespace basalt::models::qwen4exp {
 
@@ -35,11 +37,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
+    bool is_st = false;
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
             return fatal_start_error("--model: " + merr);
         }
+        is_st = model_file.safetensors() != nullptr;
+        if (is_st && (o.vision || o.vision_in_engine))
+            return fatal_start_error(o.model + ": direct .safetensors is text-only (--vision requires a .basalt pack)");
+        if (is_st && model_file.safetensors()->metadata_only())
+            return fatal_start_error(o.model + ": metadata-only .safetensors directory has no weight shards");
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
@@ -79,10 +87,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         // the hyper-connection matrices' copies: the 2048-wide shape's FP8 rows (hc_fp8, their only form), else the
         // 8-bit copies (hc8)
-        if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
+        if (is_st) {
+            Qwen4ExpSpec st_spec;
+            if (!parse_qwen4exp_spec(model_file.safetensors()->config(), *model_file.safetensors(), st_spec, merr, true))
+                return fatal_start_error(o.model + ": " + merr);
+            basalt::core::hc_fp8_set_table(st_spec.use_hc_fp8() ? build_st_hc_fp8_entries(st_spec)
+                                                                : std::map<std::string, basalt::core::HcFp8Copy>{});
+        } else if (!basalt::core::hc_fp8_read(model_file, merr)) {
+            return fatal_start_error(o.model + ": " + merr);
+        }
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
-        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
-            (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
+        if ((!is_st && srcs.dense.empty()) || srcs.dense_index.empty() || (!is_st && !hc_fp8 && srcs.hc8.empty()) ||
+            (!dense_pack && ((!is_st && srcs.experts.empty()) || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
         }
@@ -147,7 +163,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (!hc_fp8) {   // the 8-bit hyper-connection copies
             std::map<std::string, basalt::core::Hc8Copy> table;
-            if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+            const bool ok = is_st ? build_st_hc8_table(*model_file.safetensors(), table, merr)
+                                  : basalt::core::hc8_read(srcs.hc8, table, merr);
+            if (!ok) {
                 return fatal_start_error(o.model + ": " + merr);
             }
             basalt::core::hc8_set_table(std::move(table));
@@ -177,7 +195,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         std::set<std::string> index_names;
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         std::string i8err;
-        if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+        if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err, model_file.safetensors() != nullptr))
+            return fatal_start_error(o.model + ": " + i8err);
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
@@ -220,7 +239,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
     // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
+    bool split_want = o.serve && o.peer_device >= 1 && !is_st;
+    if (o.serve && o.peer_device >= 1 && is_st)
+        basalt::core::log_prompt_split_off("basalt generate", "direct .safetensors uses peer expert tier without prompt layer split");
     // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {

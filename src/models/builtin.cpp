@@ -27,6 +27,9 @@ namespace gemma4 { void register_safetensors_provider(); }
 #ifdef BASALT_MODEL_DEEPSEEK41
 namespace deepseek41 { void register_safetensors_provider(); }
 #endif
+#ifdef BASALT_MODEL_QWEN4EXP
+namespace qwen4exp { void register_safetensors_provider(); }
+#endif
 
 void register_builtin_models() {
     register_model_table();
@@ -48,6 +51,9 @@ void register_builtin_models() {
 #endif
 #ifdef BASALT_MODEL_DEEPSEEK41
     deepseek41::register_safetensors_provider();
+#endif
+#ifdef BASALT_MODEL_QWEN4EXP
+    qwen4exp::register_safetensors_provider();
 #endif
 }
 

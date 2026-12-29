@@ -2,6 +2,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/pinned.hpp"
@@ -66,12 +67,24 @@ uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
 }
 
 uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
-                                const std::vector<uint64_t>& offsets) {
-    std::error_code ec;
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string p = ec ? path : canon.string();
+                                const std::vector<uint64_t>& offsets,
+                                const std::vector<std::string>* shard_paths = nullptr) {
     uint64_t h = 14695981039346656037ull;
-    h = fnv1a_bytes(h, p.data(), p.size());
+    if (shard_paths != nullptr && !shard_paths->empty()) {
+        for (const std::string& sp : *shard_paths) {
+            std::error_code ec;
+            const auto canon = std::filesystem::weakly_canonical(sp, ec);
+            const std::string p = ec ? sp : canon.string();
+            h = fnv1a_bytes(h, p.data(), p.size());
+            const uint8_t sep = 0;
+            h = fnv1a_bytes(h, &sep, 1);
+        }
+    } else {
+        std::error_code ec;
+        const auto canon = std::filesystem::weakly_canonical(path, ec);
+        const std::string p = ec ? path : canon.string();
+        h = fnv1a_bytes(h, p.data(), p.size());
+    }
     h = fnv1a_bytes(h, &file_off, sizeof(file_off));
     h = fnv1a_bytes(h, &bytes, sizeof(bytes));
     if (!offsets.empty()) h = fnv1a_bytes(h, offsets.data(), offsets.size() * sizeof(uint64_t));
@@ -93,7 +106,7 @@ bool FileExpertSource::plan_cache_complement(
     const uint64_t extra_headroom = headroom_bytes - ram_res;
     bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
     const auto pin_t0 = std::chrono::steady_clock::now();
-    if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
+    if (base_ == nullptr && st_backend_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
     if (cache.fills() != cache.resident()) {
@@ -411,7 +424,7 @@ bool FileExpertSource::plan_cache_complement(
 
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first when memory
     // is tight or the range is small, so the arena below does not have to reclaim them while the drive is being read.
-    if (bytes > 0) {
+    if (bytes > 0 && base_ != nullptr) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
         if (!should_keep_page_cache(mapped_bytes_, bytes))
             basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
@@ -437,7 +450,9 @@ bool FileExpertSource::plan_cache_complement(
     };
     if (bytes > 0 && !share_group.empty()) {
         const std::string key = SharedRamRegion::make_key(
-            share_group, "exp", complement_fingerprint(path_, file_off_, bytes, offsets));
+            share_group, "exp",
+            complement_fingerprint(path_, file_off_, bytes, offsets,
+                                   st_backend_ != nullptr ? &st_backend_->shard_paths() : nullptr));
         if (complement_shared_.open(key, ram_padded(bytes), "cache complement")) {
             arena = complement_shared_.data();
             host = static_cast<const uint8_t*>(arena);
@@ -491,7 +506,8 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = blob_bytes_at(layer, expert);
-            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] ||
+                (st_backend_ == nullptr && mapped_blob(layer, expert) == nullptr)) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -512,20 +528,37 @@ bool FileExpertSource::plan_cache_complement(
     // on the file are not placed at all.
     uint64_t read_bytes = 0;
     if (!attached_shared) {
-        const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
-        for (int64_t layer = 0; layer < n_layers_; ++layer)
-            for (int64_t expert = 0; expert < n_expert_; ++expert) {
-                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-                if (offsets[index] == kNoComplement) continue;
-                LoadItem it;
-                it.file = load_file;
-                it.off = file_off_ + blob_off_at(layer, expert);
-                it.bytes = blob_bytes_at(layer, expert);
-                it.host = (uint8_t*) host + offsets[index];
-                it.count = it.bytes;
-                read_bytes += it.bytes;
-                load_plan.add(it);
+        if (st_backend_ != nullptr) {
+            std::vector<std::pair<int, int>> rpairs;
+            std::vector<uint8_t*> rdsts;
+            for (int64_t layer = 0; layer < n_layers_; ++layer)
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                    if (offsets[index] == kNoComplement) continue;
+                    rpairs.emplace_back((int) layer, (int) expert);
+                    rdsts.push_back((uint8_t*) host + offsets[index]);
+                    read_bytes += blob_bytes_at(layer, expert);
+                }
+            if (!rpairs.empty() && !st_backend_->queue_host_repack(rpairs, rdsts, load_plan, err)) {
+                release();
+                return false;
             }
+        } else {
+            const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+            for (int64_t layer = 0; layer < n_layers_; ++layer)
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                    if (offsets[index] == kNoComplement) continue;
+                    LoadItem it;
+                    it.file = load_file;
+                    it.off = file_off_ + blob_off_at(layer, expert);
+                    it.bytes = blob_bytes_at(layer, expert);
+                    it.host = (uint8_t*) host + offsets[index];
+                    it.count = it.bytes;
+                    read_bytes += it.bytes;
+                    load_plan.add(it);
+                }
+        }
     }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
@@ -654,12 +687,12 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
-    if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
+    if (base_ != nullptr && !unbuffered && !should_keep_page_cache(mapped_bytes_))
         basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
-    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
+    if (base_ != nullptr) basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,

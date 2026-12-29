@@ -6,8 +6,10 @@
 #include <vector>
 
 namespace basalt::core {
+struct LoadItem;
 class LoadPlan;
 class ModelFile;
+class SafetensorsDir;
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
@@ -71,6 +73,8 @@ public:
 
 private:
     bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
+    bool load_safetensors(const SafetensorsDir& dir, const ModelFile& mf, int64_t n_in, int64_t n_out,
+                          LoadPlan& reads, std::string& err);
     void* weights_ = nullptr;
     void* vproxy_ = nullptr;
     void* scratch_ = nullptr;
@@ -94,6 +98,9 @@ public:
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`).
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
+    /// Direct HF .safetensors BF16 embedding table into mapped pinned host memory (or VRAM) + hot VRAM rows.
+    bool load_safetensors(const SafetensorsDir& dir, const std::string& hf_name, int64_t n_embd, int64_t n_vocab,
+                          LoadPlan& reads, std::string& err);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
@@ -106,6 +113,8 @@ public:
     static constexpr int64_t kHotRows = 8192;
 
 private:
+    bool finish_embed_load(const LoadItem& it_in, int type, size_t row, int64_t n_embd, int64_t n_vocab,
+                           LoadPlan& reads, std::string& err);
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     void* hot_ = nullptr;

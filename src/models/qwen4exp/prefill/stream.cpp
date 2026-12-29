@@ -121,9 +121,14 @@ bool Prefill::Run::Chunk::start_stream() {
                     continue;
                 }
                 {
-                    b = m.src->blob(l, e);
-                    if (!b) { err = "prefill: expert source has no blob"; return false; }
-                    if (!m.src->pinned(l, e)) {
+                    b = m.src->resident_blob(l, e);
+                    int fd = -1;
+                    uint64_t fo = 0;
+                    if (b == nullptr && m.src->file_extent(l, e, fd, fo)) {
+                        b = m.src->blob(l, e);
+                        if (!b) { err = "prefill: expert source has no blob"; return false; }
+                    }
+                    if (b == nullptr || !m.src->pinned(l, e)) {
                         job = (int) js.size();
                         js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
                     }

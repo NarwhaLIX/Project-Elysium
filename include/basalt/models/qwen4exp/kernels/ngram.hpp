@@ -30,6 +30,7 @@
 
 namespace basalt::core {
 class LoadPlan;
+class SafetensorsDir;
 }
 
 namespace basalt::kernels {
@@ -194,6 +195,8 @@ public:
 
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
+    /// Opens a direct HF .safetensors split-plane PLE table (NVFP4 / FP8 / BF16 / F32) in Direct or RAM mode.
+    bool open_safetensors(const core::SafetensorsDir& dir, std::string& err, const PleIoOptions& io);
 
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
@@ -247,7 +250,7 @@ public:
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
-    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16", "F32", "NVFP4", "FP8", or "EXL3R_<K>".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values

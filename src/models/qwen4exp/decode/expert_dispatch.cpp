@@ -179,7 +179,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                 mq[nm] = q;
                 mrows[nm] = cnt;
-                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
+                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->resident_blob(d.layers, e) != nullptr;
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
@@ -302,6 +302,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const bool per_exp = native && lay.has_per_expert(d.layers);
     std::vector<NativeFmt> per_fmts;
     if (per_exp) per_fmts.reserve((size_t) n);
+    std::vector<std::vector<uint8_t>> local_blobs;
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -335,7 +336,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
             if (jo < 0) {
-                const uint8_t* b = d.src->blob(d.layers, e);
+                const uint8_t* b = d.src->resident_blob(d.layers, e);
+                if (b == nullptr) {
+                    int fd = -1;
+                    uint64_t fo = 0;
+                    const size_t bsz = (size_t) lay.blob_size(d.layers, e);
+                    if (bsz == 0 || d.src->file_extent(d.layers, e, fd, fo)) {
+                        b = d.src->blob(d.layers, e);
+                    } else {
+                        std::vector<uint8_t> tmp(bsz);
+                        if (d.src->copy_blob(d.layers, e, tmp.data())) {
+                            local_blobs.push_back(std::move(tmp));
+                            b = local_blobs.back().data();
+                        }
+                    }
+                }
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";

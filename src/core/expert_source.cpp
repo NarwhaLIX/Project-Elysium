@@ -2,6 +2,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/pinned.hpp"
@@ -352,6 +353,23 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     return true;
 }
 
+bool FileExpertSource::open_safetensors(SafetensorsExpertSource* backend, int64_t n_layers, int64_t n_expert, std::string& err) {
+    close();
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    if (!backend || n_layers <= 0 || n_expert <= 0 || layout.n_layers != n_layers || layout.n_expert != n_expert ||
+        layout.total == 0 || backend->n_layers() < n_layers) { err = "FileExpertSource: invalid safetensors backend"; return false; }
+    layer_offsets_.resize((size_t) n_layers); layer_blob_bytes_.resize((size_t) n_layers);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const uint64_t b = layout.bytes[(size_t) l];
+        if (b == 0 || backend->layer_expert_count((int) l) < n_expert || backend->blob_bytes((int) l) != b) {
+            close(); err = "FileExpertSource: safetensors layer " + std::to_string(l) + " layout mismatch"; return false;
+        }
+        layer_offsets_[(size_t) l] = layout.offset[(size_t) l]; layer_blob_bytes_[(size_t) l] = b;
+    }
+    st_backend_ = backend; blobs_ = n_layers * n_expert; n_layers_ = n_layers; n_expert_ = n_expert; mapped_bytes_ = layout.total;
+    return true;
+}
+
 void FileExpertSource::close() {
     // Keep a concurrent advice request from starting another worker until the source is closed.
     std::lock_guard<std::mutex> g(advise_mu_);
@@ -433,6 +451,7 @@ void FileExpertSource::close() {
     platform::close_fd(fd_);
     fd_ = -1;
     path_.clear();
+    st_backend_ = nullptr;
     base_ = nullptr;
     blobs_ = 0;
     n_layers_ = 0;
@@ -456,14 +475,39 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (st_backend_ != nullptr) { std::string serr; return st_backend_->read_blob((int) layer, (int) expert, dst, serr); }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) blob_bytes_at(layer, expert));
     return true;
 }
 
+bool FileExpertSource::queue_vram_slots(LoadPlan& plan, ExpertCache& cache, int device,
+                                        const std::pair<int32_t, int32_t>* pairs, const int32_t* slots,
+                                        int64_t n, std::string& err) {
+    if (st_backend_ == nullptr) return false;
+    std::vector<std::pair<int, int>> rpairs; std::vector<uint8_t*> rdsts;
+    rpairs.reserve((size_t) n); rdsts.reserve((size_t) n);
+    for (int64_t i = 0; i < n; ++i) {
+        const auto [layer, expert] = pairs[i];
+        uint8_t* dst = cache.device_slot(slots[i]);
+        if (dst == nullptr) { err = "ExpertCache::fill_slot: slot " + std::to_string(slots[i]) + " is outside the arena"; return false; }
+        if (const uint8_t* res = resident_blob(layer, expert)) {
+            LoadItem it; it.from = res; it.bytes = blob_bytes_at(layer, expert); it.dev = dst; it.device = device; plan.add(it);
+        } else { rpairs.emplace_back((int) layer, (int) expert); rdsts.push_back(dst); }
+    }
+    if (!rpairs.empty() && !st_backend_->queue_vram_repack(rpairs, rdsts, device, plan, err)) {
+        if (err.empty()) err = "FileExpertSource: safetensors VRAM repack failed";
+        return false;
+    }
+    return true;
+}
+
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err) {
+    err.clear();
+    if (src.queue_vram_slots(plan, cache, device, pairs, slots, n, err)) { cache.note_filled(n); return true; }
+    if (!err.empty()) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (int64_t i = 0; i < n; ++i) {
         const auto [layer, expert] = pairs[i];
@@ -540,7 +584,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if ((base_ == nullptr && st_backend_ == nullptr) || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
@@ -611,7 +655,7 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
 }
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
-    if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    if ((base_ == nullptr && st_backend_ == nullptr) || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     const uint8_t* result = nullptr;
@@ -628,10 +672,18 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
-        result = mapped_blob(layer, expert);
-        if (result != nullptr)
-            file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-        if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (st_backend_ != nullptr) {
+            thread_local std::vector<uint8_t> tls_blob;
+            tls_blob.resize((size_t) bytes); std::string serr;
+            if (st_backend_->read_blob((int) layer, (int) expert, tls_blob.data(), serr)) {
+                result = tls_blob.data(); file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            result = mapped_blob(layer, expert);
+            if (result != nullptr) file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (result != nullptr) ++reads_;
     return result;

@@ -102,6 +102,7 @@ int dispatch(Context& context) {
                 else if (on_peer) b_peer += blob;
                 else if (arena_ok) b_ram += blob;
                 else if (ram_ok && src.has_resident(l, e)) (src.resident_in_top_up(l, e) ? b_top : b_ram) += blob;
+                else if (srcp != nullptr && srcp->resident_blob(l, e) != nullptr) b_ram += blob;
                 else {
                     b_file += blob;
                     ++n_file;

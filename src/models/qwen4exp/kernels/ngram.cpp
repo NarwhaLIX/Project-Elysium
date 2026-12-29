@@ -6,9 +6,13 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/safetensors_reader.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "models/qwen4exp/safetensors_layout.hpp"
+#include "models/qwen4exp/safetensors_quant.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -163,7 +167,7 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3, NVFP4, FP8, F32 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -174,8 +178,15 @@ struct PleTable::Impl {
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an SSD read into `raw` (see PleReader).
     PleIo mode = PleIo::Mmap;
+    basalt::core::RamTable ram;        // --ple-io ram: single-plane GGUF table
+    basalt::core::RamTable codes_ram;  // --ple-io ram (safetensors): code plane
+    basalt::core::RamTable scales_ram; // --ple-io ram (safetensors): scale plane (NVFP4 only)
     basalt::ngram::PleReader reader;
-    basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
+    bool split_ram = false;
+    bool has_scales = false;
+    uint32_t code_rb = 0;
+    uint32_t scale_rb = 0;
+    float global_scale = 1.0f;
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
@@ -237,8 +248,29 @@ struct PleTable::Impl {
                 out160[j] = f;
             }
             break;
+        case PleFormat::NVFP4:
+            models::qwen4exp::decode_st_ple_nvfp4(row, row + (size_t) hd / 2u, hd, global_scale, out160);
+            break;
+        case PleFormat::FP8:
+            models::qwen4exp::decode_st_ple_fp8(row, hd, global_scale, out160);
+            break;
         default: iq4nl_dequant_row(row, out160, hd); break;
         }
+    }
+    void decode_split(uint32_t row, float* out160) const {
+        if (row >= n_rows || codes_ram.data() == nullptr || (has_scales && scales_ram.data() == nullptr)) {
+            std::memset(out160, 0, (size_t) hd * sizeof(float));
+            return;
+        }
+        const uint8_t* c = codes_ram.data() + (size_t) row * code_rb;
+        if (fmt == PleFormat::NVFP4)
+            models::qwen4exp::decode_st_ple_nvfp4(c, scales_ram.data() + (size_t) row * scale_rb, hd, global_scale, out160);
+        else if (fmt == PleFormat::FP8)
+            models::qwen4exp::decode_st_ple_fp8(c, hd, global_scale, out160);
+        else if (fmt == PleFormat::F32)
+            std::memcpy(out160, c, (size_t) hd * sizeof(float));
+        else
+            decode(row, c, out160);
     }
 };
 
@@ -270,6 +302,7 @@ bool parse_ple_format(const TensorInfo& t, int hd, PleFormat& fmt, int& exl3_k, 
 }  // namespace
 
 uint64_t PleTable::table_bytes(const std::string& gguf_path) {
+    if (core::is_safetensors_path(gguf_path)) return models::qwen4exp::st_ple_table_bytes(gguf_path);
     try {
         GgufFile file(gguf_path);
         const TensorInfo* t = file.find("per_layer_token_embd.weight");
@@ -419,6 +452,48 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+bool PleTable::open_safetensors(const core::SafetensorsDir& dir, std::string& err, const PleIoOptions& io) {
+    close(); impl_->consts = io.consts;
+    if (dir.metadata_only()) { err = "safetensors PLE: metadata-only checkpoint has no weight shards"; return false; }
+    models::qwen4exp::Qwen4ExpSpec sp; models::qwen4exp::StPleInfo info;
+    if (!models::qwen4exp::parse_qwen4exp_spec(dir.config(), dir, sp, err, true) ||
+        !models::qwen4exp::parse_st_ple(dir, sp, info, err)) return false;
+    impl_->hd = info.head_dim; impl_->n_rows = info.total_rows;
+    impl_->code_rb = info.code_row_bytes; impl_->scale_rb = info.scale_row_bytes;
+    impl_->global_scale = info.global_scale; impl_->has_scales = (info.kind == models::qwen4exp::StPleKind::Nvfp4);
+    if (io.mode == PleIo::Direct) {
+        impl_->rb = info.direct_row_bytes;
+        impl_->fmt = info.kind == models::qwen4exp::StPleKind::Nvfp4 ? PleFormat::NVFP4
+                   : info.kind == models::qwen4exp::StPleKind::Fp8   ? PleFormat::FP8 : PleFormat::BF16;
+        ngram::SplitTableSpec spec{info.shard_paths, info.segments, info.code_row_bytes, info.scale_row_bytes,
+                                   info.direct_row_bytes, nullptr, nullptr};
+        if (info.kind == models::qwen4exp::StPleKind::Nvfp4) { spec.assemble = &models::qwen4exp::ple_assemble_nvfp4_cb; spec.assemble_ctx = &impl_->hd; }
+        else if (info.kind == models::qwen4exp::StPleKind::Fp8) { spec.assemble = &models::qwen4exp::ple_assemble_fp8_cb; spec.assemble_ctx = &impl_->code_rb; }
+        else if (info.kind == models::qwen4exp::StPleKind::F32) { spec.assemble = &models::qwen4exp::ple_assemble_f32_to_bf16_cb; spec.assemble_ctx = &impl_->hd; }
+        else { spec.assemble = &models::qwen4exp::ple_assemble_copy_cb; spec.assemble_ctx = &impl_->code_rb; }
+        if (!impl_->reader.open_split(spec, io.max_inflight, io.cache_rows, err)) { close(); return false; }
+        impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s); impl_->mode = PleIo::Direct; return true;
+    }
+    impl_->rb = info.code_row_bytes + info.scale_row_bytes;
+    impl_->fmt = info.kind == models::qwen4exp::StPleKind::Nvfp4 ? PleFormat::NVFP4
+               : info.kind == models::qwen4exp::StPleKind::Fp8   ? PleFormat::FP8
+               : info.kind == models::qwen4exp::StPleKind::F32   ? PleFormat::F32 : PleFormat::BF16;
+    std::vector<core::RamTable::Segment> c_segs, s_segs;
+    for (const auto& sg : info.segments) {
+        c_segs.push_back({info.shard_paths[(size_t) sg.codes_shard], sg.codes_off, sg.row_count * (uint64_t) info.code_row_bytes});
+        if (impl_->has_scales) s_segs.push_back({info.shard_paths[(size_t) sg.scales_shard], sg.scales_off, sg.row_count * (uint64_t) info.scale_row_bytes});
+    }
+    core::LoadPlan own; core::LoadPlan& plan = io.reads != nullptr ? *io.reads : own;
+    const std::string group = core::SharedRamRegion::env_group();
+    if (!impl_->codes_ram.open_segments_shared(c_segs, core::RamTable::kNgramPart, plan, group, err, io.reads != nullptr) ||
+        (impl_->has_scales && !impl_->scales_ram.open_segments_shared(s_segs, core::RamTable::kNgramPart, plan, group, err, io.reads != nullptr))) {
+        close(); return false;
+    }
+    if (io.reads == nullptr) { core::Loader loader; if (!loader.run(own, err)) { close(); return false; } }
+    impl_->split_ram = true; impl_->locked = impl_->codes_ram.held() && (!impl_->has_scales || impl_->scales_ram.held());
+    impl_->mode = PleIo::Mmap; return true;
+}
+
 void PleTable::wait_prefetches() {
     basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
     size_t n = 0;
@@ -435,7 +510,7 @@ void PleTable::wait_prefetches() {
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (!impl_->split_ram && !impl_->locked && impl_->ram.data() == nullptr && impl_->data != nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
         return;
     }
@@ -456,7 +531,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (!impl_->split_ram && !impl_->locked && impl_->ram.data() == nullptr && impl_->data != nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
         return;
     }
@@ -472,43 +547,41 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
 
 void PleTable::close() {
     wait_prefetches();
-    impl_->reader.close();
-    impl_->ram.close();
-    impl_->pending = false;
-    impl_->locked = false;
-    impl_->mode = PleIo::Mmap;
-    delete impl_->file;
-    impl_->file = nullptr;
-    impl_->data = nullptr;
-    impl_->n_rows = 0;
-    impl_->rb = PLE_ROW_BYTES;
-    impl_->hd = PLE_HEAD_DIM;
-    impl_->fmt = PleFormat::IQ4_NL;
-    impl_->exl3_k = 0;
-    impl_->head_bias.clear();
+    impl_->reader.close(); impl_->ram.close(); impl_->codes_ram.close(); impl_->scales_ram.close();
+    impl_->split_ram = impl_->has_scales = impl_->pending = impl_->locked = false;
+    impl_->code_rb = impl_->scale_rb = 0; impl_->global_scale = 1.0f; impl_->mode = PleIo::Mmap;
+    delete impl_->file; impl_->file = nullptr; impl_->data = nullptr; impl_->n_rows = 0;
+    impl_->rb = PLE_ROW_BYTES; impl_->hd = PLE_HEAD_DIM; impl_->fmt = PleFormat::IQ4_NL;
+    impl_->exl3_k = 0; impl_->head_bias.clear();
 }
 
 bool PleTable::await_ready(std::string& err) {
     if (!ram_staged()) return true;
+    if (impl_->split_ram) {
+        if (!impl_->codes_ram.await_ready(err) || (impl_->has_scales && !impl_->scales_ram.await_ready(err))) return false;
+        impl_->locked = impl_->codes_ram.held() && (!impl_->has_scales || impl_->scales_ram.held());
+        return true;
+    }
     if (!impl_->ram.await_ready(err)) return false;
     impl_->data = impl_->ram.data();   // a private fallback replaced the shared mapping
     impl_->locked = impl_->ram.held();
     return true;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const { return impl_->split_ram || impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
-bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
+bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr || impl_->codes_ram.data() != nullptr; }
 const char* PleTable::format() const {
     return impl_->fmt == PleFormat::EXL3 ? ggml_type_name((uint32_t) (PLE_EXL3_TYPE_BASE + impl_->exl3_k))
-         : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
-           : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
-           : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
+         : impl_->fmt == PleFormat::NVFP4 ? "NVFP4" : impl_->fmt == PleFormat::FP8 ? "FP8"
+         : impl_->fmt == PleFormat::F32 ? "F32" : impl_->fmt == PleFormat::Q8_0 ? "Q8_0"
+         : impl_->fmt == PleFormat::Q5_0 ? "Q5_0" : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
+         : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 
 bool PleTable::host_view(PleHostView& v) const {
-    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
+    if (impl_->split_ram || impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
@@ -539,6 +612,11 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         impl_->bytes_read += impl_->rb;
         return;
     }
+    if (impl_->split_ram) {
+        impl_->decode_split(row, out160);
+        impl_->bytes_read += impl_->rb;
+        return;
+    }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
         std::memset(out160, 0, (size_t) impl_->hd * sizeof(float));
         return;
@@ -561,7 +639,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
     }
-    if (!impl_->locked && impl_->ram.data() == nullptr)
+    if (!impl_->split_ram && !impl_->locked && impl_->ram.data() == nullptr && impl_->data != nullptr)
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
@@ -680,14 +758,18 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    if ((impl_->locked || impl_->ram.data() != nullptr) && impl_->data != nullptr && n >= 1024) {
+    const bool pool_ok = impl_->split_ram
+        ? (impl_->codes_ram.data() != nullptr && (!impl_->has_scales || impl_->scales_ram.data() != nullptr))
+        : ((impl_->locked || impl_->ram.data() != nullptr) && impl_->data != nullptr);
+    if (pool_ok && n >= 1024) {
         struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
         constexpr size_t kChunk = 128;
         gather_pool().run([](const void* p, size_t c) {
             const Ctx& x = *static_cast<const Ctx*>(p);
             const size_t i1 = std::min(x.n, (c + 1) * kChunk);
             for (size_t i = c * kChunk; i < i1; ++i) {
-                if (x.rows[i] >= x.im->n_rows) std::memset(x.out + i * x.im->hd, 0, (size_t) x.im->hd * sizeof(float));
+                if (x.im->split_ram) x.im->decode_split(x.rows[i], x.out + i * x.im->hd);
+                else if (x.rows[i] >= x.im->n_rows) std::memset(x.out + i * x.im->hd, 0, (size_t) x.im->hd * sizeof(float));
                 else x.im->decode(x.rows[i], x.im->data + (size_t) x.rows[i] * x.im->rb, x.out + i * x.im->hd);
             }
         }, &ctx, (n + kChunk - 1) / kChunk);
@@ -697,7 +779,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     constexpr size_t kStep = 256;
     for (size_t i0 = 0; i0 < n; i0 += kStep) {
         const size_t k = std::min(kStep, n - i0);
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (!impl_->split_ram && !impl_->locked && impl_->ram.data() == nullptr && impl_->data != nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
         for (size_t j = 0; j < k; ++j) {
             const size_t i = i0 + j;
@@ -795,7 +877,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    if (!impl_->locked)
+    if (!impl_->split_ram && !impl_->locked && impl_->ram.data() == nullptr && impl_->data != nullptr)
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);
 }

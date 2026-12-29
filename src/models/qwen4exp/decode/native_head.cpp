@@ -4,19 +4,28 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/safetensors_load.hpp"
+#include "basalt/core/safetensors_reader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/qwen4exp/safetensors_quant.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -65,10 +74,8 @@ bool NativeHead::plan_form(const std::vector<std::string>& shards, const ModelFi
 bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out,
                       LoadPlan& reads, std::string& err) {
     if (loaded()) { err = "native head is already loaded"; return false; }
-    if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
-        err = "native head requires positive int32 dimensions and whole 256-value rows";
-        return false;
-    }
+    if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) { err = "native head requires positive int32 dimensions and whole 256-value rows"; return false; }
+    if (const SafetensorsDir* st_dir = mf.safetensors()) return load_safetensors(*st_dir, mf, n_in, n_out, reads, err);
     if (mf.meta().get("head_i8") != nullptr) return load_i8(mf, n_in, n_out, reads, err);
     try {
         // The architecture is the metadata shard's; output.weight comes from whichever shard holds it (shard 2
@@ -181,6 +188,61 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     return true;
 }
 
+bool NativeHead::load_safetensors(const SafetensorsDir& dir, const ModelFile& mf, int64_t n_in, int64_t n_out,
+                                  LoadPlan& reads, std::string& err) {
+    if (dir.metadata_only()) { err = "native head: metadata-only safetensors checkpoint has no shards"; return false; }
+    std::string hf = "lm_head.weight";
+    if (!dir.find_raw(hf)) {
+        const Json* tie = dir.text_config().get("tie_word_embeddings") ? dir.text_config().get("tie_word_embeddings") : dir.config().get("tie_word_embeddings");
+        if (tie && tie->type == Json::Type::Bool && tie->b) hf = dir.layer_prefix() + "embed_tokens.weight";
+        else { err = "native head: missing lm_head.weight in safetensors checkpoint"; return false; }
+    }
+    int dev = 0; if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const auto run_chunk = [&dir, hf, n_in](int64_t r0, int64_t rn, bool i8, uint8_t* dst, float* sc_out, std::string& e) {
+        const int st = (int) std::max<int64_t>(1, std::min<int64_t>(64, rn)), nc = (int) ((rn + st - 1) / st);
+        const int nt = std::max(1, std::min({nc, 8, (int) std::max(1u, std::thread::hardware_concurrency())}));
+        std::atomic<int> next{0}; std::atomic<bool> fail{false}; std::mutex mu;
+        auto work = [&]() {
+            models::qwen4exp::StShardCache cache(dir); std::vector<float> f32;
+            for (;;) {
+                const int ci = next.fetch_add(1, std::memory_order_relaxed);
+                if (ci >= nc || fail.load(std::memory_order_acquire)) break;
+                const int64_t lo = (int64_t) ci * st, cn = std::min<int64_t>(st, rn - lo);
+                f32.resize((size_t) (cn * n_in)); std::string le;
+                if (!models::qwen4exp::read_st_matrix_rows_f32(dir, cache, hf, n_in, r0 + lo, cn, f32.data(), le)) {
+                    std::lock_guard<std::mutex> lk(mu); if (e.empty()) e = std::move(le); fail.store(true, std::memory_order_release); break;
+                }
+                if (i8) models::qwen4exp::quantize_i8_rows(f32.data(), (int) cn, (int) n_in, reinterpret_cast<int8_t*>(dst + lo * n_in), sc_out + lo);
+                else models::qwen4exp::quantize_q8_0_rows(f32.data(), (int) cn, (int) n_in, dst + lo * (n_in / 32) * 34);
+            }
+        };
+        if (nt <= 1) work(); else { std::vector<std::thread> th; for (int t = 0; t < nt; ++t) th.emplace_back(work); for (auto& t : th) t.join(); }
+        return !fail.load(std::memory_order_acquire);
+    };
+    const bool use_i8 = mf.meta().get("head_i8") != nullptr;
+    if (use_i8 && (!basalt::kernels::i8p_supported((int) n_in) || n_out % 128 != 0)) { err = "native head: head_i8 dimensions unsupported"; return false; }
+    const uint64_t rb = use_i8 ? (uint64_t) n_in : (uint64_t) (n_in / 32) * 34ull;
+    const uint64_t bytes = use_i8 ? basalt::kernels::w8a8_plane_bytes(n_out, (int) n_in) : rb * (uint64_t) n_out;
+    void *buf = nullptr, *scr = nullptr;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess || cudaMalloc(&scr, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
+        if (buf) cudaFree(buf); (void) cudaGetLastError(); err = "native head: no room for safetensors head"; return false;
+    }
+    auto sc = use_i8 ? std::make_shared<std::vector<float>>((size_t) n_out) : std::shared_ptr<std::vector<float>>();
+    SafetensorsLoadBatch batch("qwen4exp-head");
+    const int64_t step = std::max<int64_t>(1, (int64_t) (SafetensorsLoadBatch::kSlabBytes / rb));
+    for (int64_t r0 = 0; r0 < n_out; r0 += step) {
+        const int64_t rn = std::min<int64_t>(step, n_out - r0);
+        batch.add_transform(static_cast<uint8_t*>(buf) + (uint64_t) r0 * rb, (uint64_t) rn * rb, dev,
+                            [run_chunk, r0, rn, use_i8, sc](uint8_t* out, std::string& e) { return run_chunk(r0, rn, use_i8, out, sc ? sc->data() + r0 : nullptr, e); });
+    }
+    if (use_i8) batch.add_transform(static_cast<uint8_t*>(buf) + (((uint64_t) n_in * (uint64_t) n_out + 15ull) & ~15ull), (uint64_t) n_out * 4ull, dev,
+                                    [sc](uint8_t* out, std::string&) { std::memcpy(out, sc->data(), sc->size() * 4u); return true; });
+    batch.attach(reads);
+    if (use_i8) i8p_ = buf; else { weights_ = buf; type_ = 8; }
+    scratch_ = scr; bytes_ = bytes; n_in_ = (int) n_in; n_out_ = (int) n_out;
+    return true;
+}
+
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
     if (i8p_ != nullptr) {   // the int8 rows as bit planes, in place: every kernel of this head reads them
@@ -254,6 +316,30 @@ NativeEmbed::~NativeEmbed() {
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
+bool NativeEmbed::finish_embed_load(const LoadItem& it_in, int type, size_t row, int64_t n_embd, int64_t n_vocab,
+                                    LoadPlan& reads, std::string& err) {
+    LoadItem it = it_in;
+    row_ = row; bytes_ = it.bytes;
+    if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError(); host_ = nullptr; void* d = nullptr;
+        if (cudaMalloc(&d, bytes_) != cudaSuccess) { cudaGetLastError(); err = "native embedding: cannot pin or place in VRAM"; return false; }
+        it.dev = d; cudaGetDevice(&it.device); reads.add(it);
+        basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead", (unsigned long long) (bytes_ >> 20));
+        dev_ = d;
+    } else {
+        it.host = (uint8_t*) host_; reads.add(it); void* d = nullptr;
+        if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) { err = "native embedding: no device alias for the mapped table"; return false; }
+        dev_ = d;
+        const int64_t n_hot = kHotRows < n_vocab ? kHotRows : n_vocab;
+        if (cudaMalloc(&hot_, (size_t) n_hot * row_) == cudaSuccess) {
+            n_hot_ = n_hot; cudaGetDevice(&hot_device_);
+            LoadItem hot; hot.from = (const uint8_t*) host_; hot.bytes = (uint64_t) n_hot * row_; hot.dev = hot_; hot.device = hot_device_; hot.count = 0;
+            reads.add(hot);
+        } else { if (hot_) cudaFree(hot_); hot_ = nullptr; cudaGetLastError(); }
+    }
+    type_ = type; n_embd_ = n_embd; n_vocab_ = n_vocab; return true;
+}
+
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
     try {
         const basalt::GgufModel model(shards);
@@ -268,72 +354,38 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                   "dequantizer";
             return false;
         }
-        row_ = basalt::kernels::iq_row_bytes((int) t->type, n_embd);
-        bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
-        // the table is copied out of the mapping below: a truncated shard must be an error, not a read past EOF
-        if (!model.in_bounds(*t, at) || basalt::tensor_payload_bytes(*t) != bytes_) {
-            err = "native embedding: token_embd.weight's payload is truncated or not " + std::to_string(bytes_) +
+        const size_t row = basalt::kernels::iq_row_bytes((int) t->type, n_embd);
+        const uint64_t bytes = (uint64_t) row * (uint64_t) n_vocab;
+        if (!model.in_bounds(*t, at) || basalt::tensor_payload_bytes(*t) != bytes) {
+            err = "native embedding: token_embd.weight's payload is truncated or not " + std::to_string(bytes) +
                   " B (" + gguf.path() + ")";
-            bytes_ = 0;
             return false;
         }
-        LoadItem it;   // the table, read in the caller's pass
+        LoadItem it;
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
-        it.bytes = bytes_;
-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
-            // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
-            // instead: it costs its size there and reads faster than over PCIe.
-            cudaGetLastError();
-            host_ = nullptr;
-            void* d = nullptr;
-            if (cudaMalloc(&d, bytes_) != cudaSuccess) {
-                cudaGetLastError();
-                err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
-                return false;
-            }
-            it.dev = d;
-            cudaGetDevice(&it.device);
-            reads.add(it);
-            basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
-                         (unsigned long long) (bytes_ >> 20));
-            dev_ = d;
-        } else {
-            it.host = (uint8_t*) host_;
-            reads.add(it);
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
-                err = "native embedding: no device alias for the mapped table";
-                return false;
-            }
-            dev_ = d;
-            // the hot rows: without the VRAM for them every row stays on the mapped path
-            const int64_t n_hot = kHotRows < n_vocab ? kHotRows : n_vocab;
-            if (cudaMalloc(&hot_, (size_t) n_hot * row_) == cudaSuccess) {
-                n_hot_ = n_hot;
-                cudaGetDevice(&hot_device_);
-                LoadItem hot;   // copied from the table once it has landed
-                hot.from = (const uint8_t*) host_;
-                hot.bytes = (uint64_t) n_hot * row_;
-                hot.dev = hot_;
-                hot.device = hot_device_;
-                hot.count = 0;
-                reads.add(hot);
-            } else {
-                if (hot_) cudaFree(hot_);
-                hot_ = nullptr;
-                cudaGetLastError();
-            }
-        }
-        type_ = (int) t->type;
-        n_embd_ = n_embd;
-        n_vocab_ = n_vocab;
-        return true;
+        it.bytes = bytes;
+        return finish_embed_load(it, (int) t->type, row, n_embd, n_vocab, reads, err);
     } catch (const std::exception& e) {
         err = std::string("native embedding: ") + e.what();
         return false;
     }
+}
+
+bool NativeEmbed::load_safetensors(const SafetensorsDir& dir, const std::string& hf_name, int64_t n_embd,
+                                   int64_t n_vocab, LoadPlan& reads, std::string& err) {
+    if (dir.metadata_only()) { err = "native embedding: metadata-only safetensors checkpoint has no shards"; return false; }
+    const ShardTensor* t = dir.find_raw(hf_name);
+    if (!t || t->dtype != StDtype::BF16 || t->shape.size() != 2 || (int64_t) t->shape[0] != n_vocab ||
+        (int64_t) t->shape[1] != n_embd || n_embd % 256 != 0 || t->shard_idx < 0 ||
+        (size_t) t->shard_idx >= dir.shard_paths().size()) { err = "native embedding: invalid or missing BF16 " + hf_name; return false; }
+    const size_t row = (size_t) n_embd * 2u; const uint64_t bytes = (uint64_t) row * (uint64_t) n_vocab; uint64_t fsz = 0;
+    const std::string& spath = dir.shard_paths()[(size_t) t->shard_idx];
+    if (t->nbytes != bytes || !platform::file_size(spath, fsz) || t->data_offset > fsz || bytes > fsz - t->data_offset) {
+        err = "native embedding: truncated BF16 payload for " + hf_name; return false;
+    }
+    LoadItem it; it.file = reads.file(spath); it.off = t->data_offset; it.bytes = bytes;
+    return finish_embed_load(it, /*BF16=*/30, row, n_embd, n_vocab, reads, err);
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {

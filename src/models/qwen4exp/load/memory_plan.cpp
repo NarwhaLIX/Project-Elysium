@@ -35,6 +35,7 @@
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/safetensors_layout.hpp"
 
 namespace basalt::models::qwen4exp {
 namespace {
@@ -227,8 +228,9 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // gpu-mode split (layer_plan): the cut by the shares over what each card holds before its experts (LayerSplit's bytes),
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
-bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full) {
+bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::Json& meta,
+                 const core::ModelGeometry& g, const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve,
+                 uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full) {
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
@@ -247,7 +249,12 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     const int64_t cells = floor > 0 ? floor : want;
     const core::PackFiles pack = core::PackFiles::from(srcs);
     const std::vector<std::string> shards = {ask.req.paths.front()};
-    const std::set<std::string> skip;
+    std::set<std::string> skip;
+    std::string serr;
+    if (!generate::arena_skip(shards, meta, pack, skip, serr)) {
+        p.reason = "qwen4exp: " + serr;
+        return false;
+    }
     LayerSplit split;
     LayerSplit::Open in;
     in.pack = &pack;
@@ -336,6 +343,8 @@ struct PlanPack {
     std::string profile;   // the engine's expert profile for this model, when it ships one
     std::set<std::string> names;
     core::FileRange hc_fp8;
+    bool is_st = false;
+    std::map<std::string, core::HcFp8Copy> st_hc_fp8;
     uint64_t arena = 0, native = 0;
     DenseI8 i8;
     int64_t n_vocab = 0;
@@ -389,6 +398,15 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     // the hyper-connection matrices: a pack's FP8 copies are their only form (read at load); without them one card holds
     // the down/up matrices only as 8-bit copies (layer_plan)
     k.hc_fp8 = k.mf.range("hc_fp8");
+    if (const core::SafetensorsDir* st_dir = k.mf.safetensors()) {
+        k.is_st = true;
+        if (const core::Json* hf = meta.get("hc_fp8")) {
+            if (const core::Json* hb = hf->get("bytes")) k.hc_fp8.bytes = hb->u64();
+            Qwen4ExpSpec sp;
+            if (k.hc_fp8.bytes > 0 && parse_qwen4exp_spec(st_dir->config(), *st_dir, sp, err, true))
+                k.st_hc_fp8 = build_st_hc_fp8_entries(sp);
+        }
+    }
     const bool hc8_copies = kernels::hc8_only() && k.hc_fp8.bytes == 0 && !split;
     if (hc8_copies)
         for (const std::string& n : k.names)
@@ -399,7 +417,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     if (!generate::arena_skip(shards, meta, pack, skip, err) || !core::WeightTable::pool_bytes(pack, k.arena, err, &skip) ||
         !core::NativeDense::plan_bytes(shards, true, 0, -1, k.native, err))
         return refuse(err);
-    if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
+    if (!k.i8.open(meta.get("dense_i8"), k.names, err, k.is_st)) return refuse(err);
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
@@ -464,6 +482,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = k.reason;
         return;
     }
+    struct HcFp8Scope {
+        bool active = false;
+        std::map<std::string, core::HcFp8Copy> prev;
+        HcFp8Scope(bool on, const std::map<std::string, core::HcFp8Copy>& tbl) : active(on) {
+            if (active) { prev = core::hc_fp8_all(); core::hc_fp8_set_table(tbl); }
+        }
+        ~HcFp8Scope() { if (active) core::hc_fp8_set_table(std::move(prev)); }
+    } hc_fp8_scope(k.is_st, k.st_hc_fp8);
     Options o = raw_o;
     if (o.batch != 0 && cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) o.kv_resident) != nullptr)
         o.batch = 0;
@@ -638,7 +664,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full)) return;
+        if (!split_cards(ask, o, srcs, meta, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full)) return;
     } else {
         // the RAM copy of the experts and its mapping on the card
         // the KV floor (--kv-pool), held once everything else is placed (Engine::hold_pool_floor): the conversations of every slot

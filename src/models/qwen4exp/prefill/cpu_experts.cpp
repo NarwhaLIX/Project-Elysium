@@ -32,9 +32,7 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
                 (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
                 continue;
             ++n_stream;
-            int fd = -1;
-            uint64_t fo = 0;
-            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
+            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || m.src->resident_blob(l, e) != nullptr))
                 cand.emplace_back(c, e);
         }
         std::sort(cand.begin(), cand.end());

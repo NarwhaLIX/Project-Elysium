@@ -90,6 +90,10 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
         if (name.rfind("mtp.", 0) == 0) continue;
         uint8_t* codes = nullptr;
         if (fp8_held(name, lb, le)) {
+            if (c.path.empty()) {
+                err = "hc_fp8: missing backing file for " + name;
+                return false;
+            }
             codes = at;
             fp8_read_into(c, codes, reads);
             at += fp8_room(c);

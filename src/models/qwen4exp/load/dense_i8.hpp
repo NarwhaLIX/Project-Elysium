@@ -27,9 +27,10 @@ public:
         int64_t layer = -1;                 ///< its blk.N; -1: outside every layer
         uint64_t offset = 0, scales_offset = 0;   ///< in the section
         uint64_t in = 0, out = 0;
+        uint64_t q8_bytes = 0;   ///< optional Q8_0 decode copy right after scales (safetensors when in % 256 != 0)
         uint64_t codes_bytes() const { return (in * out + kAlign - 1) / kAlign * kAlign; }
         uint64_t scales_bytes() const { return (out * 4 + kAlign - 1) / kAlign * kAlign; }
-        uint64_t bytes() const { return codes_bytes() + scales_bytes(); }
+        uint64_t bytes() const { return codes_bytes() + scales_bytes() + q8_bytes; }
     };
     /// A tensor placed in a card's block: its codes at `at`, its scales right after them.
     struct Placed {
@@ -47,7 +48,8 @@ public:
 
     /// The tensors of meta.dense_i8 that `index_names` holds (the draft layer's are bound with it). No meta.dense_i8:
     /// an empty plan. False with `err` on a record without its fields.
-    bool open(const basalt::core::Json* di, const std::set<std::string>& index_names, std::string& err) {
+    bool open(const basalt::core::Json* di, const std::set<std::string>& index_names, std::string& err,
+              bool st_q8_fallback = false) {
         t_.clear();
         section_.clear();
         if (di == nullptr) return true;
@@ -72,6 +74,8 @@ public:
             t.scales_offset = so->u64();
             t.in = in->u64();
             t.out = out->u64();
+            if (st_q8_fallback && t.in % 256 != 0 && t.in % 32 == 0)
+                t.q8_bytes = ((t.in / 32) * 34 * t.out + kAlign - 1) / kAlign * kAlign;
             t_.push_back(std::move(t));
         }
         return true;
@@ -127,7 +131,7 @@ public:
     bool place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt0, uint8_t* block0, void* q8_1_0,
                         basalt::core::WeightTable& wt1, uint8_t* block1, void* q8_1_1,
                         const basalt::core::ModelGeometry& g_full, basalt::core::LoadPlan& reads,
-                        std::string& err) const;
+                        std::string& err, int dev1 = 1) const;
 
 private:
     std::vector<Tensor> t_;

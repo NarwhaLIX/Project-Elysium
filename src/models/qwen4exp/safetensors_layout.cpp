@@ -77,13 +77,13 @@ bool parse_shard_idx(std::string_view key, std::string_view pfx, int& out) {
 std::string build_dense_index_text(const Qwen4ExpSpec& sp, Json& out_dense_i8) {
     std::string lines; lines.reserve(32768);
     uint64_t pool = 0, i8_off = 0; int count = 0; Json i8_tensors = mk_obj();
-    struct Row { const char* s; int k; int64_t n0, n1; bool i8; };
-    auto add = [&](const std::string& name, int kind, int64_t ne0, int64_t ne1, bool in_i8) {
-        const uint64_t nb = (uint64_t) ne0 * (uint64_t) (ne1 > 0 ? ne1 : 1) * (kind == 2 ? 4ull : 2ull);
+    struct Row { const char* s; int k; int64_t n0, n1; bool i8; bool arena; };
+    auto add = [&](const std::string& name, int kind, int64_t ne0, int64_t ne1, bool in_i8, bool in_arena) {
+        const uint64_t nb = in_arena ? (uint64_t) ne0 * (uint64_t) (ne1 > 0 ? ne1 : 1) * (kind == 2 ? 4ull : 2ull) : 0ull;
         char buf[320];
         std::snprintf(buf, sizeof buf, "%s 0 %d 0 %llu %llu %llu %lld %lld 0 0 0 0 0 0 0 0 0 0\n", name.c_str(), kind,
                       (unsigned long long) nb, (unsigned long long) pool, (unsigned long long) nb, (long long) ne0, (long long) ne1);
-        lines += buf; pool += align256(nb); ++count;
+        lines += buf; if (in_arena) pool += align256(nb); ++count;
         if (!in_i8) return;
         const uint64_t sc = i8_off + align256((uint64_t) ne0 * (uint64_t) ne1);
         i8_tensors.members[name] = mk_obj({{"offset", mk_u64(i8_off)}, {"in", mk_u64((uint64_t) ne0)},
@@ -92,35 +92,35 @@ std::string build_dense_index_text(const Qwen4ExpSpec& sp, Json& out_dense_i8) {
     };
     const int64_t H = sp.hidden, D = sp.hc_dim(), LR = sp.hc_lowrank, FF = sp.shared_ff, P = sp.ple_embed;
     const int64_t q_r = sp.heads * 2 * sp.head_dim, kv_r = sp.kv_heads * sp.head_dim, cc = sp.gdn_conv_channels(), vw = sp.gdn_value_width();
-    add("token_embd.weight", 4, H, sp.vocab, false); add("output.weight", 4, H, sp.vocab, false); add("output_hc_norm.weight", 2, D, 0, false);
-    if (!sp.use_hc_fp8()) { add("output_hc_down.weight", 4, D, LR, false); add("output_hc_up.weight", 4, LR, D, false); }
+    add("token_embd.weight", 4, H, sp.vocab, false, false); add("output.weight", 4, H, sp.vocab, false, false); add("output_hc_norm.weight", 2, D, 0, false, true);
+    if (!sp.use_hc_fp8()) { add("output_hc_down.weight", 4, D, LR, false, true); add("output_hc_up.weight", 4, LR, D, false, true); }
     const Row common[] = {
-        {"hc_attn_norm.weight", 2, D, 0, false}, {"hc_attn_inject.weight", 4, D, sp.hc, false},
-        {"hc_ffn_norm.weight", 2, D, 0, false}, {"hc_ffn_inject.weight", 4, D, sp.hc, false},
-        {"ffn_gate_inp.weight", 4, H, sp.experts, false}, {"ffn_gate_inp_shexp.weight", 4, H, 0, false},
-        {"ffn_gate_shexp.weight", 4, H, FF, true}, {"ffn_up_shexp.weight", 4, H, FF, true}, {"ffn_down_shexp.weight", 4, FF, H, true}};
+        {"hc_attn_norm.weight", 2, D, 0, false, true}, {"hc_attn_inject.weight", 4, D, sp.hc, false, true},
+        {"hc_ffn_norm.weight", 2, D, 0, false, true}, {"hc_ffn_inject.weight", 4, D, sp.hc, false, true},
+        {"ffn_gate_inp.weight", 4, H, sp.experts, false, true}, {"ffn_gate_inp_shexp.weight", 4, H, 0, false, true},
+        {"ffn_gate_shexp.weight", 4, H, FF, true, false}, {"ffn_up_shexp.weight", 4, H, FF, true, false}, {"ffn_down_shexp.weight", 4, FF, H, true, false}};
     const Row hc_bf16[] = {
-        {"hc_attn_down.weight", 4, D, LR, false}, {"hc_attn_up.weight", 4, LR, D, false},
-        {"hc_ffn_down.weight", 4, D, LR, false}, {"hc_ffn_up.weight", 4, LR, D, false}};
+        {"hc_attn_down.weight", 4, D, LR, false, true}, {"hc_attn_up.weight", 4, LR, D, false, true},
+        {"hc_ffn_down.weight", 4, D, LR, false, true}, {"hc_ffn_up.weight", 4, LR, D, false, true}};
     const Row qsa_rows[] = {
-        {"attn_q.weight", 4, H, q_r, true}, {"attn_k.weight", 4, H, kv_r, true}, {"attn_v.weight", 4, H, kv_r, true},
-        {"attn_output.weight", 4, sp.heads * sp.head_dim, H, true}, {"attn_q_norm.weight", 2, sp.head_dim, 0, false},
-        {"attn_k_norm.weight", 2, sp.head_dim, 0, false}, {"indexer.q_proj.weight", 4, H, sp.idx_heads * sp.idx_dim, true},
-        {"indexer.k_proj.weight", 4, H, sp.idx_dim, true}, {"indexer.q_norm.weight", 2, sp.idx_dim, 0, false}, {"indexer.k_norm.weight", 2, sp.idx_dim, 0, false}};
+        {"attn_q.weight", 4, H, q_r, true, false}, {"attn_k.weight", 4, H, kv_r, true, false}, {"attn_v.weight", 4, H, kv_r, true, false},
+        {"attn_output.weight", 4, sp.heads * sp.head_dim, H, true, false}, {"attn_q_norm.weight", 2, sp.head_dim, 0, false, true},
+        {"attn_k_norm.weight", 2, sp.head_dim, 0, false, true}, {"indexer.q_proj.weight", 4, H, sp.idx_heads * sp.idx_dim, true, true},
+        {"indexer.k_proj.weight", 4, H, sp.idx_dim, true, true}, {"indexer.q_norm.weight", 2, sp.idx_dim, 0, false, true}, {"indexer.k_norm.weight", 2, sp.idx_dim, 0, false, true}};
     const Row gdn_rows[] = {
-        {"attn_qkv.weight", 4, H, cc, true}, {"attn_gate.weight", 4, H, vw, true}, {"ssm_out.weight", 4, vw, H, true},
-        {"ssm_conv1d.weight", 2, sp.gdn_conv, cc, false}, {"ssm_alpha.weight", 4, H, sp.gdn_v_heads, false}, {"ssm_beta.weight", 4, H, sp.gdn_v_heads, false},
-        {"ssm_a", 2, sp.gdn_v_heads, 0, false}, {"ssm_dt.bias", 2, sp.gdn_v_heads, 0, false}, {"ssm_norm.weight", 2, sp.gdn_k_dim, 0, false}};
+        {"attn_qkv.weight", 4, H, cc, true, false}, {"attn_gate.weight", 4, H, vw, true, false}, {"ssm_out.weight", 4, vw, H, true, false},
+        {"ssm_conv1d.weight", 2, sp.gdn_conv, cc, false, true}, {"ssm_alpha.weight", 4, H, sp.gdn_v_heads, false, true}, {"ssm_beta.weight", 4, H, sp.gdn_v_heads, false, true},
+        {"ssm_a", 2, sp.gdn_v_heads, 0, false, true}, {"ssm_dt.bias", 2, sp.gdn_v_heads, 0, false, true}, {"ssm_norm.weight", 2, sp.gdn_k_dim, 0, false, true}};
     const Row ple_rows[] = {
-        {"ple_key.weight", 4, P, D, false}, {"ple_value.weight", 4, P, H, false}, {"ple_norm_key.weight", 2, D, 0, false},
-        {"ple_norm_query.weight", 2, D, 0, false}, {"ple_norm_conv.weight", 2, D, 0, false}, {"ple_conv1d.weight", 5, sp.ple_conv, D, false}};
+        {"ple_key.weight", 4, P, D, false, true}, {"ple_value.weight", 4, P, H, false, true}, {"ple_norm_key.weight", 2, D, 0, false, true},
+        {"ple_norm_query.weight", 2, D, 0, false, true}, {"ple_norm_conv.weight", 2, D, 0, false, true}, {"ple_conv1d.weight", 5, sp.ple_conv, D, false, true}};
     for (int64_t l = 0; l < sp.layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        for (const auto& r : common) add(p + r.s, r.k, r.n0, r.n1, r.i8);
-        if (!sp.use_hc_fp8()) for (const auto& r : hc_bf16) add(p + r.s, r.k, r.n0, r.n1, r.i8);
-        if (sp.is_qsa[(size_t) l]) for (const auto& r : qsa_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8);
-        else for (const auto& r : gdn_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8);
-        if (l == sp.ple_layer) for (const auto& r : ple_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8);
+        for (const auto& r : common) add(p + r.s, r.k, r.n0, r.n1, r.i8, r.arena);
+        if (!sp.use_hc_fp8()) for (const auto& r : hc_bf16) add(p + r.s, r.k, r.n0, r.n1, r.i8, r.arena);
+        if (sp.is_qsa[(size_t) l]) for (const auto& r : qsa_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8, r.arena);
+        else for (const auto& r : gdn_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8, r.arena);
+        if (l == sp.ple_layer) for (const auto& r : ple_rows) add(p + r.s, r.k, r.n0, r.n1, r.i8, r.arena);
     }
     out_dense_i8 = mk_obj({{"section", mk_str("dense_i8")}, {"bytes", mk_u64(i8_off)}, {"scale", mk_str("fp32")}, {"align", mk_u64(kAlign)}, {"tensors", std::move(i8_tensors)}});
     char hdr[160]; std::snprintf(hdr, sizeof hdr, "# dense index v3\n# align 256 pool %llu tensors %d\n", (unsigned long long) pool, count);

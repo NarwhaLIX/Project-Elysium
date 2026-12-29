@@ -2,6 +2,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/pinned.hpp"
@@ -272,19 +273,32 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
     }
     LoadPlan top_plan;
-    const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
-    for (size_t k = 0; k < pick.size(); ++k) {
-        LoadItem it;
-        it.file = top_file;
-        it.off = file_off_ + blob_off_at(pick[k].first, pick[k].second);
-        it.bytes = blob_bytes_at(pick[k].first, pick[k].second);
-        it.host = (uint8_t*) arena + (size_t) at[k];
-        it.count = 0;
-        top_plan.add(it);
+    std::string read_err;
+    bool queued_ok = true;
+    if (st_backend_ != nullptr) {
+        std::vector<std::pair<int, int>> rpairs;
+        std::vector<uint8_t*> rdsts;
+        rpairs.reserve(pick.size());
+        rdsts.reserve(pick.size());
+        for (size_t k = 0; k < pick.size(); ++k) {
+            rpairs.emplace_back((int) pick[k].first, (int) pick[k].second);
+            rdsts.push_back((uint8_t*) arena + (size_t) at[k]);
+        }
+        queued_ok = st_backend_->queue_host_repack(rpairs, rdsts, top_plan, read_err);
+    } else {
+        const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
+        for (size_t k = 0; k < pick.size(); ++k) {
+            LoadItem it;
+            it.file = top_file;
+            it.off = file_off_ + blob_off_at(pick[k].first, pick[k].second);
+            it.bytes = blob_bytes_at(pick[k].first, pick[k].second);
+            it.host = (uint8_t*) arena + (size_t) at[k];
+            it.count = 0;
+            top_plan.add(it);
+        }
     }
     Loader top_loader;
-    std::string read_err;
-    if (!top_loader.run(top_plan, read_err)) {
+    if (!queued_ok || !top_loader.run(top_plan, read_err)) {
         if (pinned_ok) (void) cudaFreeHost(arena);
         else {
             if (locked > 0) basalt::platform::unlock_resident(arena, locked);

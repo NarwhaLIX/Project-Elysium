@@ -1,4 +1,5 @@
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/safetensors_reader.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -73,7 +74,17 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
+        int64_t embed_vocab = 248320;
+        if (const auto* ts = context.model_file->meta().get("tensors"))
+            if (const auto* et = ts->get("token_embd.weight"))
+                if (const auto* sh = et->get("shape"); sh && sh->items.size() == 2 && sh->items[1].u64() > 0)
+                    embed_vocab = (int64_t) sh->items[1].u64();
+        const bool embed_ok = context.model_file->safetensors() != nullptr
+            ? native_embed.load_safetensors(*context.model_file->safetensors(),
+                                            context.model_file->safetensors()->layer_prefix() + "embed_tokens.weight",
+                                            g.n_embd, embed_vocab, reads, err)
+            : native_embed.load(o.native_shards, g.n_embd, embed_vocab, reads, err);
+        if (!embed_ok) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

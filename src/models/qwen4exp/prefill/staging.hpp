@@ -37,9 +37,17 @@ struct Stager {
     int kRing = 32;
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
-    // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    // a job whose bytes are only in the model file (fd >= 0) is read with pread, a direct safetensors miss (src_copy)
+    // unpacks via copy_blob(), and the others are copied from `src`
+    struct Job {
+        const uint8_t* src = nullptr;
+        size_t bytes = 0;
+        int fd = -1;
+        uint64_t off = 0;
+        core::ExpertSource* src_copy = nullptr;
+        int32_t layer = 0;
+        int32_t expert = 0;
+    };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
@@ -117,11 +125,17 @@ struct Stager {
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
-                if (jb.fd >= 0) {
+                if (jb.src_copy != nullptr) {
+                    if (!jb.src_copy->copy_blob(jb.layer, jb.expert, buf[b])) {
+                        basalt::log::error("basalt prefill", "stager: copy_blob failed for layer %d expert %d", jb.layer, jb.expert);
+                        std::memset(buf[b], 0, jb.bytes);
+                    }
+                } else if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {
                     const size_t a = (size_t) j + kAhead;
-                    if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
+                    if (a < jobs.size() && jobs[a].fd < 0 && jobs[a].src_copy == nullptr && jobs[a].src != nullptr)
+                        basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
@@ -162,8 +176,8 @@ struct Stager {
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (jobs[i].fd >= 0) any_file = true;
-            else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            if (jobs[i].fd >= 0 || jobs[i].src_copy != nullptr) any_file = true;
+            else if (i < kAhead && jobs[i].src != nullptr) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
@@ -196,6 +210,7 @@ inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const
     int fd = -1;
     uint64_t off = 0;
     if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }
+    else if (b == nullptr) { j.src_copy = &src; j.layer = (int32_t) l; j.expert = e; }
     return j;
 }
 

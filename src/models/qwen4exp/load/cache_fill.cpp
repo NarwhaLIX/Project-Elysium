@@ -525,6 +525,7 @@ int cache_fill(Context& context) {
             for (int tid = 0; tid < n_threads; ++tid) {
                 workers.emplace_back([&, tid] {
                     int seen = 0;
+                    std::vector<uint8_t> tls_buf;
                     for (;;) {
                         int64_t b0 = 0, cnt = 0;
                         int buf = 0;
@@ -539,13 +540,19 @@ int cache_fill(Context& context) {
                         }
                         for (int64_t k = tid; k < cnt; k += n_threads) {
                             const auto [l, e] = profile[(size_t) (b0 + k)];
-                            const uint8_t* full = srcp->blob(l, e);
+                            const auto& fh = lay.fmt[(size_t) l];
+                            const uint8_t* full = srcp->resident_blob(l, e);
                             if (full == nullptr) {
-                                slice_ok.store(false, std::memory_order_relaxed);
-                                break;
+                                const size_t full_bytes = (size_t) (2 * (fh.bytes - fh.tail) + fh.tail);
+                                if (tls_buf.size() < full_bytes) tls_buf.resize(full_bytes);
+                                if (!srcp->copy_blob(l, e, tls_buf.data())) {
+                                    slice_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                full = tls_buf.data();
                             }
                             slice_nvfp4_expert(full, stage0[buf] + (size_t) k * half_bytes,
-                                               stage1[buf] + (size_t) k * half_bytes, lay.fmt[(size_t) l]);
+                                               stage1[buf] + (size_t) k * half_bytes, fh);
                         }
                         {
                             std::lock_guard<std::mutex> lk(mu);
@@ -639,14 +646,19 @@ int cache_fill(Context& context) {
             cache_fill_bytes = 2 * lay.total;
             // Verify slot 0 on BOTH ranks byte-for-byte against a freshly sliced reference
             {
-                std::vector<uint8_t> ref0(half_bytes), ref1(half_bytes);
+                std::vector<uint8_t> ref0(half_bytes), ref1(half_bytes), full0_buf;
                 const auto [l0, e0] = profile[0];
-                const uint8_t* full0 = srcp->blob(l0, e0);
+                const auto& fh0 = lay.fmt[(size_t) l0];
+                const uint8_t* full0 = srcp->resident_blob(l0, e0);
+                if (full0 == nullptr) {
+                    full0_buf.resize((size_t) (2 * (fh0.bytes - fh0.tail) + fh0.tail));
+                    if (srcp->copy_blob(l0, e0, full0_buf.data())) full0 = full0_buf.data();
+                }
                 if (full0 == nullptr) {
                     basalt::log::error("basalt generate", "TP=2 MoE verify: cannot read slot 0 source");
                     return 1;
                 }
-                slice_nvfp4_expert(full0, ref0.data(), ref1.data(), lay.fmt[(size_t) l0]);
+                slice_nvfp4_expert(full0, ref0.data(), ref1.data(), fh0);
                 {
                     const basalt::core::OnDevice on0(0);
                     if (!xcache.verify_slot(slots0[0], ref0.data(), err, (int64_t) lay.blob_bytes(l0))) {

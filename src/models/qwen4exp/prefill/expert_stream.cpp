@@ -43,8 +43,13 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             if (other_card(e) != nullptr) continue;
             if (m.src->pinned(l, e)) continue;
             job_of[j] = (int) js.size();
-            const uint8_t* b = m.src->blob(l, e);
-            if (!b) { err = "prefill: expert source has no blob"; return false; }
+            const uint8_t* b = m.src->resident_blob(l, e);
+            int fd = -1;
+            uint64_t fo = 0;
+            if (b == nullptr && m.src->file_extent(l, e, fd, fo)) {
+                b = m.src->blob(l, e);
+                if (!b) { err = "prefill: expert source has no blob"; return false; }
+            }
             js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_size(l, e)));
         }
         m.stager->start(std::move(js));

@@ -7,6 +7,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
+#include "safetensors_weights.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
@@ -112,8 +113,13 @@ int sessions(Context& context) {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
-            !st.wt.load(pack_files, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s, true, context.reads)) {
+        const basalt::core::SafetensorsDir* const st_dir = model_file.safetensors();
+        const bool st_wt_ok = cudaMalloc(&arena_s, pool_s) == cudaSuccess &&
+            (st_dir != nullptr
+                ? (st.wt.load_layout_only(pack_files, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s) &&
+                   queue_st_weight_table(*st_dir, st.wt, st.dev, *context.reads, err))
+                : st.wt.load(pack_files, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s, true, context.reads));
+        if (!st_wt_ok) {
             if (arena_s != nullptr) cudaFree(arena_s);
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // what that card had free
@@ -128,12 +134,15 @@ int sessions(Context& context) {
         if (basalt::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
             const int64_t lb = stage_trim ? split_at[i] : 0;
             const int64_t le = stage_trim && i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
-            if (!basalt::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err)) {
+            const bool fp8_ok = st_dir != nullptr
+                ? place_st_hc_fp8(*st_dir, st.wt, lb, le, st.dev, *context.reads, err)
+                : basalt::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err);
+            if (!fp8_ok) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
                 return 1;
             }
         }
-        if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
+        if (st_dir == nullptr && !st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
@@ -791,9 +800,10 @@ int sessions(Context& context) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
         if (tp_on) {
             auto& tp = *context.tp;
+            const basalt::core::SafetensorsDir* const st_dir = model_file.safetensors();
             const basalt::core::Json* rec = model_file.meta().get("head_i8");
             const basalt::core::FileRange hr = model_file.range("head_i8");
-            if (native_head.i8p() == nullptr || rec == nullptr || hr.empty() || rec->get("scales_offset") == nullptr) {
+            if (native_head.i8p() == nullptr || rec == nullptr || (st_dir == nullptr && hr.empty()) || rec->get("scales_offset") == nullptr) {
                 basalt::log::error("basalt generate", "TP=2 requires an int8 LM head (head_i8)");
                 return 1;
             }
@@ -813,20 +823,27 @@ int sessions(Context& context) {
                                    (double) slice_bytes / 1048576.0);
                 return 1;
             }
-            const int file = context.reads->file(hr.path);
-            const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
-            basalt::core::LoadItem c;
-            c.file = file;
-            c.off = hr.offset + (uint64_t) tp.head_r0 * (uint64_t) g.n_embd;
-            c.bytes = codes_bytes;
-            c.dev = tp.head_w;
-            c.device = tp.dev;
-            context.reads->add(c);
-            basalt::core::LoadItem sc = c;
-            sc.off = hr.offset + rec->get("scales_offset")->u64() + (uint64_t) tp.head_r0 * 4;
-            sc.bytes = (uint64_t) tp.head_r1 * 4;
-            sc.dev = static_cast<uint8_t*>(tp.head_w) + ((codes_bytes + 15) & ~15ull);
-            context.reads->add(sc);
+            if (st_dir != nullptr) {
+                if (!queue_st_tp2_head(*st_dir, g.n_embd, tp.head_r0, tp.head_r1, tp.head_w, tp.dev, *context.reads, err)) {
+                    basalt::log::error("basalt generate", "TP=2 rank 1 head: %s", err.c_str());
+                    return 1;
+                }
+            } else {
+                const int file = context.reads->file(hr.path);
+                const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
+                basalt::core::LoadItem c;
+                c.file = file;
+                c.off = hr.offset + (uint64_t) tp.head_r0 * (uint64_t) g.n_embd;
+                c.bytes = codes_bytes;
+                c.dev = tp.head_w;
+                c.device = tp.dev;
+                context.reads->add(c);
+                basalt::core::LoadItem sc = c;
+                sc.off = hr.offset + rec->get("scales_offset")->u64() + (uint64_t) tp.head_r0 * 4;
+                sc.bytes = (uint64_t) tp.head_r1 * 4;
+                sc.dev = static_cast<uint8_t*>(tp.head_w) + ((codes_bytes + 15) & ~15ull);
+                context.reads->add(sc);
+            }
             context.after->push_back([&tp, n_embd = (int) g.n_embd](std::string& e) {
                 const basalt::core::OnDevice on(tp.dev);
                 basalt::kernels::i8p_pack(tp.head_w, n_embd, tp.head_r1, nullptr);

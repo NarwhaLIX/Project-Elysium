@@ -1,7 +1,9 @@
 // src/models/qwen4exp/load/dense_i8.cpp - see dense_i8.hpp.
 #include "dense_i8.hpp"
+#include "safetensors_weights.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -75,6 +77,28 @@ basalt::core::ModelGeometry tp2_geometry(const basalt::core::ModelGeometry& g_fu
 
 bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
                     bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const {
+    if (const basalt::core::SafetensorsDir* st_dir = mf.safetensors()) {
+        std::vector<StDenseI8Item> items;
+        for (const Placed& p : place_plan(lb, le, outside)) {
+            const Tensor& t = *p.t;
+            const basalt::core::WeightRef* ref = wt.find(t.name);
+            if (ref == nullptr) { err = "dense_i8: " + t.name + " is not in the weight table"; return false; }
+            if (ref->ne0 != (int64_t) t.in || ref->ne1 != (int64_t) t.out || t.in % 128 != 0 || t.out % 128 != 0) {
+                err = "dense_i8: " + t.name + " shape mismatch"; return false;
+            }
+            uint8_t* codes = block + p.at;
+            uint8_t* scales = codes + t.codes_bytes();
+            uint8_t* q8 = t.q8_bytes > 0 ? scales + t.scales_bytes() : nullptr;
+            wt.set_i8(t.name, codes, scales);
+            if (q8_1 != nullptr && basalt::core::NativeDense::projection_name(t.name)) {
+                const bool ok = q8 != nullptr ? wt.set_native(t.name, q8, 8, q8_1)
+                                              : wt.set_native(t.name, codes, basalt::kernels::kNativeI8Row, q8_1);
+                if (!ok) { err = "dense_i8: " + t.name + " also has GGUF blocks loaded"; return false; }
+            }
+            items.push_back({t.name, codes, scales, q8, t.in, t.out});
+        }
+        return queue_st_dense_i8(*st_dir, items, dev, reads, err);
+    }
     const basalt::core::FileRange r = mf.range(section_);
     if (r.empty()) {
         err = "dense_i8: the pack has no " + section_ + " section";
@@ -131,7 +155,42 @@ uint64_t DenseI8::bytes_tp2(const basalt::core::ModelGeometry& /*g_full*/) const
 bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt0, uint8_t* block0,
                              void* q8_1_0, basalt::core::WeightTable& wt1, uint8_t* block1, void* q8_1_1,
                              const basalt::core::ModelGeometry& g_full, basalt::core::LoadPlan& reads,
-                             std::string& err) const {
+                             std::string& err, int dev1) const {
+    if (const basalt::core::SafetensorsDir* st_dir = mf.safetensors()) {
+        basalt::core::WeightTable* wts[2] = {&wt0, &wt1};
+        uint8_t* blocks[2] = {block0, block1};
+        void* q8s[2] = {q8_1_0, q8_1_1};
+        std::vector<StDenseI8Tp2Item> items;
+        uint64_t at = 0;
+        for (const Tensor& t : t_) {
+            const TpShardKind kind = shard_kind_of(t.name);
+            uint64_t in_sub = 0, out_sub = 0;
+            sharded_dims(t, kind, in_sub, out_sub);
+            if (in_sub % 128 != 0 || out_sub % 128 != 0 || (in_sub * out_sub) % kAlign != 0 ||
+                (q8s[0] != nullptr && basalt::core::NativeDense::projection_name(t.name) && in_sub % 256 != 0)) {
+                err = "dense_i8 (tp2): " + t.name + " sharded shape is not aligned"; return false;
+            }
+            const uint64_t cb = align_up(in_sub * out_sub, kAlign), sb = align_up(out_sub * 4, kAlign);
+            for (int rank = 0; rank < 2; ++rank) {
+                const basalt::core::WeightRef* ref = wts[rank]->find(t.name);
+                if (!ref || ref->ne0 != (int64_t) t.in || ref->ne1 != (int64_t) t.out) {
+                    err = "dense_i8 (tp2): " + t.name + " missing or shape mismatch"; return false;
+                }
+                uint8_t* codes = blocks[rank] + at;
+                uint8_t* scales = codes + cb;
+                wts[rank]->set_shape(t.name, (int64_t) in_sub, (int64_t) out_sub);
+                wts[rank]->set_i8(t.name, codes, scales);
+                if (q8s[rank] != nullptr && basalt::core::NativeDense::projection_name(t.name) &&
+                    !wts[rank]->set_native(t.name, codes, basalt::kernels::kNativeI8Row, q8s[rank])) {
+                    err = "dense_i8 (tp2): " + t.name + " also has GGUF blocks loaded"; return false;
+                }
+            }
+            items.push_back({t.name, block0 + at, block0 + at + cb, block1 + at, block1 + at + cb,
+                             t.in, t.out, in_sub, out_sub, (int) kind});
+            at += cb + sb;
+        }
+        return queue_st_dense_i8_tp2(*st_dir, items, g_full, dev1, reads, err);
+    }
     const basalt::core::FileRange r = mf.range(section_);
     if (r.empty()) {
         err = "dense_i8 (tp2): the pack has no " + section_ + " section";

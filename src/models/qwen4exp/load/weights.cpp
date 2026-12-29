@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "safetensors_weights.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -122,12 +123,22 @@ int weights(Context& context) {
         return s;
     };
     basalt::core::WeightTable wt;
-    if (!wt.load(pack_files, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
-        return fatal_start_error(err);
+    const basalt::core::SafetensorsDir* const st_dir = context.model_file->safetensors();
+    if (st_dir != nullptr) {
+        if (!wt.load_layout_only(pack_files, arena, pool_bytes, err, skip.empty() ? nullptr : &skip) ||
+            !queue_st_weight_table(*st_dir, wt, 0, *context.reads, err)) {
+            return fatal_start_error(err);
+        }
+        if (basalt::core::hc_fp8_loaded() && !place_st_hc_fp8(*st_dir, wt, 0, i8_hi, 0, *context.reads, err))
+            return fatal_start_error(err);
+    } else {
+        if (!wt.load(pack_files, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
+            return fatal_start_error(err);
+        }
+        // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
+        if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
+            return fatal_start_error(err);
     }
-    // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
-    if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
-        return fatal_start_error(err);
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
@@ -158,7 +169,7 @@ int weights(Context& context) {
     }
 
     basalt::core::NativeDense native_dense;
-    {
+    if (st_dir == nullptr) {
         if (!native_dense.load(o.native_shards, wt, err, true, 0, -1, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "native dense projections: %s", err.c_str());
             return 1;
@@ -233,17 +244,25 @@ int weights(Context& context) {
         }
         {
             const basalt::core::OnDevice on1(tp.dev);
-            if (cudaMalloc(&tp.arena, pool_bytes) != cudaSuccess ||
-                !tp.wt.load(pack_files, tp.arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
+            const bool wt1_ok = cudaMalloc(&tp.arena, pool_bytes) == cudaSuccess &&
+                (st_dir != nullptr
+                    ? (tp.wt.load_layout_only(pack_files, tp.arena, pool_bytes, err, skip.empty() ? nullptr : &skip) &&
+                       queue_st_weight_table(*st_dir, tp.wt, tp.dev, *context.reads, err))
+                    : tp.wt.load(pack_files, tp.arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads));
+            if (!wt1_ok) {
                 basalt::log::error("basalt generate", "TP=2 rank 1 weight arena: %s", err.empty() ? "cudaMalloc failed" : err.c_str());
                 return 1;
             }
-            if (basalt::core::hc_fp8_loaded() &&
-                !basalt::core::hc_fp8_place(tp.wt, 0, g.n_layers, nullptr, *context.reads, err)) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 hc_fp8: %s", err.c_str());
-                return 1;
+            if (basalt::core::hc_fp8_loaded()) {
+                const bool fp8_ok = st_dir != nullptr
+                    ? place_st_hc_fp8(*st_dir, tp.wt, 0, g.n_layers, tp.dev, *context.reads, err)
+                    : basalt::core::hc_fp8_place(tp.wt, 0, g.n_layers, nullptr, *context.reads, err);
+                if (!fp8_ok) {
+                    basalt::log::error("basalt generate", "TP=2 rank 1 hc_fp8: %s", err.c_str());
+                    return 1;
+                }
             }
-            if (!tp.dense.load(o.native_shards, tp.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
+            if (st_dir == nullptr && !tp.dense.load(o.native_shards, tp.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
                 basalt::log::error("basalt generate", "TP=2 rank 1 native dense: %s", err.c_str());
                 return 1;
             }
@@ -274,7 +293,7 @@ int weights(Context& context) {
             }
         }
         if (!dense_i8.place_tp2_pair(*context.model_file, wt, (uint8_t*) block0, i8_q8_1_0,
-                                     tp.wt, (uint8_t*) tp.i8, tp.i8_q8_1, tp.g_full, *context.reads, err)) {
+                                     tp.wt, (uint8_t*) tp.i8, tp.i8_q8_1, tp.g_full, *context.reads, err, tp.dev)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

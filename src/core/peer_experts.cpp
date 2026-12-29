@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -627,14 +628,23 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    std::vector<std::vector<uint8_t>> owned_blobs;
     std::vector<std::pair<int32_t, int32_t>> done;
     for (const auto& [slot, i] : change) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
-        const uint8_t* b = src_->blob(l, e);
-        if (b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
-                "place", err))
+        const size_t nb = (size_t) lay.blob_bytes(l);
+        const uint8_t* b = src_->resident_blob(l, e);
+        if (b == nullptr) {
+            std::vector<uint8_t> tmp(nb);
+            if (!src_->copy_blob(l, e, tmp.data())) continue;
+            owned_blobs.push_back(std::move(tmp));
+            b = owned_blobs.back().data();
+        }
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, nb, cudaMemcpyHostToDevice, refill_),
+                "place", err)) {
+            if (!owned_blobs.empty()) (void) cudaStreamSynchronize(refill_);
             return false;
+        }
         done.emplace_back(slot, i);
     }
     if (!ck(cudaStreamSynchronize(refill_), "place", err)) return false;
@@ -667,25 +677,34 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
     std::vector<Copy> copies;
+    auto owned = std::make_shared<std::vector<std::vector<uint8_t>>>();
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const auto& [i, slot] : asleep_) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
-        const uint8_t* b = src_->blob(l, e);
-        if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_bytes(l)});
+        const uint64_t nb = (uint64_t) lay.blob_bytes(l);
+        const uint8_t* b = src_->resident_blob(l, e);
+        if (b == nullptr) {
+            std::vector<uint8_t> tmp((size_t) nb);
+            if (!src_->copy_blob(l, e, tmp.data())) { err = "peer experts: a lent expert has no host copy"; return false; }
+            owned->push_back(std::move(tmp));
+            b = owned->back().data();
+        }
+        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), nb});
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
     wake_failed_ = false;
-    wake_thread_ = std::thread([this, ready, copies = std::move(copies)] {
+    wake_thread_ = std::thread([this, ready, copies = std::move(copies), owned = std::move(owned)] {
         On on(device_);
         for (const Copy& c : copies)
             if (!ready(c.src, c.bytes) ||
                 cudaMemcpyAsync(c.dst, c.src, (size_t) c.bytes, cudaMemcpyHostToDevice, refill_) != cudaSuccess) {
                 (void) cudaGetLastError();
+                if (!owned->empty()) (void) cudaStreamSynchronize(refill_);
                 wake_failed_ = true;
                 return;
             }
+        if (!owned->empty()) (void) cudaStreamSynchronize(refill_);
         if (cudaEventRecord(refill_ev_, refill_) != cudaSuccess) {
             (void) cudaGetLastError();
             wake_failed_ = true;

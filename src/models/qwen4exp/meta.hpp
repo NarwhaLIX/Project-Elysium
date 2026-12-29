@@ -169,7 +169,8 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert = geometry.n_expert;
     d.n_expert_used = geometry.dense() ? 0 : geometry.n_expert_used;
     d.n_ff_exp = geometry.n_ff;
-    d.n_vocab = 248320;
+    const TensorInfo* embd = g.find("token_embd.weight");
+    d.n_vocab = (embd != nullptr && embd->shape.size() == 2 && embd->shape[1] > 0) ? (int64_t) embd->shape[1] : 248320;
     return d;
 }
 
