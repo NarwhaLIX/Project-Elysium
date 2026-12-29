@@ -28,6 +28,33 @@ namespace basalt::ngram {
 inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
 inline constexpr uint32_t PAGE = 4096;
 
+/// Assembles one output row (`out_row_bytes`) from raw code bytes (`code_row_bytes`) and optional scale bytes
+/// (`scale_row_bytes`, null when `scale_row_bytes == 0`). Returns false with `err` on invalid data.
+using RowAssembleFn = bool (*)(const void* ctx, const uint8_t* codes, const uint8_t* scales,
+                               uint8_t* out, std::string& err);
+
+/// One contiguous logical row span `[row_start, row_start + row_count)` mapped to shard byte offsets.
+/// When `scale_row_bytes == 0`, `scales_shard` and `scales_off` are unused (single-plane transform mode).
+struct SplitSegment {
+    uint64_t row_start = 0;
+    uint64_t row_count = 0;
+    int codes_shard = 0;
+    uint64_t codes_off = 0;
+    int scales_shard = 0;
+    uint64_t scales_off = 0;
+};
+
+/// Multi-shard split-plane table specification for `PleReader::open_split()`.
+struct SplitTableSpec {
+    std::vector<std::string> shard_paths;
+    std::vector<SplitSegment> segments;
+    uint32_t code_row_bytes = 0;
+    uint32_t scale_row_bytes = 0;
+    uint32_t out_row_bytes = 0;
+    RowAssembleFn assemble = nullptr;
+    const void* assemble_ctx = nullptr;
+};
+
 struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
     uint64_t cache_hits = 0;      ///< rows served from the row cache
@@ -65,6 +92,14 @@ public:
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
     bool open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes);
+    /// Direct multi-shard split-plane mode: reads raw code (+ optional scale) pages across shards and runs
+    /// `spec.assemble` once all pages for a missed row land, caching the assembled row.
+    bool open_split(const SplitTableSpec& spec, uint32_t max_inflight, uint64_t cache_rows, std::string& err);
+    /// Pure-host split-plane RAM mode over caller-owned raw plane buffers (zero `core::RamTable` dependency).
+    /// `scales` may be null only when `scale_row_bytes == 0` or `n_rows == 0`.
+    bool open_ram_split(const uint8_t* codes, uint32_t code_row_bytes, const uint8_t* scales, uint32_t scale_row_bytes,
+                        uint64_t n_rows, uint32_t out_row_bytes, RowAssembleFn assemble, std::string& err,
+                        const void* assemble_ctx = nullptr);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

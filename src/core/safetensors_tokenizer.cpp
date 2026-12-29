@@ -262,8 +262,9 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     for (auto& a : added) {
         const size_t id = (size_t) a.id;
         const bool angle = opts.angle_pipe_specials && a.content.starts_with("<|") && a.content.ends_with("|>");
+        const bool fw = opts.fullwidth_specials && a.content.starts_with("<\xef\xbd\x9c") && a.content.ends_with("\xef\xbd\x9c>");
         tokens[id] = std::move(a.content); present[id] = 1; is_added[id] = 1;
-        types[id] = (a.special || angle) ? 3 : 4;
+        types[id] = (a.special || angle || fw) ? 3 : 4;
     }
     for (int64_t i = 0; i < n_vocab; ++i)
         if (!present[(size_t) i]) tokens[(size_t) i] = "[PAD" + std::to_string(i) + "]";

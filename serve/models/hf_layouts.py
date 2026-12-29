@@ -27,6 +27,7 @@ class HfLayout:
     allow_ignore_merges: bool = False
     expected_split_regex: str | None = None
     angle_pipe_specials: bool = True
+    fullwidth_specials: bool = False
     compat_subdir_fallback: bool = True
     sentencepiece_respell: bool = False
     unpadded_vocab_size: int = 0
@@ -153,13 +154,25 @@ def _check_gemma4_option_c(root: Path, config: dict, tc: dict, shards: tuple[Pat
             raise ValueError(msg)
 
 
+def _check_deepseek41(root: Path, tc: dict, shards: tuple[Path, ...], index_path: Path | None) -> None:
+    if tc.get("scoring_func") != "sqrtsoftplus" or tc.get("hidden_act", "silu") != "silu":
+        raise ValueError(f"{root}: deepseek41 config must have scoring_func=sqrtsoftplus and hidden_act=silu")
+    meta, mo = _load_tensor_meta(shards, index_path)
+    ew, es = meta.get("layers.0.ffn.experts.0.w1.weight"), meta.get("layers.0.ffn.experts.0.w1.scale")
+    emb, hd = meta.get("embed.weight"), meta.get("head.weight")
+    if not (emb is not None and hd is not None and ew is not None and es is not None and
+            (mo or (emb.get("dtype") == "BF16" and hd.get("dtype") == "BF16" and ew.get("dtype") == "I8" and es.get("dtype") == "F8_E8M0"))):
+        raise ValueError(f"{root}: deepseek41 direct .safetensors requires official MXFP4+FP8 release format (convert with tools/convert/convert.py)")
+
+
 def _detect_arch(config: dict) -> tuple[str, dict]:
     tc = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     for raw in (tc.get("model_type"), config.get("model_type")):
         if not isinstance(raw, str) or not (s := raw.strip().lower()): continue
         for keys, arch in ((("qwen3_5_moe", "qwen3_5_moe_text"), "qwen35moe"), (("qwen3_5", "qwen3_5_text"), "qwen35"),
                            (("muse_glimmer", "muse_glimmer_text"), "museglimmer"), (("inkling2_loop", "inkling2_loop_text"), "inkling2"),
-                           (("gemma4", "gemma4_unified", "gemma4_text", "gemma4_unified_text"), "gemma4")):
+                           (("gemma4", "gemma4_unified", "gemma4_text", "gemma4_unified_text"), "gemma4"),
+                           (("deepseek_v41", "deepseek_v41_text"), "deepseek41")):
             if s in keys: return arch, tc
         raise ValueError(f"unsupported Hugging Face architecture {raw!r}: convert to a .basalt pack with tools/convert/convert.py")
     for a in (config.get("architectures") if isinstance(config.get("architectures"), list) else ()):
@@ -194,4 +207,8 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
         if shards or index_path is not None: _check_gemma4_option_c(root, config, text_cfg, shards, index_path)
         return HfLayout(arch="gemma4", pre="gemma4", text_config=text_cfg, shards=shards, index_path=index_path,
                         allow_ignore_merges=False, angle_pipe_specials=False, compat_subdir_fallback=False, sentencepiece_respell=True)
+    if arch == "deepseek41":
+        if shards or index_path is not None: _check_deepseek41(root, text_cfg, shards, index_path)
+        return HfLayout(arch="deepseek41", pre="joyai-llm", text_config=text_cfg, shards=shards, index_path=index_path,
+                        allow_ignore_merges=False, angle_pipe_specials=True, fullwidth_specials=True, compat_subdir_fallback=False)
     raise ValueError(f"unsupported Hugging Face architecture {arch!r}; convert to a .basalt pack")

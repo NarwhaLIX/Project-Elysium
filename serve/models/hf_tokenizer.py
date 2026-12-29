@@ -135,7 +135,8 @@ def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
     for idx, content, special in added_items:
         tokens[idx], is_added[idx] = content, True
         angle = layout.angle_pipe_specials and content.startswith("<|") and content.endswith("|>")
-        types[idx] = CONTROL if (special or angle) else USER_DEFINED
+        fw = layout.fullwidth_specials and content.startswith("<\uff5c") and content.endswith("\uff5c>")
+        types[idx] = CONTROL if (special or angle or fw) else USER_DEFINED
 
     seen: dict[str, int] = {}
     for i in range(n_vocab):

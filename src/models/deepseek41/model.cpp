@@ -26,6 +26,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/safetensors_load.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -127,6 +128,9 @@ DsModel::~DsModel() {
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+    if (pack_.file.source_kind() == core::ModelSourceKind::Safetensors)
+        return load_st_deepseek41(*this, pack_, plan, ple_ram, dev_, st_exp_,
+                                  engram_codes_ram_, engram_scales_ram_, engram_, err);
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
@@ -250,6 +254,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
+    if (st_exp_[(size_t) card]) { s.safetensors_source = st_exp_[(size_t) card].get(); s.fd = -1; s.path.clear(); }
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
@@ -492,6 +497,15 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
 
 void DsModel::warm_token_table() const {
     if (const TensorRef* t = pack_.find("token_embd.weight")) platform::advise_willneed(embd_fd_, t->offset, t->bytes);
+}
+
+bool DsModel::read_expert_blob(int layer, int e, uint8_t* dst, std::string& err) const {
+    const int c = card_of(layer);
+    if (st_exp_[(size_t) c]) return st_exp_[(size_t) c]->read_blob(layer - tier_lo_[(size_t) c], e, dst, err);
+    const ExpertLayer& el = pack_.experts[(size_t) layer];
+    if (platform::pread_all(experts_fd_, dst, el.blob_size(e), pack_.experts_range.offset + el.blob_offset(e))) return true;
+    err = "deepseek41: short read of an expert blob";
+    return false;
 }
 
 bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
@@ -757,9 +771,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_down_type.push_back(e.d_type);
     }
     // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
+    const bool is_st = pack_.file.source_kind() == core::ModelSourceKind::Safetensors;
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
-    experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
-    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    if (!is_st) experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
+    if (embd_fd_ < 0 || (!is_st && experts_fd_ < 0))
+        return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
@@ -855,6 +871,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if ((engram_codes_ram_.bytes() > 0 || engram_scales_ram_.bytes() > 0) &&
+        !attach_st_engram_ram(pack_, engram_codes_ram_, engram_scales_ram_, *engram_, err))
+        return {model::Status::Error, err};
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));

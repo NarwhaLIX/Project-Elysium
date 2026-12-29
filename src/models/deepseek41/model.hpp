@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/safetensors_expert_source.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -110,6 +111,8 @@ public:
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     int experts_fd() const { return experts_fd_; }
+    /// Reads one routed-expert blob (direct safetensors repack or packed experts_fd_ pread).
+    bool read_expert_blob(int layer, int e, uint8_t* dst, std::string& err) const;
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
     const std::string& diag_dump() const { return diag_dump_; }
@@ -240,6 +243,7 @@ private:
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
+    std::array<std::unique_ptr<core::SafetensorsExpertSource>, 2> st_exp_;  // before shared_tier_: ~ExpertTier drains FileReads first
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;
@@ -257,6 +261,7 @@ private:
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
+    core::RamTable engram_codes_ram_, engram_scales_ram_;   // direct safetensors --ple-io ram split planes
     std::unique_ptr<ngram::PleReader> engram_;
 };
 

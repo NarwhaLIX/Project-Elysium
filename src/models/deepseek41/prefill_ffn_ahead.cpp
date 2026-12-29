@@ -674,8 +674,8 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             std::atomic<size_t> next{i0};
             auto worker = [&] {
                 for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                    std::string rerr;
+                    if (!m_.read_expert_blob(tier_lo_ + l, list[i], at(i), rerr)) ok = false;
                 }
             };
             std::vector<std::thread> th;

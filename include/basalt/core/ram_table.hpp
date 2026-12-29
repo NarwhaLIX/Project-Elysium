@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::core {
 
@@ -24,6 +25,13 @@ class RamTable {
 public:
     /// The part of a start's total an n-gram table is (load_progress.hpp: `share`, `into`).
     static constexpr const char* kNgramPart = "n-gram table";
+
+    /// One contiguous byte span inside a shard file concatenated into `[0, total_bytes)`.
+    struct Segment {
+        std::string path;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
 
     RamTable() = default;
     ~RamTable() { close(); }
@@ -43,6 +51,14 @@ public:
     /// Same as open(), using `share_group` directly instead of reading BASALT_RAM_TABLE_SHARE (empty: private RAM).
     bool open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
                      const std::string& share_group, std::string& err, bool defer_attach = false);
+
+    /// Multi-shard variant concatenating `segments` back to back into one contiguous RAM region.
+    bool open_segments(const std::vector<Segment>& segments, const char* part, LoadPlan& plan, std::string& err,
+                       bool defer_attach = false);
+
+    /// Same as open_segments(), using `share_group` directly instead of BASALT_RAM_TABLE_SHARE.
+    bool open_segments_shared(const std::vector<Segment>& segments, const char* part, LoadPlan& plan,
+                              const std::string& share_group, std::string& err, bool defer_attach = false);
 
     /// Attacher only: wait for the shared owner to publish its bytes, falling back to a private copy
     /// (read synchronously here) if the owner failed or timed out. Call before reading data() through
@@ -70,9 +86,8 @@ private:
     bool attached_ = false;
     SharedRamRegion shared_;
     bool pending_attach_ = false;
-    std::string pending_path_;
+    std::vector<Segment> pending_segments_;
     std::string pending_part_;
-    uint64_t pending_offset_ = 0;
 };
 
 }  // namespace basalt::core

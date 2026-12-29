@@ -224,6 +224,60 @@ void ram_table_shared(const TestFile& f) {
     owner.close();
 }
 
+// Multi-segment RamTable: non-adjacent segments, shared attach, distinct fingerprint, and await_ready private fallback.
+void ram_table_segments(const TestFile& f) {
+    const std::vector<RamTable::Segment> segs = {
+        {f.path, 4096 * 3 + 7, 131072 + 19},
+        {f.path, 4096 * 90 + 3, 262144 + 5},
+        {f.path, 4096 * 200, 65536 + 11},
+    };
+    std::vector<uint8_t> want;
+    for (const auto& s : segs) want.insert(want.end(), f.bytes.begin() + (ptrdiff_t) s.offset, f.bytes.begin() + (ptrdiff_t) (s.offset + s.bytes));
+
+    RamTable priv;
+    LoadPlan pplan;
+    std::string err;
+    check(priv.open_segments(segs, RamTable::kNgramPart, pplan, err) && priv.bytes() == want.size(),
+          "ram table segments: private open");
+    Loader loader;
+    check(loader.run(pplan, err) && priv.data() != nullptr && std::memcmp(priv.data(), want.data(), want.size()) == 0,
+          "ram table segments: private concatenated bytes exact");
+    priv.close();
+    LoadPlan badp;
+    check(!priv.open_segments({{f.path, f.bytes.size() - 4, 8}}, RamTable::kNgramPart, badp, err),
+          "ram table segments: past-EOF segment rejected");
+
+    // Shared multi-segment attach + distinct fingerprint for reordered segments.
+    const std::string grp = "loader-test-segs-" + std::to_string((unsigned long long) (uintptr_t) &f);
+    RamTable owner, att, other;
+    LoadPlan op, ap, xp;
+    check(owner.open_segments_shared(segs, RamTable::kNgramPart, op, grp, err), "ram table segments: shared owner open");
+    check(att.open_segments_shared(segs, RamTable::kNgramPart, ap, grp, err, /*defer_attach=*/true),
+          "ram table segments: shared deferred attach");
+    check(other.open_segments_shared({segs[2], segs[1], segs[0]}, RamTable::kNgramPart, xp, grp, err) && !other.attached() &&
+              xp.counted() == want.size(),
+          "ram table segments: distinct segment order gets distinct fingerprint");
+    check(loader.run(op, err) && att.await_ready(err) && att.attached() && ap.empty() &&
+              std::memcmp(att.data(), want.data(), want.size()) == 0,
+          "ram table segments: shared attach matches exact concatenated bytes");
+    att.close();
+    other.close();
+    owner.close();
+
+    // Private fallback when owner closes before mark_ready()!
+    const std::string fgrp = grp + "-fb";
+    RamTable fown, fatt;
+    LoadPlan fop, fap;
+    check(fown.open_segments_shared(segs, RamTable::kNgramPart, fop, fgrp, err), "ram table segments: fallback owner open");
+    check(fatt.open_segments_shared(segs, RamTable::kNgramPart, fap, fgrp, err, /*defer_attach=*/true),
+          "ram table segments: fallback deferred attach");
+    fown.close();
+    check(fatt.await_ready(err) && !fatt.attached() && fatt.data() != nullptr && fatt.bytes() == want.size() &&
+              std::memcmp(fatt.data(), want.data(), want.size()) == 0,
+          "ram table segments: await_ready private fallback loads all segments");
+    fatt.close();
+}
+
 
 void conversions(const TestFile& f) {
     const uint64_t n = 4096 * 5 + 8;   // elements: whole, at an odd file offset
@@ -701,6 +755,7 @@ int main() {
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);
+    ram_table_segments(f);
     shared_ram_region();
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);

@@ -1,6 +1,7 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
 
+#include "basalt/core/safetensors_reader.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
@@ -30,7 +31,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.vision = {};
     p.dspark = {};
     if (!p.file.open(path, err, true) || !p.file.load_meta(err)) return false;
-    p.gguf_path = p.file.find("gguf") != nullptr ? p.file.find("gguf")->path : path;
+    const bool is_st = p.file.source_kind() == core::ModelSourceKind::Safetensors;
+    if (is_st) {
+        const auto* st = p.file.safetensors();
+        const auto* emb = st ? st->find_raw("embed.weight") : nullptr;
+        if (emb && emb->shard_idx >= 0 && (size_t) emb->shard_idx < st->shard_paths().size())
+            p.gguf_path = st->shard_paths()[(size_t) emb->shard_idx];
+    } else {
+        p.gguf_path = p.file.find("gguf") != nullptr ? p.file.find("gguf")->path : path;
+    }
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "deepseek41") {
@@ -161,19 +170,23 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         r.bytes = bytes_j ? bytes_j->u64() : 0;
-        std::string section = "gguf";
-        if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
-        const core::ModelFile::Section* sec = p.file.find(section);
-        if (!sec) {
-            err = path + ": tensor " + name + " names a missing section " + section;
-            return false;
-        }
         const uint64_t rel_off = off_j->u64();
-        if (rel_off > sec->bytes || r.bytes > sec->bytes - rel_off) {
-            err = path + ": tensor " + name + " runs past the end of section " + section;
-            return false;
+        if (is_st) {
+            r.offset = rel_off;
+        } else {
+            std::string section = "gguf";
+            if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+            const core::ModelFile::Section* sec = p.file.find(section);
+            if (!sec) {
+                err = path + ": tensor " + name + " names a missing section " + section;
+                return false;
+            }
+            if (rel_off > sec->bytes || r.bytes > sec->bytes - rel_off) {
+                err = path + ": tensor " + name + " runs past the end of section " + section;
+                return false;
+            }
+            r.offset = sec->offset + rel_off;
         }
-        r.offset = sec->offset + rel_off;
         p.tensors.emplace(name, std::move(r));
     }
 
@@ -182,10 +195,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     // the experts section and its per-layer layout
     p.experts_range = p.file.range("experts");
-    if (p.experts_range.empty()) {
+    if (!is_st && p.experts_range.empty()) {
         err = path + ": missing experts section";
         return false;
     }
+    const uint64_t exp_bytes_limit = is_st ? UINT64_MAX : p.experts_range.bytes;
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
     {
@@ -223,8 +237,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             long long l, gu, d, up = -1;
             unsigned long long off, by;
             if (!(ls >> l >> gu >> d >> off >> by) || l < 0 || l >= g.n_layers || by == 0 ||
-                (uint64_t) off > p.experts_range.bytes ||
-                (version < 8 && (uint64_t) by > (p.experts_range.bytes - (uint64_t) off) / (uint64_t) g.n_expert) ||
+                (uint64_t) off > exp_bytes_limit ||
+                (version < 8 && (uint64_t) by > (exp_bytes_limit - (uint64_t) off) / (uint64_t) g.n_expert) ||
                 (version >= 7 && !(ls >> up))) {
                 err = "experts.layout: bad line '" + line + "'";
                 return false;
@@ -250,7 +264,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         for (int l = 0; l < g.n_layers; ++l) {
             ExpertLayer& el = p.experts[(size_t) l];
             if (!has_e[(size_t) l]) {
-                if (el.blob_bytes > (p.experts_range.bytes - el.offset) / (uint64_t) g.n_expert) {
+                if (el.blob_bytes > (exp_bytes_limit - el.offset) / (uint64_t) g.n_expert) {
                     err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
                     return false;
                 }
@@ -292,7 +306,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             uint64_t sum = 0;
             for (int e = 0; e < g.n_expert; ++e) {
                 el.expert_off[(size_t) e] = sum;
-                if (el.expert_bytes[(size_t) e] > p.experts_range.bytes - el.offset - sum) {
+                if (el.expert_bytes[(size_t) e] > exp_bytes_limit - el.offset - sum) {
                     err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
                     return false;
                 }
@@ -304,12 +318,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     // Engram
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
         EngramInfo& e = p.engram;
-        const Json* sec_j = ej->get("section");
-        const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
-        const core::ModelFile::Section* sec = p.file.find(sec_name);
-        if (!sec) {
-            err = path + ": meta.engram names a missing section";
-            return false;
+        const core::ModelFile::Section* sec = nullptr;
+        if (!is_st) {
+            const Json* sec_j = ej->get("section");
+            const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
+            sec = p.file.find(sec_name);
+            if (!sec) {
+                err = path + ": meta.engram names a missing section";
+                return false;
+            }
+            e.path = sec->path;
+            e.file_offset = sec->offset;
         }
         const Json *rows_j = ej->get("rows"), *rb_j = ej->get("row_bytes"), *rv_j = ej->get("row_values");
         if (!rows_j || rows_j->type != Json::Type::Int || rows_j->neg ||
@@ -318,8 +337,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
-        e.path = sec->path;
-        e.file_offset = sec->offset;
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();
@@ -336,7 +353,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
-        if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
+        if (!is_st && e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
         }
@@ -375,11 +392,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 return false;
             }
         }
-        std::vector<uint8_t> raw;
-        if (!p.file.read("meta", raw, err)) return false;
-        if (!int_array(std::string(raw.begin(), raw.end()), "deepseek41.engram.token_map", h.token_map)) {
-            err = path + ": the Engram token map is missing";
-            return false;
+        if (is_st) {
+            std::vector<uint8_t> raw;
+            if (!p.file.read("engram.token_map", raw, err) || raw.size() % sizeof(int32_t) != 0) {
+                if (err.empty()) err = path + ": the Engram token map is missing";
+                return false;
+            }
+            h.token_map.resize(raw.size() / sizeof(int32_t));
+            if (!raw.empty()) std::memcpy(h.token_map.data(), raw.data(), raw.size());
+        } else {
+            std::vector<uint8_t> raw;
+            if (!p.file.read("meta", raw, err)) return false;
+            if (!int_array(std::string(raw.begin(), raw.end()), "deepseek41.engram.token_map", h.token_map)) {
+                err = path + ": the Engram token map is missing";
+                return false;
+            }
         }
         if (h.pad_token_id < 0 || (size_t) h.pad_token_id >= h.token_map.size()) {
             err = path + ": meta.engram pad_token_id is out of range";

@@ -97,6 +97,12 @@ if(BASALT_PEER_ARCH_FLAGS)
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
 
+# ---- ple_reader (pure-host n-gram table direct & RAM reader, zero CUDA) ----
+find_package(Threads REQUIRED)
+add_library(ple_reader STATIC src/ngram/ple_reader.cpp src/ngram/ple_reader_split.cpp)
+target_include_directories(ple_reader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ple_reader PUBLIC platform warnings Threads::Threads)
+
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
@@ -137,15 +143,14 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
-                        src/kernels/cuda/tp_head.cu
-                        src/ngram/ple_reader.cpp)
+                        src/kernels/cuda/tp_head.cu)
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
   src/kernels/cuda/gqa_attn.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
-target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+target_link_libraries(kernels PUBLIC core artifact kernels_tile ple_reader)
 # the session core: what every model's session answers the same way (a head row's requests)
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})

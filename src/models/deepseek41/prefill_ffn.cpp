@@ -424,8 +424,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                 for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
                     const int q = from_file[i];
                     const int e = used[b0 + (size_t) q];
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                    std::string rerr;
+                    if (!m_.read_expert_blob(il, e, B.host + slot_ * (size_t) q, rerr)) read_ok = false;
                 }
             };
             std::vector<std::thread> th;

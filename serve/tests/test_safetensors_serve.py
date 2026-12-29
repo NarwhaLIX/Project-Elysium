@@ -12,6 +12,7 @@ from unittest import mock
 
 from serve.engine import modelfile
 from serve.models import dialect_for
+from serve.models.deepseek41 import DeepSeek41
 from serve.models.gemma4 import Gemma4
 from serve.models.hf_layouts import MUSEGLIMMER_SPLIT
 from serve.models.inkling2 import Inkling2
@@ -430,6 +431,52 @@ class SafetensorsServeTests(unittest.TestCase):
         self.assertIn("convert.py", model_file_problems([self._setting(g4_bf)])[0])
         with self.assertRaisesRegex(ValueError, r"convert\.py"):
             modelfile.model_config(modelfile.ModelSpec(str(g4_bf)), str(self.engine_bin))
+
+    def test_deepseek41_direct_hf_fullwidth_specials_and_rejections(self):
+        import struct
+
+        def pack_shard(hdr: dict) -> bytes:
+            hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            return struct.pack("<Q", len(hb)) + hb + b"\x00" * 8
+
+        ds_tok = _make_tokenizer_json()
+        ds_tok["decoder"] = {"type": "ByteLevel"}
+        ds_tok["added_tokens"] = [
+            {"id": 280, "content": "<\uff5cbegin\u2581of\u2581sentence\uff5c>", "special": True},
+            {"id": 281, "content": "<\uff5cend\u2581of\u2581sentence\uff5c>", "special": True},
+            {"id": 282, "content": "<\uff5cUser\uff5c>", "special": False},
+            {"id": 283, "content": "<think>", "special": False},
+        ]
+        ds_cfg = {
+            "model_type": "deepseek_v41",
+            "text_config": {"vocab_size": 290, "scoring_func": "sqrtsoftplus", "hidden_act": "silu"},
+        }
+        hdr = {
+            "embed.weight": {"dtype": "BF16", "shape": [290, 128], "data_offsets": [0, 8]},
+            "head.weight": {"dtype": "BF16", "shape": [290, 128], "data_offsets": [0, 8]},
+            "layers.0.ffn.experts.0.w1.weight": {"dtype": "I8", "shape": [128, 64], "data_offsets": [0, 8]},
+            "layers.0.ffn.experts.0.w1.scale": {"dtype": "F8_E8M0", "shape": [128, 4], "data_offsets": [0, 8]},
+        }
+        ds_ok = _write_hf_dir(self.dir / "ds_ok", config=ds_cfg, tokenizer=ds_tok, shard=False)
+        (ds_ok / "model-00001-of-00001.safetensors").write_bytes(pack_shard(hdr))
+        self.assertEqual(model_file_problems([self._setting(ds_ok)]), [])
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(ds_ok)), str(self.engine_bin))
+        self.assertEqual(cfg["arch"], "deepseek41")
+        self.assertEqual(cfg["tokenizer"]["tokenizer.json"], b'{"pre": "joyai-llm"}')
+        self.assertIs(type(dialect_for(cfg["arch"], "", cfg["chat_protocol"])), DeepSeek41)
+        types = json.loads(cfg["tokenizer"]["token_type.json"].decode("utf-8"))
+        self.assertEqual((types[280], types[281], types[282], types[283]), (3, 3, 3, 4))
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            modelfile.model_config(modelfile.ModelSpec(str(ds_ok), vision=True), str(self.engine_bin))
+
+        bad_hdr = {"embed.weight": {"dtype": "BF16", "shape": [290, 128], "data_offsets": [0, 8]},
+                   "head.weight": {"dtype": "BF16", "shape": [290, 128], "data_offsets": [0, 8]},
+                   "layers.0.ffn.experts.0.w1.weight": {"dtype": "BF16", "shape": [128, 128], "data_offsets": [0, 8]}}
+        ds_bad = _write_hf_dir(self.dir / "ds_bad", config=ds_cfg, tokenizer=ds_tok, shard=False)
+        (ds_bad / "model-00001-of-00001.safetensors").write_bytes(pack_shard(bad_hdr))
+        self.assertIn("convert.py", model_file_problems([self._setting(ds_bad)])[0])
+        with self.assertRaisesRegex(ValueError, r"convert\.py"):
+            modelfile.model_config(modelfile.ModelSpec(str(ds_bad)), str(self.engine_bin))
 
 
 if __name__ == "__main__":

@@ -24,6 +24,9 @@ namespace inkling2 { void register_safetensors_provider(); }
 #ifdef BASALT_MODEL_GEMMA4
 namespace gemma4 { void register_safetensors_provider(); }
 #endif
+#ifdef BASALT_MODEL_DEEPSEEK41
+namespace deepseek41 { void register_safetensors_provider(); }
+#endif
 
 void register_builtin_models() {
     register_model_table();
@@ -42,6 +45,9 @@ void register_builtin_models() {
 #endif
 #ifdef BASALT_MODEL_GEMMA4
     gemma4::register_safetensors_provider();
+#endif
+#ifdef BASALT_MODEL_DEEPSEEK41
+    deepseek41::register_safetensors_provider();
 #endif
 }
 
