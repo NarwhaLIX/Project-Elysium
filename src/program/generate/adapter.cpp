@@ -457,6 +457,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.lossy_fp4_prefill = o.lossy_fp4_prefill;
     lreq.lossy_gdn_tc = o.lossy_gdn_tc;
     lreq.preload_mode = o.preload_mode;
+    lreq.tree_wy = o.tree_wy;
     lreq.lossy_cpu_act_quant = o.lossy_cpu_act_quant;
     return true;
 }

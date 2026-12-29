@@ -429,6 +429,24 @@ bool test_gpu_treewy_specla_and_dacc() {
             if (h_dacc_out[(size_t) j * H_dacc + k] != h_dacc[(size_t) h_full_path[j] * H_dacc + k])
                 return fail("DFlash 2 st_.dacc compaction parity mismatch");
     std::printf("PASS: DFlash 2 st_.dacc-only compaction (n_gdn=0) 0-ULP parity\n");
+    // Linear dec_gdn_rec_split (non-null/nullptr v_tilde+cum_g) + seq IEEE-expf vs SpecLA + n_keep==0.
+    rec.tree_parent = nullptr; rec.o = d_y;
+    std::vector<float> h_osp((size_t) M * vd), h_osq((size_t) M * vd), h_sp(state_floats), h_sq(state_floats);
+    auto run_lin = [&](bool sp, int ak, std::vector<float>& oo, std::vector<float>& so) {
+        rec.v_tilde = sp ? d_vt : nullptr; rec.cum_g = sp ? d_cg : nullptr;
+        cudaMemcpy(d_state, h_state0.data(), state_floats * 4, cudaMemcpyHostToDevice);
+        dec_gdn_rec_split(rec, M, nullptr); cudaMemcpy(oo.data(), d_y, oo.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(d_nacc, &ak, 4, cudaMemcpyHostToDevice);
+        GdnCommitLayers cl; cl.state = d_state; cl.h = d_h; cl.qkv = d_qkv; cl.gate = d_gate; cl.beta = d_beta; cl.v_tilde = rec.v_tilde; cl.cum_g = rec.cum_g;
+        cl.state_stride = state_floats; cl.h_stride = (size_t) M * C; cl.v_stride = (size_t) M * vd; cl.gb_stride = (size_t) M * h_v; cl.C = C; cl.h_k = h_k; cl.h_v = h_v; cl.n_layers = 1; cl.n_keep = d_nacc;
+        gdn_commit_layers(cl, nullptr, 32, M); cudaMemcpy(so.data(), d_state, state_floats * 4, cudaMemcpyDeviceToHost);
+    };
+    run_lin(true, 0, h_osp, h_sp); run_lin(false, 0, h_osq, h_sq);
+    if (std::memcmp(h_sp.data(), h_state0.data(), state_floats * 4) != 0 || std::memcmp(h_sq.data(), h_state0.data(), state_floats * 4) != 0) return fail("n_keep==0 modified state");
+    run_lin(true, 5, h_osp, h_sp); run_lin(false, 5, h_osq, h_sq);
+    if (std::memcmp(h_osp.data(), h_osq.data(), h_osp.size() * 4) != 0 || std::memcmp(h_sp.data() + hist_off, h_sq.data() + hist_off, (size_t) C * 3 * 4) != 0 || std::memcmp(h_sp.data(), h_state0.data(), hist_off * 4) == 0) return fail("rec_split/conv/mutate mismatch");
+    float ld = 0.0f, lr = 1.0f; for (size_t i = 0; i < hist_off; ++i) { if (!std::isfinite(h_sp[i]) || !std::isfinite(h_sq[i])) return fail("linear commit NaN/Inf"); lr = std::max(lr, std::fabs(h_sq[i])); ld = std::max(ld, std::fabs(h_sp[i] - h_sq[i])); }
+    if (ld > 1e-5f * lr) return fail("linear seq vs SpecLA mismatch"); std::printf("PASS: linear dec_gdn_rec_split (null/non-null) + seq IEEE-expf vs SpecLA + n_keep==0 (diff=%.2e)\n", ld);
 
     cudaFree(d_dacc); cudaFree(d_state); cudaFree(d_qkv); cudaFree(d_conv); cudaFree(d_x); cudaFree(d_wa); cudaFree(d_wb);
     cudaFree(d_dt); cudaFree(d_ssma); cudaFree(d_z); cudaFree(d_gam); cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta);

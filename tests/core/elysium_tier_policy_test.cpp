@@ -1,6 +1,7 @@
 // tests/core/elysium_tier_policy_test.cpp - Wave E2b Track 1 CPU unit tests:
 // kBusShareMin=0.0f DDR5 AllCPU gate, coupled-IMC helpers, ServeAdmissionGuard, and CLI flag parsing.
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 #include "arguments.hpp"
 #include "batch_plan.hpp"
@@ -128,13 +129,13 @@ void test_serve_admission_guard() {
 }
 
 void test_cli_flags() {
-    auto parse = [](std::vector<std::string> args, basalt::program::CommonOptions& o) {
+    auto parse = [](std::vector<std::string> args, basalt::program::CommonOptions& o, const basalt::model::ModelAdapter* ad = nullptr) {
         std::vector<char*> argv;
         argv.reserve(args.size() + 1);
         std::string prog = "basalt";
         argv.push_back(prog.data());
         for (std::string& s : args) argv.push_back(s.data());
-        return basalt::program::cli::parse_options((int) argv.size(), argv.data(), o, nullptr);
+        return basalt::program::cli::parse_options((int) argv.size(), argv.data(), o, ad);
     };
 
     {
@@ -189,6 +190,24 @@ void test_cli_flags() {
         CHECK(!parse({"--script-filter", "auto", "--script-filter", "off"}, o).has_value());
         CHECK(o.script_filter == basalt::program::CommonOptions::ScriptFilter::off && o.lossy.empty());
     }
+    struct StubAdapter final : basalt::model::ModelAdapter {
+        const char* n; explicit StubAdapter(const char* name) : n(name) {}
+        const char* arch() const override { return n; } std::string validate(const basalt::GgufFile&) const override { return {}; }
+        basalt::model::ModelDesc describe(const basalt::GgufFile&) const override { return {}; } basalt::model::TokenizerSpec tokenizer_spec() const override { return {}; }
+        int max_slots() const override { return 1; } basalt::program::GpuModes gpu_modes() const override { return {1, 1, 1}; }
+        basalt::model::TokenNames token_names() const override { return {}; } PreTokenizer pretokenizer() const override { return {}; }
+        basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    };
+    using basalt::program::TreeWyMode;
+    for (const char* a : {"qwen35", "qwen35moe"}) {
+        const StubAdapter ad(a);
+        for (const auto& [arg, want] : std::vector<std::pair<std::string, TreeWyMode>>{{"auto", TreeWyMode::Auto}, {"on", TreeWyMode::On}, {"off", TreeWyMode::Off}}) {
+            basalt::program::CommonOptions o; CHECK(!parse({"--tree-wy", arg}, o, &ad).has_value() && o.tree_wy == want && o.lossy.empty());
+        }
+        basalt::program::CommonOptions bad; CHECK(parse({"--tree-wy", "bogus"}, bad, &ad) == 2);
+    }
+    for (const char* r : {"qwen4exp", "gemma4", "mistral5"}) { const StubAdapter ad(r); basalt::program::CommonOptions o; CHECK(parse({"--tree-wy", "on"}, o, &ad) == 2); }
+    { basalt::program::CommonOptions o; CHECK(parse({"--tree-wy", "on"}, o, nullptr) == 2); }
 }
 
 }  // namespace

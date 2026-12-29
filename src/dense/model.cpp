@@ -148,14 +148,14 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         }
 }
 
-size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows) {
+size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows, bool specla = true) {
     const size_t W = (size_t) rows, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
     if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, rows, g.n_head);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
-    f += (size_t) g.gdn_layers() * W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + W;         // SpecLA v_tilde/cum_g + acc_path
+    if (specla) f += (size_t) g.gdn_layers() * W * ((size_t) g.value_width() + (size_t) g.gdn_v_heads) + W;   // SpecLA v_tilde/cum_g + acc_path
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd, rows);
@@ -537,7 +537,8 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     const int rows = window_rows(o.sessions);
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
-    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    const bool specla = tree_wy_alloc_specla(o.tree_wy, /*tiered=*/false);
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows, specla)) + one(chunk_bytes(g));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false, o.diag_residency_exact));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
@@ -719,7 +720,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
     }
-    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
+    const bool specla = tree_wy_alloc_specla(o.tree_wy, m->tier != nullptr);
+    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows, specla))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
@@ -773,7 +775,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.iota = a.take<int32_t>(W);
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
-    b.acc_path = a.take<int32_t>(W);
+    if (specla) b.acc_path = a.take<int32_t>(W);
     if (g.gdn_layers() > 0) {
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         const size_t ng = (size_t) m->n_gdn;
@@ -781,8 +783,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.rec_h = a.take<float>(ng * W * (size_t) g.conv_channels());
         b.rec_gate = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
         b.rec_beta = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
-        b.rec_vtilde = a.take<float>(ng * W * (size_t) g.value_width());
-        b.rec_cumg = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
+        if (specla) {
+            b.rec_vtilde = a.take<float>(ng * W * (size_t) g.value_width());
+            b.rec_cumg = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
+        }
         b.gab = a.take<float>(2 * W * (size_t) g.gdn_v_heads);
         if (cudaStreamCreateWithPriority(&m->gate_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->gate_fork, cudaEventDisableTiming) != cudaSuccess ||

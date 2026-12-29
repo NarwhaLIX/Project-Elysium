@@ -24,6 +24,9 @@ static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::p
 /// RAM expert tier preload policy (`--preload-mode`).
 enum class PreloadMode : uint8_t { Auto = 0, On = 1, Off = 2 };
 
+/// Dense GDN Tree-WY / SpecLA decode policy (`--tree-wy`).
+enum class TreeWyMode : uint8_t { Auto = 0, On = 1, Off = 2 };
+
 /// The flags every model takes.
 struct CommonOptions {
     virtual ~CommonOptions() = default;
@@ -249,6 +252,7 @@ struct CommonOptions {
     bool lossy_fp4_prefill = false;    ///< --lossy-fp4-prefill (default off: lossless W4A16 / Ozaki-S3 prefill)
     bool lossy_gdn_tc = false;         ///< --lossy-gdn-tc (default off: pure-FP32 GDN prefill)
     PreloadMode preload_mode = PreloadMode::Auto; ///< --preload-mode auto|on|off
+    TreeWyMode tree_wy = TreeWyMode::Auto;        ///< --tree-wy auto|on|off
     bool lossy_cpu_act_quant = false;  ///< --lossy-cpu-act-quant f32|q8 (default false: lossless FP32)
     int min_expert_slots = model::flag_default::min_expert_slots; ///< --min-expert-slots: defer batch admission while GPU expert slots < N (0 = off)
     double max_itl_ms = model::flag_default::max_itl_ms;          ///< --max-itl-ms: defer batch admission when predicted ITL > MS ms (0 = off)

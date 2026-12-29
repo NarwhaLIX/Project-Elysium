@@ -81,6 +81,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::preload_mode:
         o.preload_mode = text == "on" ? PreloadMode::On : text == "off" ? PreloadMode::Off : PreloadMode::Auto;
         break;
+    case Flag::tree_wy:
+        o.tree_wy = text == "on" ? TreeWyMode::On : text == "off" ? TreeWyMode::Off : TreeWyMode::Auto;
+        break;
     case Flag::min_expert_slots: o.min_expert_slots = (int) v.number; break;
     case Flag::max_itl_ms:
         if (v.real < 0.0) { basalt::log::error("basalt", "--max-itl-ms needs a finite number >= 0"); return 2; }

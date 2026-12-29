@@ -89,6 +89,12 @@ basalt_embed_manifest(shed_request_wiring_test)
 basalt_cpu_test(NAME shed_request_wiring_test COMMAND shed_request_wiring_test)
 set_tests_properties(shed_request_wiring_test PROPERTIES TIMEOUT 60)
 
+add_executable(tree_wy_policy_test tests/dense/tree_wy_policy_test.cpp)
+target_link_libraries(tree_wy_policy_test PRIVATE model platform warnings)
+basalt_embed_manifest(tree_wy_policy_test)
+basalt_cpu_test(NAME tree_wy_policy_test COMMAND tree_wy_policy_test)
+set_tests_properties(tree_wy_policy_test PROPERTIES TIMEOUT 60)
+
 add_executable(expert_tier_alias_test tests/core/expert_tier_alias_test.cpp)
 target_include_directories(expert_tier_alias_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(expert_tier_alias_test PRIVATE expert_tier tiers core kernels kernels_cpu platform warnings ${_gpu_runtime_target})

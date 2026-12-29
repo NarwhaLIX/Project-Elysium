@@ -174,10 +174,21 @@ struct Options {
     bool lossy_fp4_prefill = false;     ///< opt-in lossy S=1/S=2 FP4 prefill (default off)
     bool lossy_gdn_tc = false;          ///< opt-in lossy TF32/BF16 GDN prefill (default off)
     bool diag_residency_exact = false;  ///< opt-in 0-ULP GPU/CPU NVFP4 decode expert reduction (--diag-residency-exact)
+    program::TreeWyMode tree_wy = program::TreeWyMode::Auto; ///< --tree-wy auto|on|off
     bool cpu_mtp = false;               ///< run MTP-1L drafter on host DDR5 CPU (0 B GPU VRAM)
     std::shared_ptr<CpuMtpWeights> cpu_mtp_weights;     ///< host-DDR5 MTP-1L weights (when cpu_mtp == true)
     std::shared_ptr<core::ExpertTier> expert_tier;      ///< optional offloaded routed-expert tier
 };
+
+/// Whether a dense GDN session forces linear chains instead of branching draft trees (`S3-04`: tiered offload defaults linear).
+inline constexpr bool tree_wy_force_linear(program::TreeWyMode mode, bool split, bool far_host, bool tiered) {
+    return split || far_host || mode == program::TreeWyMode::Off || (mode == program::TreeWyMode::Auto && tiered);
+}
+
+/// Whether a dense GDN model allocates SpecLA scratch (`rec_vtilde`/`rec_cumg`/`acc_path`); skipped on `Off` and offloaded `Auto`.
+inline constexpr bool tree_wy_alloc_specla(program::TreeWyMode mode, bool tiered) {
+    return mode == program::TreeWyMode::On || (mode == program::TreeWyMode::Auto && !tiered);
+}
 
 class Model;
 void destroy(Model* m);

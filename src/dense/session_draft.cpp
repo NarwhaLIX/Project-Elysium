@@ -262,8 +262,8 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
                 if (h_dtree_.depth[t] > h_dtree_.depth[leaf]) leaf = t;
             }
             const int length = std::clamp(h_dtree_.depth[leaf] + 1, 1, kWindow);
-            // Collapse branching proposals to a linear chain when nearly linear or when split/far_kv disables tree verify.
-            const bool force_linear = m_.split != nullptr || st_.far_host != nullptr;
+            // Collapse branching proposals to a linear chain when nearly linear or disabled by policy/split/far_kv/offload.
+            const bool force_linear = tree_wy_force_linear(m_.o.tree_wy, m_.split != nullptr, st_.far_host != nullptr, m_.tier != nullptr);
             if (length < h_dtree_.n_nodes && (force_linear || length * 8 >= h_dtree_.n_nodes * 7)) {
                 int32_t path[kWindow];
                 for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) path[t] = h_dtree_.tokens[u];

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 96b9d833c67cfacfaecfe4ca95a776bbe82f34e62c7b6f7cbf3c2791e27bda78
+// table sha256 dd92ea8f67811fce1add14cb84ca1e75042e7a15fd143fc99e2f6a760d74f412
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -160,6 +160,7 @@ BASALT_FLAG(top_p, "--top-p", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt"
 BASALT_FLAG(trace_dir, "--trace-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(trace_gap_ms, "--trace-gap-ms", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(trace_ring, "--trace-ring", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(tree_wy, "--tree-wy", Choice, false, false, 0xc, 0x0, 0, "auto|on|off", "--tree-wy: auto, on, or off", "basalt")
 BASALT_FLAG(turn_token, "--turn-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(version, "--version")
 BASALT_FLAG(vision, "--vision", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
