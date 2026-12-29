@@ -488,6 +488,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
             // the prompt path
             const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
+            const bool mmq_ok = basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) &&
+                                basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
+                                basalt::prefill::mmq::fits(f.d_type, f.n_embd);
+            const bool nvfp4 = f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.tail != 0 && mmq_ok;
+            const bool nvfp4_ozaki = nvfp4 && !o.lossy_fp4_prefill && !tensor_mode &&
+                                     ((f.n_embd | f.n_ff) & 127) == 0 &&
+                                     (((size_t) f.n_ff / 64u) * 36u) % 8u == 0u;
+            const char* prefill_mode =
+                mx8 ? "MXFP8 tensor cores"
+                    : nvfp4_ozaki ? "Ozaki-S3 NVFP4 (T>=1024) / MMQ"
+                    : nvfp4 ? "NVFP4 tensor cores (T>=1024) / MMQ"
+                    : mmq_ok ? "MMQ" : "dequant GEMM";
             const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode);
             basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
@@ -495,10 +507,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
                          mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
                              : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
-                         mx8 ? "MXFP8 tensor cores"
-                             : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                       basalt::prefill::mmq::fits(f.d_type, f.n_embd)
-                                   ? "MMQ" : "dequant GEMM");
+                         prefill_mode);
             l = e + 1;
         }
     }

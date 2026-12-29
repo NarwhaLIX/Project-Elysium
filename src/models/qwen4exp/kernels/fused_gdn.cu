@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     __syncthreads();
-    const float g = __expf(gate[head]);
+    const float g = expf(gate[head]);
     float kv = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
         const float scale = rsqrtf(ss / (float) S + eps);
         const float zz = z[head * S + col];
-        y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + expf(-zz)));
     }
 }
 
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     hist[c * 3] = v1;
     hist[c * 3 + 1] = v2;
     hist[c * 3 + 2] = x;
-    float y = sum / (1.0f + __expf(-sum));
+    float y = sum / (1.0f + expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
         for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -115,10 +115,10 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane != 0) return;
     if (is_beta) {
-        beta[r] = 1.0f / (1.0f + __expf(-acc));
+        beta[r] = 1.0f / (1.0f + expf(-acc));
     } else {
         const float v = acc + dt[r];
-        const float sp = v > 20.0f ? v : log1pf(__expf(v));
+        const float sp = v > 20.0f ? v : log1pf(expf(v));
         gate[r] = sp * ssm_a[r];
     }
 }

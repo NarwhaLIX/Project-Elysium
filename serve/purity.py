@@ -6,6 +6,15 @@ from typing import Any
 
 
 _CLEAN_SENTINELS = frozenset({"none", "0", "false", "off"})
+_KNOWN_PURITY_TIERS = frozenset({"certified", "lossy-kv", "unverified-upstream", "lossy"})
+_PURITY_SEVERITY = {
+    "lossy": 5,
+    "loading": 4,
+    "unverified": 3,
+    "unverified-upstream": 2,
+    "lossy-kv": 1,
+    "certified": 0,
+}
 
 
 def parse_lossy_flags(raw: Any) -> list[str]:
@@ -24,9 +33,9 @@ def parse_lossy_flags(raw: Any) -> list[str]:
 
 
 def purity_fields(shown: Any) -> dict[str, Any]:
-    """Return fail-closed lossless_certified + active_lossy_flags from engine INFO lossy=... and purity=..."""
+    """Return fail-closed purity tier, lossless_certified, and active_lossy_flags from engine INFO."""
     if shown is None:
-        return {"lossless_certified": False, "active_lossy_flags": []}
+        return {"purity": "unverified", "lossless_certified": False, "active_lossy_flags": []}
     engine = getattr(shown, "engine", None)
     info = getattr(engine, "info", None)
     info_dict = info if isinstance(info, dict) else {}
@@ -41,7 +50,17 @@ def purity_fields(shown: Any) -> dict[str, Any]:
     # Strictly fail-closed: certified ONLY when loaded, not loading, explicit clean sentinel reported,
     # no active lossy flags, AND explicit INFO purity=certified.
     certified = is_loaded and not is_loading and explicit_clean and len(flags) == 0 and purity_tier == "certified"
-    return {"lossless_certified": certified, "active_lossy_flags": flags}
+    if flags:
+        purity = "lossy"
+    elif is_loading:
+        purity = "loading"
+    elif not is_loaded or not explicit_clean:
+        purity = "unverified"
+    elif purity_tier in _KNOWN_PURITY_TIERS:
+        purity = purity_tier
+    else:
+        purity = "unverified"
+    return {"purity": purity, "lossless_certified": certified, "active_lossy_flags": flags}
 
 
 def _collect_purity_targets(router: Any, shown: Any) -> list[Any]:
@@ -70,11 +89,14 @@ def aggregate_purity(router: Any, shown: Any, swap: Any) -> dict[str, Any]:
     """Aggregate purity across shown, every loaded model, and every pooled replica; fail closed during swaps."""
     targets = _collect_purity_targets(router, shown)
     if not targets:
-        return {"lossless_certified": False, "active_lossy_flags": []}
+        return {"purity": "unverified", "lossless_certified": False, "active_lossy_flags": []}
     results = [purity_fields(t) for t in targets]
     flags = sorted({f for r in results for f in r["active_lossy_flags"]})
+    worst = max((r["purity"] for r in results), key=lambda p: _PURITY_SEVERITY.get(p, 3))
+    if swap is not None and worst != "lossy":
+        worst = "loading"
     certified = swap is None and all(r["lossless_certified"] for r in results) and len(flags) == 0
-    return {"lossless_certified": certified, "active_lossy_flags": flags}
+    return {"purity": worst, "lossless_certified": certified, "active_lossy_flags": flags}
 
 
 def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, dict[str, Any], dict[str, str] | None]:
@@ -85,6 +107,7 @@ def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, d
             "service": "basalt",
             "api_key": bool(shared.api_key),
             "startup": router.registry.status(),
+            "purity": "starting",
             "lossless_certified": False,
             "active_lossy_flags": [],
         }

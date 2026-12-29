@@ -42,7 +42,6 @@ env_passthrough serve/engine/vision.py
 env_platform_dyn 1 src/platform/dynlib.cpp
 
 # ---- Upstream CUDA __expf sites (comment-stripped counts, frozen at 8799025) ----
-expf 1 include/basalt/kernels/gdn_commit.cuh
 expf 10 include/basalt/kernels/head_proxy.cuh
 expf 2 src/kernels/cuda/dense_ops_rows.cuh
 expf 4 src/kernels/cuda/gdn_prompt.cu
@@ -66,14 +65,11 @@ expf 1 src/models/inkling2/kernels/dspark_batch.cuh
 expf 1 src/models/inkling2/kernels/dspark_head.cuh
 expf 4 src/models/mistral5/kernels/gdp_scan_tc.cu
 expf 3 src/models/mistral5/kernels/vision.cu
-expf 3 src/models/qwen4exp/kernels/attn_chain_kernel.cuh
 expf 1 src/models/qwen4exp/kernels/dec_moe_rows.cuh
-expf 5 src/models/qwen4exp/kernels/fused_gdn.cu
 expf 4 src/models/qwen4exp/kernels/fused_gr_body.inc
 expf 2 src/models/qwen4exp/kernels/hc_fused_i8.cuh
 expf 1 src/models/qwen4exp/kernels/hc_fused_wide.cuh
 expf 1 src/models/qwen4exp/kernels/hc_fused_wide_hc8.cuh
-expf 1 src/models/qwen4exp/kernels/mid_chain.cu
 expf 4 src/models/qwen4exp/kernels/q5k_head.cu
 expf 4 src/models/qwen4exp/kernels/q6k_head.cu
 expf 5 src/models/qwen4exp/kernels/qsa_dec_attn_body_chunk.inc
@@ -81,7 +77,6 @@ expf 4 src/models/qwen4exp/kernels/qsa_dec_attn_body_draft.inc
 expf 3 src/models/qwen4exp/kernels/qsa_decode_attn_body.inc
 expf 1 src/models/qwen4exp/kernels/s2_expert_grouped_body.inc
 expf 2 src/models/qwen4exp/kernels/shared_expert.cu
-expf 10 src/models/qwen4exp/kernels/verify_kernels_gdn.cuh
 expf 1 src/models/qwen4exp/kernels/verify_kernels_rows.cuh
 expf 1 src/models/qwen4exp/prefill/gemm.cu
 expf 1 src/models/qwen4exp/prefill/kernels_body.inc

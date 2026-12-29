@@ -164,14 +164,15 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
-// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
-// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM is Windows-only so WDDM
+// backs the CPU tier without registering the same pages on every adapter; Linux keeps its alloc_ram + cudaHostRegister
+// + SYS_mbind path (avoiding HOST_NUMA 2x VmRSS accounting and /proc/meminfo MemAvailable blindness).
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
 #else
 inline constexpr bool kBoundHostRegistration = false;
-inline constexpr bool kPreferHostVmm = true;
+inline constexpr bool kPreferHostVmm = false;
 #endif
 /// NUMA node for a Linux PCI bus ID (e.g. "0000:01:00.0"), or -1 when unavailable/invalid.
 int pci_device_numa_node(const char* pci_bus_id);

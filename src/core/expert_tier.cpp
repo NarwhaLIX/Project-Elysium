@@ -481,7 +481,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
     }
-    if (homes_.ram > 0 && !preallocate_ram_spans(est_ram_bytes, use_compact_est, err)) return false;
+    if constexpr (platform::kPreferHostVmm) {
+        if (homes_.ram > 0 && !preallocate_ram_spans(est_ram_bytes, use_compact_est, err)) return false;
+    }
     if (!open_base(per_layer_, err)) return false;
     if (any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.

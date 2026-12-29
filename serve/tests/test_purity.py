@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from serve.engine.process import info_facts
-from serve.purity import health_payload, parse_lossy_flags, purity_fields
+from serve.purity import aggregate_purity, health_payload, parse_lossy_flags, purity_fields
 
 
 def _make_shown(*, loaded: bool, loading: bool, info: dict | None):
@@ -53,37 +53,43 @@ def test_parse_lossy_flags_and_engine_info_facts():
 
 def test_purity_fail_closed_states():
     clean_cert = {**info_facts("INFO lossy=none"), **info_facts("INFO purity=certified")}
-    # Unloaded / loading -> fail-closed
+    # None / unloaded / loading -> fail-closed
+    assert purity_fields(None) == {"purity": "unverified", "lossless_certified": False, "active_lossy_flags": []}
     assert purity_fields(_make_shown(loaded=False, loading=False, info=clean_cert)) == {
-        "lossless_certified": False, "active_lossy_flags": [],
+        "purity": "unverified", "lossless_certified": False, "active_lossy_flags": [],
     }
     assert purity_fields(_make_shown(loaded=True, loading=True, info=clean_cert)) == {
-        "lossless_certified": False, "active_lossy_flags": [],
+        "purity": "loading", "lossless_certified": False, "active_lossy_flags": [],
     }
-    # Missing, None, empty, or whitespace-only lossy OR missing/non-certified purity -> MUST fail CLOSED!
-    for bad_info in (
-        {},
-        {"lossy": None, "purity": "certified"},
-        {"lossy": "", "purity": "certified"},
-        {"lossy": "   ", "purity": "certified"},
-        info_facts("INFO lossy="),
-        info_facts("INFO lossy=none"),
-        {"lossy": "none", "purity": ""},
-        {"lossy": "none", "purity": "lossy-kv"},
-        {"lossy": "none", "purity": "unverified-upstream"},
-        {"lossy": "none", "purity": "lossy"},
+    # Missing, None, empty, or whitespace-only lossy OR missing/unknown/non-certified purity -> MUST fail CLOSED!
+    for bad_info, expected_purity in (
+        ({}, "unverified"),
+        ({"lossy": None, "purity": "certified"}, "unverified"),
+        ({"lossy": "", "purity": "certified"}, "unverified"),
+        ({"lossy": "   ", "purity": "certified"}, "unverified"),
+        (info_facts("INFO lossy="), "unverified"),
+        (info_facts("INFO lossy=none"), "unverified"),
+        ({"lossy": "none", "purity": ""}, "unverified"),
+        ({"lossy": "none", "purity": "mystery"}, "unverified"),
+        ({"lossy": "none", "purity": "lossy-kv"}, "lossy-kv"),
+        ({"lossy": "none", "purity": "unverified-upstream"}, "unverified-upstream"),
+        ({"lossy": "none", "purity": "lossy"}, "lossy"),
     ):
         assert purity_fields(_make_shown(loaded=True, loading=False, info=bad_info)) == {
-            "lossless_certified": False, "active_lossy_flags": [],
+            "purity": expected_purity, "lossless_certified": False, "active_lossy_flags": [],
         }
-    # Active lossy flags -> fail-closed + sorted flags reported (even if purity erroneously said certified)
-    lossy_info = {**info_facts("INFO lossy=--lossy-gdn-tc,--lossy-fp4-prefill"), **info_facts("INFO purity=lossy")}
-    assert purity_fields(_make_shown(loaded=True, loading=False, info=lossy_info)) == {
-        "lossless_certified": False, "active_lossy_flags": ["--lossy-fp4-prefill", "--lossy-gdn-tc"],
-    }
+    # Active lossy flags -> fail-closed purity="lossy" + sorted flags (even if INFO purity=certified)
+    for tier in ("lossy", "certified"):
+        lossy_info = {**info_facts("INFO lossy=--lossy-gdn-tc,--lossy-fp4-prefill"), "purity": tier}
+        assert purity_fields(_make_shown(loaded=True, loading=False, info=lossy_info)) == {
+            "purity": "lossy", "lossless_certified": False, "active_lossy_flags": ["--lossy-fp4-prefill", "--lossy-gdn-tc"],
+        }
     # Explicit clean INFO lossy=none AND INFO purity=certified -> certified!
     assert purity_fields(_make_shown(loaded=True, loading=False, info=clean_cert)) == {
-        "lossless_certified": True, "active_lossy_flags": [],
+        "purity": "certified", "lossless_certified": True, "active_lossy_flags": [],
+    }
+    assert aggregate_purity(_make_router(None, loaded=[]), None, None) == {
+        "purity": "unverified", "lossless_certified": False, "active_lossy_flags": [],
     }
 
 
@@ -96,59 +102,63 @@ def test_health_payload_starting_loading_ready_and_aggregation():
 
     shown_ok = _make_shown(loaded=True, loading=False, info=cert_info)
     code, body, hdrs = health_payload(_make_router(shown_ok, registering=True), shared, 5)
-    assert code == 503 and body["lossless_certified"] is False and body["active_lossy_flags"] == []
+    assert code == 503 and body["purity"] == "starting" and body["lossless_certified"] is False and body["active_lossy_flags"] == []
     assert hdrs == {"Retry-After": "5"}
 
     shown_load = _make_shown(loaded=False, loading=True, info=cert_info)
     code, body, _ = health_payload(_make_router(shown_load), shared, 5)
-    assert code == 503 and body["status"] == "loading" and body["lossless_certified"] is False
+    assert code == 503 and body["status"] == "loading" and body["purity"] == "loading" and body["lossless_certified"] is False
 
     code, body, hdrs = health_payload(_make_router(shown_ok), shared, 5)
-    assert code == 200 and hdrs is None and body["lossless_certified"] is True and body["active_lossy_flags"] == []
+    assert code == 200 and hdrs is None and body["purity"] == "certified" and body["lossless_certified"] is True and body["active_lossy_flags"] == []
 
     shown_kv = _make_shown(loaded=True, loading=False, info=kv_info)
     code, body, _ = health_payload(_make_router(shown_kv), shared, 5)
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == []
+    assert code == 200 and body["purity"] == "lossy-kv" and body["lossless_certified"] is False and body["active_lossy_flags"] == []
 
     shown_lossy = _make_shown(loaded=True, loading=False, info=lossy_info)
     code, body, _ = health_payload(_make_router(shown_lossy), shared, 5)
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--lossy-fp8-prefill"]
+    assert code == 200 and body["purity"] == "lossy" and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--lossy-fp8-prefill"]
 
-    # Multi-model co-resident aggregation: [certified, unverified] -> False; [certified, lossy] -> False + union flags
+    # Multi-model co-resident aggregation: [certified, unverified] -> unverified-upstream; [certified, lossy] -> lossy
     other_unver = _make_shown(loaded=True, loading=False, info=unver_info)
     code, body, _ = health_payload(_make_router(shown_ok, loaded=[shown_ok, other_unver]), shared, 5)
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == []
+    assert code == 200 and body["purity"] == "unverified-upstream" and body["lossless_certified"] is False and body["active_lossy_flags"] == []
 
     other_lossy = _make_shown(loaded=True, loading=False, info={**info_facts("INFO lossy=--script-filter"), "purity": "lossy"})
     code, body, _ = health_payload(_make_router(shown_ok, loaded=[shown_ok, other_lossy]), shared, 5)
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--script-filter"]
+    assert code == 200 and body["purity"] == "lossy" and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--script-filter"]
 
-    # Active swap: shown loading while loaded_models holds certified model -> False; swap_status active -> False
+    # Active swap: loading/swap -> "loading", except active lossy stays "lossy"
     code, body, _ = health_payload(_make_router(shown_load, loaded=[shown_ok]), shared, 5)
-    assert code == 503 and body["lossless_certified"] is False
+    assert code == 503 and body["purity"] == "loading" and body["lossless_certified"] is False
     code, body, _ = health_payload(
         _make_router(shown_ok, loaded=[shown_ok], swap={"from": "A", "to": "B", "phase": "loading"}), shared, 5
     )
-    assert code == 200 and body["lossless_certified"] is False
+    assert code == 200 and body["purity"] == "loading" and body["lossless_certified"] is False
+    code, body, _ = health_payload(
+        _make_router(shown_lossy, loaded=[shown_lossy], swap={"from": "A", "to": "B", "phase": "loading"}), shared, 5
+    )
+    assert code == 200 and body["purity"] == "lossy" and body["lossless_certified"] is False
 
-    # Pooled replicas (gpu-mode pool): replica unverified or lossy flips /health False + unions flags
+    # Pooled replicas (gpu-mode pool): replica unverified or lossy flips /health False + worst purity + union flags
     rep_unver = _make_shown(loaded=True, loading=False, info=unver_info)
     code, body, _ = health_payload(
         _make_router(shown_ok, loaded=[shown_ok], replicas={id(shown_ok): (shown_ok, rep_unver)}), shared, 5
     )
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == []
+    assert code == 200 and body["purity"] == "unverified-upstream" and body["lossless_certified"] is False and body["active_lossy_flags"] == []
 
     rep_lossy = _make_shown(loaded=True, loading=False, info=lossy_info)
     code, body, _ = health_payload(
         _make_router(shown_ok, loaded=[shown_ok], replicas={id(shown_ok): (shown_ok, rep_lossy)}), shared, 5
     )
-    assert code == 200 and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--lossy-fp8-prefill"]
+    assert code == 200 and body["purity"] == "lossy" and body["lossless_certified"] is False and body["active_lossy_flags"] == ["--lossy-fp8-prefill"]
 
     rep_cert = _make_shown(loaded=True, loading=False, info=cert_info)
     code, body, _ = health_payload(
         _make_router(shown_ok, loaded=[shown_ok], replicas={id(shown_ok): (shown_ok, rep_cert)}), shared, 5
     )
-    assert code == 200 and body["lossless_certified"] is True and body["active_lossy_flags"] == []
+    assert code == 200 and body["purity"] == "certified" and body["lossless_certified"] is True and body["active_lossy_flags"] == []
 
 
 def test_handler_cap_and_topbar_badge_present():
