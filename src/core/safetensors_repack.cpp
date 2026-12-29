@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace basalt::core {
 namespace {
@@ -196,7 +197,57 @@ bool is_exact_pow2_f32(float v, int& exp_out) {
     return true;
 }
 
+uint64_t csf_fixed_bytes(uint64_t rows, uint64_t cols) {
+    return (rows / 16ull) * (16ull + cols / 2ull);
+}
+
+uint8_t effective_csf_mask(const RepackSpec& spec) {
+    return spec.csf_mask != 0 ? (uint8_t) (spec.csf_mask & 0x07u) : 0x07u;
+}
+
 }  // namespace
+
+bool csf_decode_scales(const uint8_t* fixed, size_t fixed_bytes, const uint8_t* exc, size_t exc_bytes,
+                       int rows, int cols, uint8_t* out, std::string& err) {
+    if (!fixed || !out || rows <= 0 || cols <= 0 || rows % 16 != 0 || cols % 32 != 0) {
+        err = "repack: invalid CSF dimensions";
+        return false;
+    }
+    const size_t s_cols = (size_t) cols / 16u;
+    const size_t slabs = (size_t) rows / 16u;
+    const size_t half_sc = s_cols / 2u;
+    const size_t slab_stride = 16u + 16u * half_sc;
+    if (fixed_bytes != slabs * slab_stride || (exc_bytes & 3u) != 0) {
+        err = "repack: truncated or misaligned CSF stream";
+        return false;
+    }
+    for (size_t s = 0; s < slabs; ++s) {
+        const uint8_t* slab = fixed + s * slab_stride;
+        const uint8_t* packed = slab + 16u;
+        for (size_t r = 0; r < 16u; ++r) {
+            const uint8_t base = slab[r];
+            if (base > 240u) { err = "repack: CSF base byte exceeds 240"; return false; }
+            const uint8_t* pr = packed + r * half_sc;
+            uint8_t* dst = out + (s * 16u + r) * s_cols;
+            for (size_t j = 0; j < half_sc; ++j) {
+                const uint8_t b = pr[j];
+                dst[2u * j] = (uint8_t) (base + (b & 0x0Fu));
+                dst[2u * j + 1u] = (uint8_t) (base + (b >> 4));
+            }
+        }
+    }
+    const size_t total = (size_t) rows * s_cols;
+    const size_t n_exc = exc_bytes / 4u;
+    if (n_exc > 0 && !exc) { err = "repack: missing CSF exception buffer"; return false; }
+    for (size_t i = 0; i < n_exc; ++i) {
+        uint32_t ex = 0;
+        std::memcpy(&ex, exc + i * 4u, 4);
+        const uint32_t pos = ex & 0xFFFFFFu;
+        if ((size_t) pos >= total) { err = "repack: CSF exception position out of bounds"; return false; }
+        out[pos] = (uint8_t) (ex >> 24);
+    }
+    return true;
+}
 
 uint8_t f64_to_f8_e4m3_rn(double x) {
     uint64_t u = 0;
@@ -229,6 +280,22 @@ uint64_t repack_raw_bytes(const RepackSpec& spec) {
         case RepackMode::Nvfp4Type40:
         case RepackMode::Nvfp4Type40FusedEvenOdd:
             return (h % 64 == 0 && ff % 64 == 0) ? (3ull * (h * ff / 2ull) + 3ull * (h * ff / 16ull)) : 0;
+        case RepackMode::Nvfp4Type40Csf: {
+            if (h % 64 != 0 || ff % 64 != 0 || spec.fused_gu || (spec.csf_mask & ~0x07u) != 0) return 0;
+            const uint8_t mask = effective_csf_mask(spec);
+            const uint64_t dims[3][2] = {{ff, h}, {ff, h}, {h, ff}};
+            uint64_t total = 0;
+            for (int r = 0; r < 3; ++r) {
+                const uint64_t rows = dims[r][0], cols = dims[r][1];
+                const uint64_t c_sz = rows * (cols / 2ull);
+                if (!(mask & (1u << r)) && spec.csf_exc_counts[r] != 0) return 0;
+                const uint64_t s_sz = (mask & (1u << r))
+                                          ? (csf_fixed_bytes(rows, cols) + (uint64_t) spec.csf_exc_counts[r] * 4ull)
+                                          : (rows * (cols / 16ull));
+                total += c_sz + s_sz;
+            }
+            return total;
+        }
         case RepackMode::Mxfp4Type39:
             return (h % 32 == 0 && ff % 32 == 0) ? (3ull * (h * ff / 2ull) + 3ull * (h * ff / 32ull)) : 0;
         case RepackMode::Mxfp8Type46:
@@ -252,6 +319,8 @@ uint64_t repack_blob_bytes(const RepackSpec& spec) {
             return (h % 32 == 0 && ff % 32 == 0) ? (2ull * ff * (h / 32ull) + h * (ff / 32ull)) * 17ull : 0;
         case RepackMode::Nvfp4Type40:
         case RepackMode::Nvfp4Type40FusedEvenOdd:
+        case RepackMode::Nvfp4Type40Csf:
+            if (spec.mode == RepackMode::Nvfp4Type40Csf && (spec.fused_gu || (spec.csf_mask & ~0x07u) != 0)) return 0;
             return (h % 64 == 0 && ff % 64 == 0) ? (2ull * ff * (h / 64ull) + h * (ff / 64ull)) * 36ull + 16ull : 0;
         case RepackMode::Mxfp8Type46:
             return (h % 128 == 0 && ff % 32 == 0)
@@ -292,6 +361,45 @@ bool repack_expert_blob(const RepackSpec& spec, const uint8_t* raw, size_t raw_b
             !pack_nvfp4_rows(sp.uc, h_u / 2, sp.us, h_u / 16, ff, h, sp.step, dst + gu_out, err) ||
             !pack_nvfp4_rows(sp.dc, ff_u / 2, sp.ds, ff_u / 16, h, ff, 1, dst + 2 * gu_out, err))
             return false;
+        const float tail[4] = {spec.ws2[0], spec.ws2[1], spec.ws2[2], 0.0f};
+        std::memcpy(dst + 2 * gu_out + dn_out, tail, 16);
+        return true;
+    }
+    if (spec.mode == RepackMode::Nvfp4Type40Csf) {
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(spec.ws2[i]) || spec.ws2[i] <= 0.0f) {
+                err = "repack: NVFP4 tail scale must be finite and positive";
+                return false;
+            }
+        const uint8_t mask = effective_csf_mask(spec);
+        const int dims[3][2] = {{ff, h}, {ff, h}, {h, ff}};
+        const size_t gu_out = ff_u * (h_u / 64) * 36, dn_out = h_u * (ff_u / 64) * 36;
+        uint8_t* outs[3] = {dst, dst + gu_out, dst + 2 * gu_out};
+        std::vector<uint8_t> sc_buf;
+        size_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            const int rows = dims[r][0], cols = dims[r][1];
+            const size_t c_sz = (size_t) rows * ((size_t) cols / 2u);
+            const uint8_t* codes = raw + off;
+            off += c_sz;
+            const uint8_t* scales = nullptr;
+            if (mask & (1u << r)) {
+                const size_t f_sz = (size_t) csf_fixed_bytes((uint64_t) rows, (uint64_t) cols);
+                const size_t e_sz = (size_t) spec.csf_exc_counts[r] * 4u;
+                sc_buf.resize((size_t) rows * ((size_t) cols / 16u));
+                if (!csf_decode_scales(raw + off, f_sz, e_sz ? (raw + off + f_sz) : nullptr, e_sz,
+                                       rows, cols, sc_buf.data(), err))
+                    return false;
+                off += f_sz + e_sz;
+                scales = sc_buf.data();
+            } else {
+                const size_t s_sz = (size_t) rows * ((size_t) cols / 16u);
+                scales = raw + off;
+                off += s_sz;
+            }
+            if (!pack_nvfp4_rows(codes, (size_t) cols / 2u, scales, (size_t) cols / 16u, rows, cols, 1, outs[r], err))
+                return false;
+        }
         const float tail[4] = {spec.ws2[0], spec.ws2[1], spec.ws2[2], 0.0f};
         std::memcpy(dst + 2 * gu_out + dn_out, tail, 16);
         return true;

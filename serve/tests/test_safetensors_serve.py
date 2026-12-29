@@ -14,10 +14,11 @@ from serve.engine import modelfile
 from serve.models import dialect_for
 from serve.models.deepseek41 import DeepSeek41
 from serve.models.gemma4 import Gemma4
-from serve.models.hf_layouts import MUSEGLIMMER_SPLIT
+from serve.models.hf_layouts import MUSEGLIMMER_SPLIT, QWEN35_SPLIT
 from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
+from serve.models.qwen4 import Qwen4
 from serve.server import tokenizer_of
 from serve.start_checks import model_file_problems
 
@@ -477,6 +478,130 @@ class SafetensorsServeTests(unittest.TestCase):
         self.assertIn("convert.py", model_file_problems([self._setting(ds_bad)])[0])
         with self.assertRaisesRegex(ValueError, r"convert\.py"):
             modelfile.model_config(modelfile.ModelSpec(str(ds_bad)), str(self.engine_bin))
+
+    def test_qwen4exp_nvfp4_csf_mxfp8_tiktoken_and_rejections(self):
+        import base64
+        import struct
+
+        def pack_shard(hdr: dict) -> bytes:
+            hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            return struct.pack("<Q", len(hb)) + hb + b"\x00" * 16
+
+        def q4_cfg(shape: str = "a3b", **extra) -> dict:
+            base = {
+                "model_type": "qwen4_moe_text", "num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 256,
+                "vocab_size": 290, "num_experts": 4, "num_experts_per_tok": 2, "hc_count": 4,
+                "linear_num_key_heads": 16, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+                "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_compress_ratio": 4, "indexer_budget": 2048,
+                "rope_parameters": {"rope_theta": 1e6, "partial_rotary_factor": 0.25}, "ple_layer_ids": [2],
+            }
+            if shape == "flash":
+                base.update(hidden_size=2560, num_attention_heads=24, linear_num_value_heads=48,
+                            indexer_head_dim=128, moe_intermediate_size=640, shared_expert_intermediate_size=640, hc_lowrank=320)
+            else:
+                base.update(hidden_size=2048, num_attention_heads=16, linear_num_value_heads=32,
+                            indexer_head_dim=128, moe_intermediate_size=512, shared_expert_intermediate_size=512, hc_lowrank=256)
+            base.update(extra)
+            return {"model_type": "qwen4_moe", "text_config": base}
+
+        def exp_hdr(kind: str) -> dict:
+            p = "model.language_model."
+            h = {f"{p}embed_tokens.weight": {"dtype": "BF16", "shape": [290, 2048], "data_offsets": [0, 8]}}
+            for r in ("gate_proj", "up_proj", "down_proj"):
+                rp = f"{p}layers.0.mlp.experts.0.{r}."
+                if kind == "nvfp4":
+                    h[rp + "weight"] = {"dtype": "U8", "shape": [16, 8], "data_offsets": [0, 8]}
+                    h[rp + "weight_scale"] = {"dtype": "F8_E4M3", "shape": [16, 1], "data_offsets": [0, 8]}
+                    h[rp + "weight_scale_2"] = {"dtype": "F32", "shape": [], "data_offsets": [0, 4]}
+                elif kind == "csf":
+                    h[rp + "weight"] = {"dtype": "U8", "shape": [16, 8], "data_offsets": [0, 8]}
+                    h[rp + "weight_scale.nvfp4_csf_fixed"] = {"dtype": "U8", "shape": [1, 24], "data_offsets": [0, 8]}
+                    h[rp + "weight_scale.nvfp4_csf_exceptions"] = {"dtype": "U32", "shape": [0], "data_offsets": [0, 0]}
+                    h[rp + "weight_scale_2"] = {"dtype": "F32", "shape": [], "data_offsets": [0, 4]}
+                elif kind == "mxfp8":
+                    h[rp + "weight"] = {"dtype": "F8_E4M3", "shape": [16, 32], "data_offsets": [0, 8]}
+                    h[rp + "weight_scale"] = {"dtype": "F8_E8M0", "shape": [16, 1], "data_offsets": [0, 8]}
+                else:
+                    h[rp + "weight"] = {"dtype": "BF16", "shape": [16, 16], "data_offsets": [0, 8]}
+            return h
+
+        q4_tok = _make_tokenizer_json(ignore_merges=True)
+        q4_tok["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": QWEN35_SPLIT}, "behavior": "Isolated", "invert": False},
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+        ]}
+
+        # 1. NVFP4 with ignore_merges=True and NO encoding_qwen4.py -> chat_protocol="qwen4" via PROTOCOL_PRETOKENIZERS
+        d_nv = _write_hf_dir(self.dir / "q4_nv", config=q4_cfg("a3b"), tokenizer=q4_tok, shard=False)
+        (d_nv / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("nvfp4")))
+        self.assertEqual(model_file_problems([self._setting(d_nv)]), [])
+        cfg_nv = modelfile.model_config(modelfile.ModelSpec(str(d_nv)), str(self.engine_bin))
+        self.assertEqual(cfg_nv["arch"], "qwen4exp")
+        self.assertEqual(cfg_nv["tokenizer"]["tokenizer.json"], b'{"pre": "qwen4"}')
+        self.assertEqual(cfg_nv["chat_protocol"], "qwen4")
+        self.assertIs(type(dialect_for(cfg_nv["arch"], "", cfg_nv["chat_protocol"])), Qwen4)
+        for vmode in (True, "dynamic", "cpu"):
+            with self.subTest(vision=vmode), self.assertRaisesRegex(ValueError, "text-only"):
+                modelfile.model_config(modelfile.ModelSpec(str(d_nv), vision=vmode), str(self.engine_bin))
+
+        # 2. FP4-Local CSF under tensors/ + tiktoken.model with inverted rank (split part ranks ABOVE merged entry!)
+        d_csf = _write_hf_dir(self.dir / "q4_csf", config=q4_cfg("flash", vocab_size=266), tokenizer=None, shard=False)
+        (d_csf / "tensors").mkdir()
+        sh_bytes = pack_shard(exp_hdr("csf"))
+        (d_csf / "tensors" / "model-00001-of-00001.safetensors").write_bytes(sh_bytes)
+        (d_csf / "tensors" / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {k: "model-00001-of-00001.safetensors" for k in exp_hdr("csf")}
+        }), encoding="utf-8")
+        # Rank 256="abc", rank 257="ab" (part ranks ABOVE merged token!), rank 258="bc"
+        entries = [(bytes([b]), b) for b in range(256)] + [(b"abc", 256), (b"ab", 257), (b"bc", 258)]
+        (d_csf / "tiktoken.model").write_bytes(b"".join(base64.b64encode(t) + f" {r}\n".encode() for t, r in entries))
+        (d_csf / "tokenizer_config.json").write_text(json.dumps({
+            "pretokenize_regex": QWEN35_SPLIT,
+            "added_tokens_decoder": {"259": {"content": "<|im_start|>"}, "260": {"content": "<|im_end|>"}},
+        }), encoding="utf-8")
+        self.assertEqual(model_file_problems([self._setting(d_csf)]), [])
+        cfg_csf = modelfile.model_config(modelfile.ModelSpec(str(d_csf)), str(self.engine_bin))
+        self.assertEqual(cfg_csf["arch"], "qwen4exp")
+        self.assertEqual(cfg_csf["chat_protocol"], "qwen4")
+        self.assertEqual(cfg_csf["tokenizer"]["tokenizer.json"], b'{"pre": "qwen4"}')
+        merges = cfg_csf["tokenizer"]["merges.txt"].decode("utf-8").splitlines()
+        self.assertIn("a bc", merges)
+        self.assertIn("ab c", merges)
+        vocab = json.loads(cfg_csf["tokenizer"]["vocab.json"].decode("utf-8"))
+        types = json.loads(cfg_csf["tokenizer"]["token_type.json"].decode("utf-8"))
+        self.assertEqual(vocab["<|reserved_token_261|>"], 261)
+        self.assertEqual(set(types[259:]), {3})
+
+        # 3. MXFP8 + distinct _hf_cache_dir() for tensors/ shard layout vs root shard layout
+        d_mx = _write_hf_dir(self.dir / "q4_mx", config=q4_cfg("a3b"), tokenizer=q4_tok, shard=False)
+        (d_mx / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("mxfp8")))
+        self.assertEqual(model_file_problems([self._setting(d_mx)]), [])
+        cfg_mx = modelfile.model_config(modelfile.ModelSpec(str(d_mx)), str(self.engine_bin))
+        from serve.engine.safetensors_dir import _hf_cache_dir
+        (d_mx / "tensors").mkdir()
+        (d_mx / "tensors" / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("mxfp8")))
+        c_root = _hf_cache_dir(d_mx, b"{}", (d_mx / "model-00001-of-00001.safetensors",))
+        c_tens = _hf_cache_dir(d_mx, b"{}", (d_mx / "tensors" / "model-00001-of-00001.safetensors",))
+        self.assertNotEqual(c_root, c_tens)
+        self.assertNotEqual(cfg_csf["log"], cfg_mx["log"])
+
+        # 4. Rejections: raw BF16 experts, dense qwen4, >1 PLE layer, non-shipping shape
+        d_bf = _write_hf_dir(self.dir / "q4_bf", config=q4_cfg("a3b"), tokenizer=q4_tok, shard=False)
+        (d_bf / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("bf16")))
+        self.assertIn("convert.py", model_file_problems([self._setting(d_bf)])[0])
+        with self.assertRaisesRegex(ValueError, r"convert\.py"):
+            modelfile.model_config(modelfile.ModelSpec(str(d_bf)), str(self.engine_bin))
+
+        d_dense = _write_hf_dir(self.dir / "q4_dense", config={"model_type": "qwen4", "vocab_size": 290}, tokenizer=q4_tok)
+        self.assertIn("dense", model_file_problems([self._setting(d_dense)])[0])
+
+        d_2ple = _write_hf_dir(self.dir / "q4_2ple", config=q4_cfg("a3b", ple_layer_ids=[2, 3]), tokenizer=q4_tok, shard=False)
+        (d_2ple / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("nvfp4")))
+        self.assertIn("PLE", model_file_problems([self._setting(d_2ple)])[0])
+
+        d_badshape = _write_hf_dir(self.dir / "q4_badshape", config=q4_cfg("a3b", hidden_size=256), tokenizer=q4_tok, shard=False)
+        (d_badshape / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("nvfp4")))
+        self.assertIn("shipping shape", model_file_problems([self._setting(d_badshape)])[0])
 
 
 if __name__ == "__main__":

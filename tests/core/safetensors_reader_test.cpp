@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
+#include "basalt/core/weights.hpp"
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/model/adapter.hpp"
@@ -844,6 +845,28 @@ void test_conversation_store_hash_dir() {
     }
 }
 
+void test_weight_table_load_layout_only() {
+    const std::string idx =
+        "# dense index v3\n"
+        "# align 256 pool 1024 tensors 3\n"
+        "a.weight 0 2 0 512 0 512 128 0 0 0 0 0 0 0 0 0 0 0\n"
+        "skip.weight 0 4 512 256 512 256 128 0 0 0 0 0 0 0 0 0 0 0\n"
+        "b.weight 0 4 768 256 768 256 16 8 0 0 0 0 0 0 0 0 0 0\n";
+    PackFiles pf;
+    pf.index.path = "virtual_dense.index";
+    pf.index.held = std::make_shared<std::vector<uint8_t>>(idx.begin(), idx.end());
+    pf.index.bytes = pf.index.held->size();
+    std::vector<uint8_t> arena(1024, 0xA5);
+    WeightTable wt; std::string err;
+    const std::set<std::string> skip = {"skip.weight"};
+    check(wt.load_layout_only(pf, arena.data(), arena.size(), err, &skip), "load_layout_only: succeeds with empty pack.files");
+    const WeightRef *ra = wt.find("a.weight"), *rs = wt.find("skip.weight"), *rb = wt.find("b.weight");
+    check(ra && rs && rb && wt.report().arena_bytes == 768 && ra->data == arena.data() && ra->bytes == 512 &&
+          rs->data == nullptr && !rs->resident && rb->data == arena.data() + 512 && rb->ne0 == 16 && rb->ne1 == 8,
+          "load_layout_only: compacted arena pointers, skipped row, and arena_bytes exact");
+    check(!wt.load_layout_only(pf, arena.data(), 512, err, &skip), "load_layout_only: rejects undersized arena");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -851,6 +874,7 @@ int main(int argc, char** argv) {
     test_fp64_conversions();
     test_provider_registry_and_mock();
     test_conversation_store_hash_dir();
+    test_weight_table_load_layout_only();
 
 #ifdef BASALT_HAS_QWEN35
     basalt::models::qwen35::register_safetensors_provider();

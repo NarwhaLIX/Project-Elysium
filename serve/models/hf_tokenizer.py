@@ -1,6 +1,7 @@
 """Options-driven Hugging Face tokenizer synthesis for direct `.safetensors` serving."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -74,11 +75,88 @@ def _validate_spm_config(tj: dict, model: dict, tok_path: Path) -> None:
         raise ValueError(f"{tok_path}: unsupported sentencepiece pre_tokenizer")
 
 
+def _synthesize_tiktoken_files(root: Path, tok_path: Path, layout: HfLayout) -> dict[str, bytes]:
+    ranks: dict[bytes, int] = {}
+    for n, line in enumerate(tok_path.read_bytes().splitlines(), 1):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise ValueError(f"{tok_path}:{n}: malformed tiktoken entry")
+        try:
+            raw, rank = base64.b64decode(parts[0], validate=True), int(parts[1])
+        except ValueError:
+            raise ValueError(f"{tok_path}:{n}: invalid base64 or rank") from None
+        if raw in ranks:
+            raise ValueError(f"{tok_path}:{n}: duplicate tiktoken entry")
+        ranks[raw] = rank
+    base = len(ranks)
+    if base < 256 or sorted(ranks.values()) != list(range(base)):
+        raise ValueError(f"{tok_path}: tiktoken ranks must be contiguous 0..{base - 1}")
+    if any(bytes([b]) not in ranks for b in range(256)):
+        raise ValueError(f"{tok_path}: missing single-byte entry")
+    cfg_path = root / "tokenizer_config.json"
+    if not cfg_path.is_file():
+        raise ValueError(f"{root}: tiktoken.model requires tokenizer_config.json")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{cfg_path}: expected JSON object")
+    if layout.expected_split_regex and cfg.get("pretokenize_regex") != layout.expected_split_regex:
+        raise ValueError(f"{cfg_path}: pretokenize_regex does not match {layout.pre}")
+    cfg_vocab = layout.unpadded_vocab_size if layout.unpadded_vocab_size > 0 else layout.text_config.get("vocab_size")
+    n_vocab = cfg_vocab if (_is_int(cfg_vocab) and cfg_vocab > 0) else base
+    if n_vocab < base:
+        raise ValueError(f"{tok_path}: {base} entries exceed vocab_size {n_vocab}")
+    special_names: dict[int, str] = {}
+    for k, entry in (cfg.get("added_tokens_decoder") or {}).items():
+        try:
+            idx = int(k)
+        except ValueError:
+            raise ValueError(f"{cfg_path}: invalid added_tokens_decoder key {k!r}") from None
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not (base <= idx < n_vocab):
+            raise ValueError(f"{cfg_path}: invalid added_tokens_decoder entry {k!r}")
+        special_names[idx] = content
+    spell = _byte_spelling()
+    by_rank = [b""] * base
+    for raw, r in ranks.items():
+        by_rank[r] = raw
+    tokens = ["".join(spell[b] for b in raw) for raw in by_rank]
+    types = [NORMAL] * base + [CONTROL] * (n_vocab - base)
+    seen_special: set[str] = set()
+    for idx in range(base, n_vocab):
+        name = special_names.get(idx, f"<|reserved_token_{idx}|>")
+        if name in seen_special:
+            raise ValueError(f"{cfg_path}: duplicate special token {name!r}")
+        seen_special.add(name)
+        tokens.append(name)
+    # Exact all-splits merge synthesis (NO rank < r filter): matches tiktoken_tokenizer.py & safetensors_tiktoken.cpp.
+    merges: list[str] = []
+    for tok in by_rank:
+        if len(tok) < 2:
+            continue
+        splits = [(ranks[tok[:i]], ranks[tok[i:]]) for i in range(1, len(tok)) if tok[:i] in ranks and tok[i:] in ranks]
+        splits.sort()
+        merges.extend(f"{tokens[ra]} {tokens[rb]}" for ra, rb in splits)
+    pre_eff = layout.ignore_merges_pre or layout.pre
+    files = {
+        "vocab.json": json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False).encode("utf-8"),
+        "merges.txt": "\n".join(merges).encode("utf-8"),
+        "token_type.json": json.dumps(types).encode("utf-8"),
+        "tokenizer.json": json.dumps({"pre": pre_eff}).encode("utf-8"),
+    }
+    if tpl := _extract_chat_template(root, tok_path.parent):
+        files["chat_template.jinja"] = tpl
+    return files
+
+
 def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
     """Synthesize in-memory `.basalt` `tokenizer/*` payloads from an HF checkpoint directory."""
     tok_path = tokenizer_path_for(root, layout)
     if tok_path is None:
         raise ValueError(f"{root}: missing tokenizer.json")
+    if tok_path.name == "tiktoken.model":
+        return _synthesize_tiktoken_files(root, tok_path, layout)
     tj = json.loads(tok_path.read_text(encoding="utf-8"))
     model = tj.get("model") if isinstance(tj, dict) else None
     if not isinstance(model, dict) or model.get("type") != "BPE":
@@ -175,11 +253,12 @@ def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
         else:
             raise ValueError(f"{tok_path}: invalid merge entry")
 
+    pre_eff = (layout.ignore_merges_pre or layout.pre) if model.get("ignore_merges") is True else layout.pre
     files = {
         "vocab.json": json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False).encode("utf-8"),
         "merges.txt": "\n".join(merges).encode("utf-8"),
         "token_type.json": json.dumps(types).encode("utf-8"),
-        "tokenizer.json": json.dumps({"pre": layout.pre}).encode("utf-8"),
+        "tokenizer.json": json.dumps({"pre": pre_eff}).encode("utf-8"),
     }
     if tpl := _extract_chat_template(root, tok_path.parent):
         files["chat_template.jinja"] = tpl

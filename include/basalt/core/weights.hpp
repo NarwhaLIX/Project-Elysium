@@ -148,6 +148,9 @@ public:
     /// queued there for the caller's pass instead (the rows are set; the bytes land when the pass runs).
     bool load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr, bool report_progress = true, LoadPlan* into = nullptr);
+    /// Populates tensor layout, compacted arena pointers, and metadata from `pack.index` without reading `pack.files`.
+    bool load_layout_only(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
+                          const std::set<std::string>* skip = nullptr);
 
     const WeightRef* find(const std::string& name) const;
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
@@ -168,6 +171,8 @@ public:
     const LoadReport& report() const { return report_; }
 
 private:
+    bool load_impl(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
+                   const std::set<std::string>* skip, bool report_progress, LoadPlan* into, bool queue_reads);
     friend class NativeDense;
     friend struct WeightTableFixture;   // builds a table row by row for the shape-check test
     std::map<std::string, WeightRef> table_;

@@ -312,7 +312,7 @@ bool SafetensorsExpertSource::open_repacked(const SafetensorsDir& dir, int hidde
         entries_[l].resize(specs[l].size());
         for (size_t e = 0; e < specs[l].size(); ++e) {
             const RepackExpertSpec& sp = specs[l][e];
-            if (sp.n_slices == 0 || sp.n_slices > 6 || sp.blob_bytes != meta.blob_bytes ||
+            if (sp.n_slices == 0 || sp.n_slices > kMaxRepackSlices || sp.blob_bytes != meta.blob_bytes ||
                 sp.blob_bytes != repack_blob_bytes(sp.repack) || sp.raw_bytes != repack_raw_bytes(sp.repack)) {
                 reset_state(); err = "safetensors_expert_source: invalid repacked spec dimensions"; return false;
             }

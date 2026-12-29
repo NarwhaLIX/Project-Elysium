@@ -2,6 +2,7 @@
 #include "basalt/core/safetensors_tokenizer.hpp"
 
 #include "basalt/core/safetensors_reader.hpp"
+#include "safetensors_tiktoken.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -162,6 +163,41 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     std::string tok_path = join_path(root, "tokenizer.json");
     uint64_t fsize = 0;
     if (!platform::file_size(tok_path, fsize)) {
+        const std::string tt_path = join_path(root, "tiktoken.model");
+        uint64_t tt_size = 0;
+        if (opts.tiktoken_fallback && platform::file_size(tt_path, tt_size)) {
+            const int64_t cfg_vocab = opts.unpadded_vocab_size > 0 ? opts.unpadded_vocab_size : (int64_t) dir.n_vocab();
+            TiktokenVocab tv;
+            std::string terr;
+            if (!load_tiktoken_vocab(root, cfg_vocab, tv, terr)) {
+                basalt::log::warn("basalt", "safetensors tokenizer: %s", terr.c_str());
+                return;
+            }
+            if (!opts.expected_split_regex.empty() && tv.split_regex != opts.expected_split_regex) {
+                basalt::log::warn("basalt", "safetensors tokenizer: pretokenize_regex mismatch for pre='%s' (%s)",
+                                  opts.pre.c_str(), tt_path.c_str());
+                return;
+            }
+            std::string vocab_json, type_json;
+            vocab_json.reserve(tv.tokens.size() * 16); vocab_json += '{';
+            type_json.reserve(tv.types.size() * 2 + 2); type_json += '[';
+            for (size_t i = 0; i < tv.tokens.size(); ++i) {
+                if (i) { vocab_json += ','; type_json += ','; }
+                append_json_str(vocab_json, tv.tokens[i]);
+                vocab_json += ':'; vocab_json += std::to_string(i);
+                type_json += (char) ('0' + tv.types[i]);
+            }
+            vocab_json += '}'; type_json += ']';
+            const std::string& pre_eff = !opts.ignore_merges_pre.empty() ? opts.ignore_merges_pre : opts.pre;
+            std::string pre_json = "{\"pre\": ";
+            append_json_str(pre_json, pre_eff.empty() ? std::string_view("default") : std::string_view(pre_eff));
+            pre_json += '}';
+            push_held(sections, model_path, "tokenizer/vocab.json", vocab_json);
+            push_held(sections, model_path, "tokenizer/token_type.json", type_json);
+            push_held(sections, model_path, "tokenizer/merges.txt", tv.merges);
+            push_held(sections, model_path, "tokenizer/tokenizer.json", pre_json);
+            return;
+        }
         if (!opts.compat_subdir_fallback || !platform::file_size(tok_path = join_path(root, "tokenizer-compat/tokenizer.json"), fsize)) {
             basalt::log::warn("basalt", "safetensors tokenizer: no tokenizer.json under %s", root.c_str());
             return;
@@ -188,12 +224,14 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
         basalt::log::warn("basalt", "safetensors tokenizer: unsupported model.type in %s", tok_path.c_str());
         return;
     }
+    bool ignore_merges = false;
     if (const Json* ign = model->get("ignore_merges"); ign && ign->type != Json::Type::Null) {
         if (ign->type != Json::Type::Bool || (ign->b && !opts.allow_ignore_merges)) {
             basalt::log::warn("basalt", "safetensors tokenizer: ignore_merges=true unsupported for pre='%s' (%s)",
                               opts.pre.c_str(), tok_path.c_str());
             return;
         }
+        ignore_merges = ign->b;
     }
     if (!matches_split_regex(tj, opts.expected_split_regex)) {
         basalt::log::warn("basalt", "safetensors tokenizer: pre_tokenizer split regex mismatch for pre='%s' (%s)",
@@ -332,8 +370,9 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
         type_json += (char) ('0' + types[(size_t) i]);
     }
     vocab_json += '}'; type_json += ']';
+    const std::string& pre_eff = (ignore_merges && !opts.ignore_merges_pre.empty()) ? opts.ignore_merges_pre : opts.pre;
     std::string pre_json = "{\"pre\": ";
-    append_json_str(pre_json, opts.pre.empty() ? std::string_view("default") : std::string_view(opts.pre));
+    append_json_str(pre_json, pre_eff.empty() ? std::string_view("default") : std::string_view(pre_eff));
     pre_json += '}';
     push_held(sections, model_path, "tokenizer/vocab.json", vocab_json);
     push_held(sections, model_path, "tokenizer/token_type.json", type_json);

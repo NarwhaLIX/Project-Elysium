@@ -14,7 +14,10 @@ enum class RepackMode : uint8_t {
     Nvfp4Type40FusedEvenOdd = 3, ///< 3D fused even=gate / odd=up + down -> type 40 (36 B/64) + 16B tail
     Mxfp8Type46 = 4,             ///< 2D or 3D half-split E4M3 + U8/E8M0 -> type 46 (132 B/128), down cols pad128(ff)
     Mxfp8Type46FusedEvenOdd = 5, ///< 3D fused even=gate / odd=up + down -> type 46 (132 B/128)
+    Nvfp4Type40Csf = 6,          ///< 2D NVFP4 with CSF compressed block scales (fixed + uint32 exceptions) -> type 40
 };
+
+inline constexpr uint8_t kMaxRepackSlices = 9;
 
 struct RepackSpec {
     RepackMode mode = RepackMode::RawType47;
@@ -23,6 +26,8 @@ struct RepackSpec {
     bool fused_gu = false;              ///< true for 4-slice 3D half-split [gu_c|gu_s|dn_c|dn_s]
     float ws2[4] = {1.0f, 1.0f, 1.0f, 0.0f};  ///< Type-40 FP32 tail {s_gate, s_up, s_down, 0}
     float per_expert_scale = 1.0f;      ///< Mxfp8Type46 down-projection multiplier (1.0 = identity)
+    uint8_t csf_mask = 0;               ///< bit r=1 -> role r (0=gate,1=up,2=down) uses CSF scales (0 defaults to 0x7)
+    uint32_t csf_exc_counts[3] = {0, 0, 0}; ///< per-role CSF uint32 exception counts
 };
 
 /// One contiguous raw slice inside a shard file mapped to `raw_offset` in the repack input buffer.
@@ -33,14 +38,18 @@ struct RawSlice {
     uint64_t bytes = 0;
 };
 
-/// Pure-host description of one repacked expert blob across 4..6 raw shard slices.
+/// Pure-host description of one repacked expert blob across 4..9 raw shard slices.
 struct RepackExpertSpec {
     RepackSpec repack{};
     uint64_t blob_bytes = 0;
     uint64_t raw_bytes = 0;
     uint8_t n_slices = 0;
-    RawSlice slices[6]{};
+    RawSlice slices[kMaxRepackSlices]{};
 };
+
+/// Decodes CSF compressed block scale stream (fixed + LE uint32 exceptions) into UE4M3 scales [rows, cols / 16].
+bool csf_decode_scales(const uint8_t* fixed, size_t fixed_bytes, const uint8_t* exc, size_t exc_bytes,
+                       int rows, int cols, uint8_t* out, std::string& err);
 
 /// Exact IEEE-754 RNE rounding of finite double to E4M3FN byte (saturates at +-448, no -0).
 uint8_t f64_to_f8_e4m3_rn(double x);

@@ -199,6 +199,8 @@ struct HcFp8Copy {
 /// Reads meta.hc_fp8 of `mf` into the process-wide table (empty when the pack has no section); false on a malformed
 /// record.
 bool hc_fp8_read(const ModelFile& mf, std::string& err);
+/// Populates the process-wide hc_fp8 table directly (e.g. from direct safetensors metadata).
+void hc_fp8_set_table(std::map<std::string, HcFp8Copy> table);
 /// The copy of `name` when its shape is rows x cols, else nullptr.
 const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
 /// Whether the table holds any copy.

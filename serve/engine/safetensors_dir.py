@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from serve.models import PROTOCOL_PRETOKENIZERS
 from serve.models.hf_layouts import resolve_hf_layout, tokenizer_path_for
 from serve.models.hf_tokenizer import hf_tokenizer_files
 
@@ -47,8 +48,12 @@ def safetensors_dir_problem(path: str) -> str | None:
         return str(e)
     tok = tokenizer_path_for(root, layout)
     if tok is None or not _is_readable_file(tok):
-        hint = " (or tokenizer-compat/tokenizer.json)" if layout.compat_subdir_fallback else ""
+        alts = ([*(["tiktoken.model"] if layout.tiktoken_fallback else []),
+                 *(["tokenizer-compat/tokenizer.json"] if layout.compat_subdir_fallback else [])])
+        hint = f" (or {' / '.join(alts)})" if alts else ""
         return f"{path} is a directory without a readable tokenizer.json{hint}"
+    if tok.name == "tiktoken.model" and not ((root / "tokenizer_config.json").is_file() and _is_readable_file(root / "tokenizer_config.json")):
+        return f"{path} is a directory with tiktoken.model but no readable tokenizer_config.json"
     if layout.shards:
         return None if all(_is_readable_file(s) for s in layout.shards) else f"{path} is a directory with unreadable .safetensors shard(s)"
     if layout.index_path is not None:
@@ -97,13 +102,15 @@ def hf_model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
+    tok_files = hf_tokenizer_files(root, layout)
+    pre_name = json.loads(tok_files["tokenizer.json"].decode("utf-8")).get("pre")
     return {
         "engine_bin": os.path.abspath(engine_bin),
         "args": ["--model", str(root), *words],
         "model_name": spec.alias or root.name or "basalt",
         "sampling": _hf_sampling(root),
         "arch": layout.arch,
-        "chat_protocol": layout.chat_protocol,
+        "chat_protocol": layout.chat_protocol or PROTOCOL_PRETOKENIZERS.get(pre_name),
         "log": str(cdir / "engine.log"),
-        "tokenizer": hf_tokenizer_files(root, layout),
+        "tokenizer": tok_files,
     }

@@ -34,6 +34,7 @@ struct DirSummary {
 
 struct TokenizerLayoutOptions {
     std::string pre;                     ///< pre-tokenizer name written into tokenizer/tokenizer.json
+    std::string ignore_merges_pre;       ///< if non-empty, promotes `pre` when ignore_merges=true or tiktoken synthesized
     std::string expected_split_regex;    ///< validated against tokenizer.json Split regex (empty = skip)
     bool allow_ignore_merges = false;    ///< honor model.ignore_merges == true
     bool angle_pipe_specials = true;     ///< mark <|...|> added tokens as CONTROL (false = use added.special only)

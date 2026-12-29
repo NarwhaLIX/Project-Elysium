@@ -672,6 +672,8 @@ std::map<std::string, HcFp8Copy>& hc_fp8_table() {
 }
 }  // namespace
 
+void hc_fp8_set_table(std::map<std::string, HcFp8Copy> table) { hc_fp8_table() = std::move(table); }
+
 bool hc_fp8_read(const ModelFile& mf, std::string& err) {
     auto& t = hc_fp8_table();
     t.clear();

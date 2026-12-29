@@ -192,6 +192,16 @@ bool WeightTable::index_code_bits(const PackFiles& pack, const std::string& name
 
 bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip, bool report_progress, LoadPlan* into) {
+    return load_impl(pack, arena_base, arena_bytes, err, skip, report_progress, into, true);
+}
+
+bool WeightTable::load_layout_only(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
+                                   const std::set<std::string>* skip) {
+    return load_impl(pack, arena_base, arena_bytes, err, skip, false, nullptr, false);
+}
+
+bool WeightTable::load_impl(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
+                            const std::set<std::string>* skip, bool report_progress, LoadPlan* into, bool queue_reads) {
     IndexText idx;
     if (!idx.open(pack.index, err)) { err = "cannot open " + pack.index.path; return false; }
 
@@ -318,117 +328,109 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                            "form's shape). Rebuild the pack with tools/convert/convert.py, or use one that loads";
             return false;
         }
-        if (r.file != cur_file) {
-            cur_file = r.file;
-            if (r.file < 0 || r.file > 3 || pack.files[r.file].empty()) {
-                err = r.name + ": the index names file " + std::to_string(r.file) + ", which this pack does not have";
+        if (queue_reads) {
+            if (r.file != cur_file) {
+                cur_file = r.file;
+                if (r.file < 0 || r.file > 3 || pack.files[r.file].empty()) {
+                    err = r.name + ": the index names file " + std::to_string(r.file) + ", which this pack does not have";
                     return false;
+                }
+                cur_base = pack.files[r.file].offset;
+                cur_size = pack.files[r.file].bytes;
+                cur_plan_file = plan.file(pack.files[r.file].path);
             }
-            cur_base = pack.files[r.file].offset;
-            cur_size = pack.files[r.file].bytes;
-            cur_plan_file = plan.file(pack.files[r.file].path);
-        }
 
-        // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
-        Seg segs[3];
-        int n_segs = 0;
-        bool bad = false;
-        uint64_t sum_src = 0, sum_dst = 0;
-        if (r.codes_bytes != 0) {
-            // A quantized tensor: codes, then scales, then the optional offset plane, each contiguous in the
-            // source span in that order (the converter verifies the contiguity and refuses otherwise).
-            segs[n_segs++] = Seg{0, r.codes_bytes, 0, r.codes_bytes, Conv::Copy};
-            const uint64_t src_scale_bytes = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;
-            if (r.scales_bytes) {
-                if (r.scales_fp16 && (r.scales_bytes % 2 || src_scale_bytes * 2 != r.scales_bytes)) {
-                    err = r.name + ": an fp16 scale plane of an odd byte count";
+            // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
+            Seg segs[3];
+            int n_segs = 0;
+            bool bad = false;
+            uint64_t sum_src = 0, sum_dst = 0;
+            if (r.codes_bytes != 0) {
+                segs[n_segs++] = Seg{0, r.codes_bytes, 0, r.codes_bytes, Conv::Copy};
+                const uint64_t src_scale_bytes = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;
+                if (r.scales_bytes) {
+                    if (r.scales_fp16 && (r.scales_bytes % 2 || src_scale_bytes * 2 != r.scales_bytes)) {
+                        err = r.name + ": an fp16 scale plane of an odd byte count";
+                        bad = true;
+                    }
+                    segs[n_segs++] = Seg{r.codes_bytes, src_scale_bytes, r.codes_bytes, r.scales_bytes,
+                                         r.scales_fp16 ? Conv::WidenF16 : Conv::Copy};
+                }
+                if (r.offset_bytes) {
+                    uint64_t after_src = 0, after_dst = 0;
+                    if (!add_u64(r.codes_bytes, src_scale_bytes, after_src) ||
+                        !add_u64(r.codes_bytes, r.scales_bytes, after_dst)) {
+                        err = r.name + ": quantized plane offset overflows";
+                        bad = true;
+                    } else {
+                        segs[n_segs++] = Seg{after_src, r.offset_bytes, after_dst, r.offset_bytes, Conv::Copy};
+                    }
+                }
+            } else {
+                Conv c = Conv::Copy;
+                if (r.raw16) c = Conv::Copy;
+                else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
+                else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
+                uint64_t want_src = 0, want_dst = 0;
+                if (c != Conv::Copy &&
+                    (!mul_u64(row_elems, 4, want_src) || !mul_u64(row_elems, 2, want_dst) ||
+                     r.src_bytes != want_src || r.dst_bytes != want_dst)) {
+                    char buf[320];
+                    std::snprintf(buf, sizeof buf,
+                                  "%s: a promoted tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
+                                  r.name.c_str(), (unsigned long long) row_elems, (unsigned long long) r.src_bytes,
+                                  (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
+                                  (unsigned long long) want_dst);
+                    err = buf;
                     bad = true;
                 }
-                segs[n_segs++] = Seg{r.codes_bytes, src_scale_bytes, r.codes_bytes, r.scales_bytes,
-                                     r.scales_fp16 ? Conv::WidenF16 : Conv::Copy};
+                segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
             }
-            if (r.offset_bytes) {
-                uint64_t after_src = 0, after_dst = 0;
-                if (!add_u64(r.codes_bytes, src_scale_bytes, after_src) ||
-                    !add_u64(r.codes_bytes, r.scales_bytes, after_dst)) {
-                    err = r.name + ": quantized plane offset overflows";
+            for (int i = 0; i < n_segs && !bad; ++i) {
+                if (!add_u64(sum_src, segs[i].src_bytes, sum_src) || !add_u64(sum_dst, segs[i].dst_bytes, sum_dst)) {
+                    err = r.name + ": segment byte sum overflows";
                     bad = true;
-                } else {
-                    segs[n_segs++] = Seg{after_src, r.offset_bytes, after_dst, r.offset_bytes, Conv::Copy};
                 }
             }
-        } else {
-            // Everything else is one run whose transform is the row's kind.  The two promoted types shrink
-            // 4 B/elem to 2; the rest are already the engine form.
-            Conv c = Conv::Copy;
-            if (r.raw16) c = Conv::Copy;
-            else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
-            else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
-            uint64_t want_src = 0, want_dst = 0;
-            if (c != Conv::Copy &&
-                (!mul_u64(row_elems, 4, want_src) || !mul_u64(row_elems, 2, want_dst) ||
-                 r.src_bytes != want_src || r.dst_bytes != want_dst)) {
-                // A promoted type is 4 B/elem in and 2 B/elem out, and nothing else.  If those two numbers do
-                // not say so, the shape and the byte counts disagree and the element count this loop would
-                // use to walk the source is not the element count the pack wrote.
-                char buf[320];
+            if (!bad && (sum_src != r.src_bytes || sum_dst != r.dst_bytes)) {
+                char buf[360];
                 std::snprintf(buf, sizeof buf,
-                              "%s: a promoted tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
-                              r.name.c_str(), (unsigned long long) row_elems, (unsigned long long) r.src_bytes,
-                              (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
-                              (unsigned long long) want_dst);
+                              "%s: the segments cover %llu/%llu B but the index says %llu/%llu - the plane layout "
+                              "this loader built is not the one the index describes",
+                              r.name.c_str(), (unsigned long long) sum_src, (unsigned long long) sum_dst,
+                              (unsigned long long) r.src_bytes, (unsigned long long) r.dst_bytes);
                 err = buf;
                 bad = true;
             }
-            segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
-        }
-        for (int i = 0; i < n_segs && !bad; ++i) {
-            if (!add_u64(sum_src, segs[i].src_bytes, sum_src) || !add_u64(sum_dst, segs[i].dst_bytes, sum_dst)) {
-                err = r.name + ": segment byte sum overflows";
-                bad = true;
-            }
-        }
-        // The segment list is this loop's own idea of the layout, and it is the ONLY thing standing between a
-        // mis-sized plane and a wrong byte offset.  It is checked against both recorded totals, not trusted.
-        if (!bad && (sum_src != r.src_bytes || sum_dst != r.dst_bytes)) {
-            char buf[360];
-            std::snprintf(buf, sizeof buf,
-                          "%s: the segments cover %llu/%llu B but the index says %llu/%llu - the plane layout "
-                          "this loader built is not the one the index describes",
-                          r.name.c_str(), (unsigned long long) sum_src, (unsigned long long) sum_dst,
-                          (unsigned long long) r.src_bytes, (unsigned long long) r.dst_bytes);
-            err = buf;
-            bad = true;
-        }
-        if (bad) return false;
+            if (bad) return false;
 
-        for (int si = 0; si < n_segs; ++si) {
-            const Seg& s = segs[si];
-            if (s.conv == Conv::WidenF16 && (s.src_bytes & 1ull)) {
-                err = r.name + ": an fp16 plane with an odd source byte count";
-                return false;
+            for (int si = 0; si < n_segs; ++si) {
+                const Seg& s = segs[si];
+                if (s.conv == Conv::WidenF16 && (s.src_bytes & 1ull)) {
+                    err = r.name + ": an fp16 plane with an odd source byte count";
+                    return false;
+                }
+                if (s.dst_off > r.dst_bytes || s.dst_bytes > r.dst_bytes - s.dst_off) {
+                    err = r.name + ": segment runs past the end of its destination tensor";
+                    return false;
+                }
+                uint64_t src_rel = 0, src_end = 0, file_off = 0, file_end = 0;
+                if (!add_u64(r.src_off, s.src_off, src_rel) || !add_u64(src_rel, s.src_bytes, src_end) ||
+                    !add_u64(cur_base, src_rel, file_off) || !add_u64(file_off, s.src_bytes, file_end) ||
+                    (cur_size != 0 && src_end > cur_size)) {
+                    err = r.name + ": runs past the end of its section";
+                    return false;
+                }
+                LoadItem it;
+                it.file = cur_plan_file;
+                it.off = file_off;
+                it.bytes = s.src_bytes;
+                it.dev = dst_base + r.dst_off + s.dst_off;
+                it.device = load_dev;
+                it.conv = s.conv;
+                if (!report_progress) it.count = 0;
+                plan.add(it);
             }
-            if (s.dst_off > r.dst_bytes || s.dst_bytes > r.dst_bytes - s.dst_off) {
-                err = r.name + ": segment runs past the end of its destination tensor";
-                return false;
-            }
-            uint64_t src_rel = 0, src_end = 0, file_off = 0, file_end = 0;
-            if (!add_u64(r.src_off, s.src_off, src_rel) || !add_u64(src_rel, s.src_bytes, src_end) ||
-                !add_u64(cur_base, src_rel, file_off) || !add_u64(file_off, s.src_bytes, file_end) ||
-                (cur_size != 0 && src_end > cur_size)) {
-                err = r.name + ": runs past the end of its section";
-                return false;
-            }
-            LoadItem it;
-            it.file = cur_plan_file;
-            it.off = file_off;
-            it.bytes = s.src_bytes;
-            it.dev = dst_base + r.dst_off + s.dst_off;
-            it.device = load_dev;
-            it.conv = s.conv;
-            // a temporary load (staging that is dropped again) is not part of the model's bytes
-            if (!report_progress) it.count = 0;
-            plan.add(it);
         }
 
         WeightRef wr;
@@ -460,7 +462,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         }
     }
     report_.arena_bytes = pool;
-    if (into != nullptr) return true;   // the caller's pass reads them
+    if (!queue_reads || into != nullptr) return true;   // layout-only or the caller's pass reads them
     Loader loader;
     if (!loader.run(plan, err)) return false;
 

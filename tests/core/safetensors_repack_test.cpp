@@ -184,11 +184,74 @@ void test_negatives() {
         check(a && b && !repack_expert_blob(bad_p, raw.data(), raw.size(), dst.data(), err), "neg: MXFP8 NaN & bad scale");
     }
 }
+
+void encode_csf_ref(const std::vector<uint8_t>& scales, int rows, int cols,
+                    std::vector<uint8_t>& fixed, std::vector<uint8_t>& exc) {
+    const size_t sc = (size_t) cols / 16u, slabs = (size_t) rows / 16u, hs = sc / 2u, stride = 16u + 16u * hs;
+    fixed.assign(slabs * stride, 0); exc.clear();
+    for (size_t s = 0; s < slabs; ++s) {
+        uint8_t* slab = fixed.data() + s * stride;
+        for (size_t r = 0; r < 16u; ++r) {
+            const size_t gr = s * 16u + r;
+            uint8_t lo = 240u;
+            for (size_t c = 0; c < sc; ++c) lo = std::min(lo, scales[gr * sc + c]);
+            slab[r] = lo;
+            uint8_t* pr = slab + 16u + r * hs;
+            for (size_t c = 0; c < sc; ++c) {
+                const uint8_t v = scales[gr * sc + c];
+                uint8_t nib = 0;
+                if (v >= lo && (uint32_t) (v - lo) <= 15u) nib = (uint8_t) (v - lo);
+                else {
+                    const uint32_t w = ((uint32_t) v << 24) | (uint32_t) (gr * sc + c);
+                    const size_t p = exc.size(); exc.resize(p + 4u); std::memcpy(exc.data() + p, &w, 4);
+                }
+                if ((c & 1u) == 0) pr[c / 2u] = nib; else pr[c / 2u] |= (uint8_t) (nib << 4);
+            }
+        }
+    }
+}
+
+void test_csf(std::mt19937& rng) {
+    std::string err;
+    for (uint8_t mask : {uint8_t{0}, uint8_t{0x5}}) {  // 0 -> all 3 CSF; 0x5 -> gate & down CSF, up plain
+        auto gc = rand_bytes(rng, 64 * 64, 0, 255), gs = rand_bytes(rng, 64 * 8, 0x08, 0x6E);
+        auto uc = rand_bytes(rng, 64 * 64, 0, 255), us = rand_bytes(rng, 64 * 8, 0x08, 0x6E);
+        auto dc = rand_bytes(rng, 128 * 32, 0, 255), ds = rand_bytes(rng, 128 * 4, 0x08, 0x6E);
+        gs[0] = 0x7Eu; gs[17] = 0x02u; ds[3] = 0x7Du;  // force exceptions outside [base, base+15]
+        std::vector<uint8_t> gf, ge, uf, ue, df, de;
+        encode_csf_ref(gs, 64, 128, gf, ge); encode_csf_ref(us, 64, 128, uf, ue); encode_csf_ref(ds, 128, 64, df, de);
+        RepackSpec sp{RepackMode::Nvfp4Type40Csf, 128, 64, false, {0.25f, 0.5f, 0.75f, 0.0f}, 1.0f, mask,
+                      {(uint32_t) (ge.size() / 4), mask == 0 ? (uint32_t) (ue.size() / 4) : 0u, (uint32_t) (de.size() / 4)}};
+        std::vector<uint8_t> raw, got((size_t) repack_blob_bytes(sp)), exp;
+        auto push = [&](const std::vector<uint8_t>& v) { raw.insert(raw.end(), v.begin(), v.end()); };
+        push(gc); push(gf); push(ge);
+        push(uc); if (mask == 0) { push(uf); push(ue); } else push(us);
+        push(dc); push(df); push(de);
+        for (auto v : {ref_nvfp4(gc.data(), 64, gs.data(), 8, 64, 128, 1), ref_nvfp4(uc.data(), 64, us.data(), 8, 64, 128, 1),
+                       ref_nvfp4(dc.data(), 32, ds.data(), 4, 128, 64, 1)}) exp.insert(exp.end(), v.begin(), v.end());
+        exp.resize(exp.size() + 16); std::memcpy(exp.data() + exp.size() - 16, sp.ws2, 16);
+        check(raw.size() == repack_raw_bytes(sp) && repack_expert_blob(sp, raw.data(), raw.size(), got.data(), err) &&
+              got == exp, mask == 0 ? "csf: all-CSF Type-40 byte-exact" : "csf: mixed csf_mask Type-40 byte-exact");
+    }
+    // Negative CSF checks: base > 240, truncated fixed, misaligned exc, null exc w/ bytes, OOB pos, bad mask/fused.
+    std::vector<uint8_t> fx(16 + 32, 0), out(16 * 4, 0), ex(4, 0);
+    fx[0] = 241u;
+    check(!csf_decode_scales(fx.data(), fx.size(), nullptr, 0, 16, 64, out.data(), err), "csf neg: base > 240 rejected");
+    fx[0] = 10u;
+    check(!csf_decode_scales(fx.data(), fx.size() - 1, nullptr, 0, 16, 64, out.data(), err), "csf neg: truncated fixed rejected");
+    check(!csf_decode_scales(fx.data(), fx.size(), ex.data(), 3, 16, 64, out.data(), err), "csf neg: misaligned exc rejected");
+    check(!csf_decode_scales(fx.data(), fx.size(), nullptr, 4, 16, 64, out.data(), err), "csf neg: null exc w/ bytes rejected");
+    const uint32_t oob = (0x38u << 24) | 64u; std::memcpy(ex.data(), &oob, 4);
+    check(!csf_decode_scales(fx.data(), fx.size(), ex.data(), 4, 16, 64, out.data(), err), "csf neg: OOB exception pos rejected");
+    RepackSpec bad_m{RepackMode::Nvfp4Type40Csf, 128, 64, false, {1, 1, 1, 0}, 1.0f, 0x10u, {0, 0, 0}};
+    RepackSpec bad_f{RepackMode::Nvfp4Type40Csf, 128, 64, true, {1, 1, 1, 0}, 1.0f, 0x07u, {0, 0, 0}};
+    check(repack_raw_bytes(bad_m) == 0 && repack_blob_bytes(bad_f) == 0, "csf neg: bad mask & fused_gu rejected");
+}
 }  // namespace
 
 int main() {
     std::mt19937 rng(2026);
-    test_e4m3_round(); test_mxfp4_and_nvfp4(rng); test_mxfp8(rng); test_negatives();
+    test_e4m3_round(); test_mxfp4_and_nvfp4(rng); test_mxfp8(rng); test_negatives(); test_csf(rng);
     std::printf("%s\n", g_fail ? "FAILED" : "safetensors_repack_test: ok");
     return g_fail ? 1 : 0;
 }

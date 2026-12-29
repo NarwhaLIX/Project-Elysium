@@ -34,7 +34,7 @@ struct SliceSpec {
 struct ExpertEntry {
     ExpertLayoutKind kind = ExpertLayoutKind::None;
     uint8_t n_slices = 0;
-    SliceSpec slices[6]{};
+    SliceSpec slices[kMaxRepackSlices]{};
     float ws2[4] = {1.0f, 1.0f, 1.0f, 0.0f};   ///< {s_gate, s_up, s_down, 0}
     RepackSpec repack{};
     uint64_t raw_bytes = 0;

@@ -1,5 +1,12 @@
 # Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in the cmake/ modules by source path.
 
+# Pure-host direct HF .safetensors layout, quantizers, PLE & expert metadata (zero CUDA).
+add_library(model_qwen4exp_st STATIC
+  src/models/qwen4exp/safetensors_layout.cpp
+  src/models/qwen4exp/safetensors_quant.cpp)
+target_include_directories(model_qwen4exp_st PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(model_qwen4exp_st PUBLIC model_file warnings)
+
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
@@ -85,7 +92,7 @@ add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_
 set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
-target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
+target_link_libraries(model_qwen4exp_kernels PUBLIC model_qwen4exp_st kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
                       model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.

@@ -274,18 +274,19 @@ jobs:
             safetensors_inkling2_test
             safetensors_gemma4_test
             safetensors_deepseek41_test
+            safetensors_qwen4exp_test
           )
           REGEX="^($(IFS='|'; echo "${MODEL_ST_TESTS[*]}"))$"
           ASAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake -S . -B build-st-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
-            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer;inkling2;gemma4;deepseek41" -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer;inkling2;gemma4;deepseek41;qwen4exp" -DCMAKE_CUDA_ARCHITECTURES=120 \
             -DCMAKE_C_FLAGS="$ASAN_FLAGS" -DCMAKE_CXX_FLAGS="$ASAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$ASAN_FLAGS"
           cmake --build build-st-asan -j "$(nproc)" --target "${MODEL_ST_TESTS[@]}"
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-st-asan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
           TSAN_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
           cmake -S . -B build-st-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
-            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer;inkling2;gemma4;deepseek41" -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer;inkling2;gemma4;deepseek41;qwen4exp" -DCMAKE_CUDA_ARCHITECTURES=120 \
             -DCMAKE_C_FLAGS="$TSAN_FLAGS" -DCMAKE_CXX_FLAGS="$TSAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$TSAN_FLAGS"
           cmake --build build-st-tsan -j "$(nproc)" --target "${MODEL_ST_TESTS[@]}"
           TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \

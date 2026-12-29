@@ -11,6 +11,11 @@ MUSEGLIMMER_SPLIT = (
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+QWEN35_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_Q4_SHAPES = {(2560, 24, 48, 128, 640, 320), (2048, 16, 32, 256, 512, 320), (2048, 16, 32, 128, 512, 256)}
 _MAX_HEADER_BYTES = 256 << 20
 _MG_L0_RELS = ("self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
@@ -29,6 +34,8 @@ class HfLayout:
     angle_pipe_specials: bool = True
     fullwidth_specials: bool = False
     compat_subdir_fallback: bool = True
+    tiktoken_fallback: bool = False
+    ignore_merges_pre: str | None = None
     sentencepiece_respell: bool = False
     unpadded_vocab_size: int = 0
 
@@ -165,14 +172,57 @@ def _check_deepseek41(root: Path, tc: dict, shards: tuple[Path, ...], index_path
         raise ValueError(f"{root}: deepseek41 direct .safetensors requires official MXFP4+FP8 release format (convert with tools/convert/convert.py)")
 
 
+def _check_qwen4exp(root: Path, tc: dict, shards: tuple[Path, ...], index_path: Path | None) -> None:
+    g = lambda k, d: int(tc[k]) if tc.get(k) is not None else d
+    h, n_l, nh, kv, hd = g("hidden_size", 2048), g("num_hidden_layers", 40), g("num_attention_heads", 16), g("num_key_value_heads", 2), g("head_dim", 256)
+    gv, gk, gkd, gvd, gc = g("linear_num_value_heads", 32), g("linear_num_key_heads", 16), g("linear_key_head_dim", 128), g("linear_value_head_dim", 128), g("linear_conv_kernel_dim", 4)
+    ff, sff, ne, nu = g("moe_intermediate_size", 512), g("shared_expert_intermediate_size", g("moe_intermediate_size", 512)), g("num_experts", 512), g("num_experts_per_tok", 10)
+    hc, lr, ih, ikv, idim, ir, ib = g("hc_count", 4), g("hc_lowrank", 320), g("indexer_n_heads", 4), g("indexer_kv_heads", 1), g("indexer_head_dim", 256), g("indexer_compress_ratio", 4), g("indexer_budget", 2048)
+    ro = tc.get("rope_parameters") if isinstance(tc.get("rope_parameters"), dict) else tc
+    rdim = int(hd * float(ro.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0))))
+    gact = tc.get("output_gate_type") or tc.get("hidden_act") or "silu"
+    if ((h, nh, gv, idim, ff, lr) not in _Q4_SHAPES or kv != 2 or hd != 256 or rdim != 64 or hc != 4 or gk != 16 or gkd != 128 or gvd != 128 or gc != 4 or
+            ih != 4 or ikv != 1 or ir != 4 or n_l <= 0 or n_l % 4 != 0 or sff != ff or not (1 <= nu <= min(10, ne)) or ib <= 0 or ib % 4 != 0 or gact not in ("silu", "sigmoid")):
+        raise ValueError(f"{root}: qwen4exp config violates shipping shape / kernel contract (convert with tools/convert/convert.py)")
+    lt = tc.get("layer_types")
+    if isinstance(lt, list) and (len(lt) != n_l or any((lt[l] in ("full_attention", "indexed_attention")) != ((l + 1) % 4 == 0) or lt[l] not in ("full_attention", "indexed_attention", "linear_attention") for l in range(n_l))):
+        raise ValueError(f"{root}: qwen4exp layer_types must place QSA at every 4th layer")
+    ple_ids = {i - 1 for i in (tc.get("ple_layer_ids") or ()) if isinstance(i, int) and not isinstance(i, bool)}
+    meta, mo = _load_tensor_meta(shards, index_path) if (shards or index_path is not None) else ({}, False)
+    pfx = "model.language_model." if "model.language_model.embed_tokens.weight" in meta else "model."
+    for l in range(n_l):
+        if f"{pfx}layers.{l}.ple.key_proj.weight" in meta: ple_ids.add(l)
+    if len(ple_ids) > 1 or (len(ple_ids) == 1 and next(iter(ple_ids)) != 1):
+        raise ValueError(f"{root}: qwen4exp direct .safetensors supports at most 1 PLE layer (at layer 1)")
+    if not (shards or index_path is not None):
+        return
+    ep = f"{pfx}layers.0.mlp.experts."
+    msg = f"{root}: qwen4exp direct .safetensors requires pre-quantized NVFP4, NVFP4-CSF, or MXFP8 experts; convert raw BF16 with tools/convert/convert.py"
+    if (ep + "gate_up_proj") in meta or (ep + "0.gate_proj.weight_scale_inv") in meta:
+        raise ValueError(msg)
+    all_fp4 = all_mx8 = True
+    for r in ("gate_proj", "up_proj", "down_proj"):
+        rp = f"{ep}0.{r}."
+        w, ws, ws2 = meta.get(rp + "weight"), meta.get(rp + "weight_scale"), meta.get(rp + "weight_scale_2")
+        cf, ce = meta.get(rp + "weight_scale.nvfp4_csf_fixed"), meta.get(rp + "weight_scale.nvfp4_csf_exceptions")
+        if w is None or ((cf is not None) != (ce is not None)): raise ValueError(msg)
+        all_fp4 &= ((cf is not None) or ws is not None) and ws2 is not None and (mo or w.get("dtype") == "U8")
+        all_mx8 &= cf is None and ws is not None and ws2 is None and (mo or (w.get("dtype") == "F8_E4M3" and ws.get("dtype") in ("U8", "F8_E8M0")))
+    if not (all_fp4 or (all_mx8 and h % 128 == 0 and ff % 128 == 0)):
+        raise ValueError(msg)
+
+
 def _detect_arch(config: dict) -> tuple[str, dict]:
     tc = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     for raw in (tc.get("model_type"), config.get("model_type")):
         if not isinstance(raw, str) or not (s := raw.strip().lower()): continue
+        if s in ("qwen4", "qwen4_text"):
+            raise ValueError(f"dense {raw!r} direct .safetensors is unsupported: convert to a .basalt pack with tools/convert/convert.py")
         for keys, arch in ((("qwen3_5_moe", "qwen3_5_moe_text"), "qwen35moe"), (("qwen3_5", "qwen3_5_text"), "qwen35"),
                            (("muse_glimmer", "muse_glimmer_text"), "museglimmer"), (("inkling2_loop", "inkling2_loop_text"), "inkling2"),
                            (("gemma4", "gemma4_unified", "gemma4_text", "gemma4_unified_text"), "gemma4"),
-                           (("deepseek_v41", "deepseek_v41_text"), "deepseek41")):
+                           (("deepseek_v41", "deepseek_v41_text"), "deepseek41"),
+                           (("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"), "qwen4exp")):
             if s in keys: return arch, tc
         raise ValueError(f"unsupported Hugging Face architecture {raw!r}: convert to a .basalt pack with tools/convert/convert.py")
     for a in (config.get("architectures") if isinstance(config.get("architectures"), list) else ()):
@@ -184,7 +234,9 @@ def _detect_arch(config: dict) -> tuple[str, dict]:
 
 
 def tokenizer_path_for(root: Path, layout: HfLayout) -> Path | None:
-    rels = ("tokenizer.json", "tokenizer-compat/tokenizer.json") if layout.compat_subdir_fallback else ("tokenizer.json",)
+    rels = ["tokenizer.json"]
+    if layout.tiktoken_fallback: rels.append("tiktoken.model")
+    if layout.compat_subdir_fallback: rels.append("tokenizer-compat/tokenizer.json")
     return next((cand for rel in rels if (cand := root / rel).is_file()), None)
 
 
@@ -211,4 +263,10 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
         if shards or index_path is not None: _check_deepseek41(root, text_cfg, shards, index_path)
         return HfLayout(arch="deepseek41", pre="joyai-llm", text_config=text_cfg, shards=shards, index_path=index_path,
                         allow_ignore_merges=False, angle_pipe_specials=True, fullwidth_specials=True, compat_subdir_fallback=False)
+    if arch == "qwen4exp":
+        _check_qwen4exp(root, text_cfg, shards, index_path)
+        q4_proto = "qwen4" if ((root / "encoding_qwen4.py").is_file() or (not (root / "tokenizer.json").is_file() and (root / "tiktoken.model").is_file())) else None
+        return HfLayout(arch="qwen4exp", pre="qwen35", text_config=text_cfg, shards=shards, index_path=index_path,
+                        chat_protocol=q4_proto, allow_ignore_merges=True, expected_split_regex=QWEN35_SPLIT,
+                        angle_pipe_specials=True, compat_subdir_fallback=True, tiktoken_fallback=True, ignore_merges_pre="qwen4")
     raise ValueError(f"unsupported Hugging Face architecture {arch!r}; convert to a .basalt pack")
