@@ -30,10 +30,15 @@ public:
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         bool is_dn = false;
+        uint64_t raw_off = 0;
     };
+
+    using RepackFn = bool (*)(const void* ctx, const uint8_t* raw, size_t raw_bytes, uint8_t* dst, std::string& err);
 
     /// `bytes` of the file at `off` go to `dst` (or `slices[0..n_slices)` for multi-shard/causal reads).
     /// An optional state is published at `GuReady` (when split into GU + DN) and `Ready`/`Failed`.
+    /// When `repack != nullptr`, raw slices land in a disjoint per-batch scratch buffer at `Slice::raw_off`,
+    /// `is_dn` is forced false, and `repack()` runs once all slices land before publishing `Ready`/`Failed`.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
@@ -43,6 +48,9 @@ public:
         uint8_t n_slices = 0;
         Slice slices[6]{};
         bool prefill = false;
+        RepackFn repack = nullptr;
+        const void* repack_ctx = nullptr;
+        uint64_t raw_bytes = 0;
     };
 
     /// Balanced equal-sector chunk size (<= `max_piece`, aligned to `DirectFile::alignment()`) for prefill reads.
@@ -96,6 +104,8 @@ private:
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
     void publish(const Blob& blob, State st);
+    void record_error(const std::string& msg);
+    bool finish_blob(const Blob& blob, bool read_ok, bool valid, uint64_t raw_off);
 
     platform::DirectFile direct_;
     int fd_ = -1;
@@ -103,11 +113,13 @@ private:
     uint32_t piece_bytes_ = 1u << 20;
     size_t stage_stride_ = (2u << 20) + platform::DirectFile::alignment();
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of `stage_stride_` bytes each
+    std::vector<uint8_t> repack_buf_;  ///< worker-owned disjoint per-batch scratch for repacked blobs
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Blob> batch_;
+    std::string err_msg_;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };

@@ -40,6 +40,7 @@
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 #include "models/inkling2/peer_prefill_arena.hpp"
+#include "models/inkling2/safetensors_load.hpp"
 
 #include <array>
 #include <cuda_runtime.h>
@@ -179,6 +180,11 @@ float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadP
         }
         dev_.push_back(p);
     }
+    if (st_batch_) {
+        if (!queue_st_f32(*pack_.file.safetensors(), pack_.geo, name, floats, static_cast<float*>(p), ldev_, *st_batch_, err))
+            return nullptr;
+        return static_cast<float*>(p);
+    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
@@ -203,6 +209,12 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
             return nullptr;
         }
         dev_.push_back(p);
+    }
+    if (pack_.file.source_kind() == core::ModelSourceKind::Safetensors) {
+        if (!queue_st_bf16(*pack_.file.safetensors(), pack_.geo, name, values, static_cast<uint8_t*>(p), nullptr,
+                           ldev_, core::Conv::Copy, reads, err))
+            return nullptr;
+        return static_cast<uint16_t*>(p);
     }
     core::LoadItem it;
     it.file = file;
@@ -246,9 +258,19 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return {model::Status::Error, "inkling2: cannot open " + path};
-    const int file = reads.file_fd(fd_);
+    const bool is_st = pack_.file.source_kind() == core::ModelSourceKind::Safetensors;
+    const core::SafetensorsDir* st_dir = pack_.file.safetensors();
+    int file = -1;
+    if (!is_st) {
+        fd_ = platform::open_fd_utf8(path);
+        if (fd_ < 0) return {model::Status::Error, "inkling2: cannot open " + path};
+        file = reads.file_fd(fd_);
+    } else if (!st_dir || !open_st_inkling_experts(*st_dir, g, st_exp_, err)) {
+        return {model::Status::Error, "inkling2: " + (err.empty() ? "missing safetensors directory" : err)};
+    }
+    core::SafetensorsLoadBatch st_batch("inkling2-dense");
+    struct BatchGuard { core::SafetensorsLoadBatch*& slot; ~BatchGuard() { slot = nullptr; } } batch_guard{st_batch_};
+    if (is_st) st_batch_ = &st_batch;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
@@ -273,21 +295,21 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail(err);
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
+        if (is_st) {
+            if (!queue_st_bf16(*st_dir, g, "token_embd.weight", n_vocab * n_embd, static_cast<uint8_t*>(it.dev), it.host, it.device, core::Conv::Copy, reads, err)) return fail(err);
+        } else reads.add(it);
     }
     // the head: the pack's BF16 rows rounded to Q8_0 as they load
     {
         const TensorRef* t = pack_.find("output.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != n_vocab * n_embd * 2) return fail("output.weight is not BF16 [n_embd][n_vocab]");
         if (!(head_ = device_buf(n_vocab * kQ8Row))) return fail("out of device memory loading the head");
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        it.dev = head_;
-        it.device = device_;
-        it.conv = core::Conv::Bf16ToQ8_0;
-        reads.add(it);
+        if (is_st) {
+            if (!queue_st_bf16(*st_dir, g, "output.weight", n_vocab * n_embd, head_, nullptr, device_, core::Conv::Bf16ToQ8_0, reads, err)) return fail(err);
+        } else {
+            core::LoadItem it; it.file = file; it.off = t->offset; it.bytes = t->bytes; it.dev = head_; it.device = device_; it.conv = core::Conv::Bf16ToQ8_0;
+            reads.add(it);
+        }
     }
     if (!(embed_norm_ = small("token_embd_norm.weight", n_embd, reads, file, err)) ||
         !(output_norm_ = small("output_norm.weight", n_embd, reads, file, err)) ||
@@ -336,19 +358,19 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                    t->bytes == (uint64_t) part.rows * kWidth * 2;
             if (!bf16_rows && (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row))
                 return fail(b + part.suffix + (t ? " is not Q8_0 or BF16 of the expected rows" : " is missing"));
-            core::LoadItem it;
-            it.file = file;
-            it.off = t->offset;
-            it.bytes = t->bytes;
-            it.dev = w.proj + (uint64_t) part.row0 * kQ8Row;
-            it.device = ldev_;
-            if (bf16_rows) it.conv = core::Conv::Bf16ToQ8_0;
-            reads.add(it);
-            if (bf16_rows && w.proj_bf16 != nullptr) {
-                core::LoadItem ib = it;
-                ib.dev = reinterpret_cast<uint8_t*>(w.proj_bf16) + (uint64_t) part.row0 * kWidth * 2;
-                ib.conv = core::Conv::Copy;
-                reads.add(ib);
+            if (is_st) {
+                uint8_t* bf_dst = w.proj_bf16 ? reinterpret_cast<uint8_t*>(w.proj_bf16) + (uint64_t) part.row0 * kWidth * 2 : nullptr;
+                if (!queue_st_proj_slice(*st_dir, g, b + part.suffix, (uint64_t) part.rows * kWidth,
+                                         w.proj + (uint64_t) part.row0 * kQ8Row, bf_dst, ldev_, reads, err)) return fail(err);
+            } else {
+                core::LoadItem it; it.file = file; it.off = t->offset; it.bytes = t->bytes;
+                it.dev = w.proj + (uint64_t) part.row0 * kQ8Row; it.device = ldev_;
+                if (bf16_rows) it.conv = core::Conv::Bf16ToQ8_0;
+                reads.add(it);
+                if (bf16_rows && w.proj_bf16 != nullptr) {
+                    core::LoadItem ib = it; ib.dev = reinterpret_cast<uint8_t*>(w.proj_bf16) + (uint64_t) part.row0 * kWidth * 2;
+                    ib.conv = core::Conv::Copy; reads.add(ib);
+                }
             }
         }
         {
@@ -358,14 +380,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (!out_bf16 && (!t || t->type != kTypeQ8_0 || t->bytes != want))
                 return fail(b + "attn_output.weight is not Q8_0 or BF16 [3072][n_embd]");
             if (!(w.out = device_buf(want))) return fail("out of device memory loading layer " + std::to_string(l));
-            core::LoadItem it;
-            it.file = file;
-            it.off = t->offset;
-            it.bytes = t->bytes;
-            it.dev = w.out;
-            it.device = ldev_;
-            if (out_bf16) it.conv = core::Conv::Bf16ToQ8_0;
-            reads.add(it);
+            if (is_st) {
+                if (!queue_st_bf16(*st_dir, g, b + "attn_output.weight", 3072ull * n_embd, w.out, nullptr, ldev_, core::Conv::Bf16ToQ8_0, reads, err))
+                    return fail(err);
+            } else {
+                core::LoadItem it; it.file = file; it.off = t->offset; it.bytes = t->bytes; it.dev = w.out; it.device = ldev_;
+                if (out_bf16) it.conv = core::Conv::Bf16ToQ8_0;
+                reads.add(it);
+            }
         }
         const uint64_t q_sc_b = prefill::q8::scale_plane_bytes(kProjQ, (int64_t) n_embd);
         const uint64_t kv_sc_b = prefill::q8::scale_plane_bytes(kProjKV, (int64_t) n_embd);
@@ -429,6 +451,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.blob_bytes = el.blob_bytes;
         w.expert_stride = expert_stride(el.gu_type, el.d_type, el.blob_bytes);
     }
+    if (is_st) {
+        st_batch.attach(reads);
+        st_batch_ = nullptr;
+    }
     ldev_ = device_;
     cudaSetDevice(device_);
     fp8_ = req.kv == "fp8";
@@ -443,6 +469,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // kernels, stream and product handle) comes out of the card's spare, which is there for the kernels' modules.
     uint64_t vision_modules = 0;
     if (req.vision) {
+        if (is_st) return fail("vision: --vision is not supported for direct HF safetensors checkpoints yet (convert with tools/convert/convert.py)");
         size_t before = 0, after = 0, total_b = 0;
         basalt::core::gpu_mem_info(&before, &total_b);
         if (!vis_.stage(pack_.vision, g.n_embd, err)) return fail("vision: " + err);
@@ -689,7 +716,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     break;
                 }
                 core::LoadPlan expert_reads;
-                const int expert_file = expert_reads.file_fd(fd_);
+                const int expert_file = is_st ? -1 : expert_reads.file_fd(fd_);
                 if (model::Result r = load_experts(expert_reads, expert_file, experts); !r.ok()) return r;
                 if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
                     return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));

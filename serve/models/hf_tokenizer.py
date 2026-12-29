@@ -2,15 +2,27 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from serve.models.hf_layouts import HfLayout, tokenizer_path_for
 
-UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
+UNUSED, NORMAL, CONTROL, USER_DEFINED, BYTE = 5, 1, 3, 4, 6
+_BYTE_RE = re.compile(r"<0x([0-9A-F]{2})>")
 
 
 def _is_int(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _byte_spelling() -> dict[int, str]:
+    out, nxt = {}, 256
+    for b in range(256):
+        plain = 33 <= b <= 126 or 161 <= b <= 172 or 174 <= b <= 255
+        out[b] = chr(b) if plain else chr(nxt)
+        if not plain:
+            nxt += 1
+    return out
 
 
 def _extract_chat_template(root: Path, tok_dir: Path) -> bytes | None:
@@ -51,6 +63,17 @@ def _check_split_regex(tj: dict, expected: str | None, tok_path: Path, pre_name:
         raise ValueError(f"{tok_path}: pre_tokenizer split regex does not match {pre_name}")
 
 
+def _validate_spm_config(tj: dict, model: dict, tok_path: Path) -> None:
+    if not model.get("byte_fallback"):
+        raise ValueError(f"{tok_path}: sentencepiece BPE requires byte_fallback=true")
+    norm = tj.get("normalizer") or {}
+    if norm.get("type") != "Replace" or (norm.get("pattern") or {}).get("String") != " " or norm.get("content") != "\u2581":
+        raise ValueError(f"{tok_path}: sentencepiece normalizer must be space -> U+2581 Replace")
+    pre = tj.get("pre_tokenizer") or {}
+    if pre and not (pre.get("type") == "Split" and (pre.get("pattern") or {}).get("String") == " "):
+        raise ValueError(f"{tok_path}: unsupported sentencepiece pre_tokenizer")
+
+
 def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
     """Synthesize in-memory `.basalt` `tokenizer/*` payloads from an HF checkpoint directory."""
     tok_path = tokenizer_path_for(root, layout)
@@ -58,13 +81,13 @@ def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
         raise ValueError(f"{root}: missing tokenizer.json")
     tj = json.loads(tok_path.read_text(encoding="utf-8"))
     model = tj.get("model") if isinstance(tj, dict) else None
-    if not isinstance(model, dict):
-        raise ValueError(f"{tok_path}: malformed tokenizer.json")
-    if model.get("type") != "BPE":
-        raise ValueError(f"{tok_path}: unsupported model.type {model.get('type')!r} (expected 'BPE')")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        raise ValueError(f"{tok_path}: unsupported or malformed BPE tokenizer.json")
     if model.get("ignore_merges") is True and not layout.allow_ignore_merges:
         raise ValueError(f"{tok_path}: ignore_merges=true is unsupported on {layout.arch} direct serving")
     _check_split_regex(tj, layout.expected_split_regex, tok_path, layout.pre)
+    if layout.sentencepiece_respell:
+        _validate_spm_config(tj, model, tok_path)
 
     vocab_raw, merges_raw = model.get("vocab"), model.get("merges")
     added_raw = tj.get("added_tokens") or []
@@ -91,8 +114,24 @@ def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
         raise ValueError(f"{tok_path}: token id {max_id} exceeds vocab_size {n_vocab}")
 
     tokens, types, is_added = [f"[PAD{i}]" for i in range(n_vocab)], [UNUSED] * n_vocab, [False] * n_vocab
-    for tok, idx in vocab_raw.items():
-        tokens[idx], types[idx] = tok, NORMAL
+    raw_of: dict[str, str] = {}
+    if layout.sentencepiece_respell:
+        spell = _byte_spelling()
+        added_ids = {idx for idx, _, _ in added_items}
+        for tok, idx in vocab_raw.items():
+            if idx in added_ids:
+                continue
+            m = _BYTE_RE.fullmatch(tok)
+            if m:
+                raw_of[tok] = spell[int(m.group(1), 16)]
+                tokens[idx], types[idx] = tok, BYTE
+            else:
+                sp = "".join(spell[b] for b in tok.replace("\u2581", " ").encode("utf-8"))
+                raw_of[tok] = sp
+                tokens[idx], types[idx] = sp, NORMAL
+    else:
+        for tok, idx in vocab_raw.items():
+            tokens[idx], types[idx] = tok, NORMAL
     for idx, content, special in added_items:
         tokens[idx], is_added[idx] = content, True
         angle = layout.angle_pipe_specials and content.startswith("<|") and content.endswith("|>")
@@ -114,7 +153,20 @@ def hf_tokenizer_files(root: Path, layout: HfLayout) -> dict[str, bytes]:
 
     merges: list[str] = []
     for m in merges_raw:
-        if isinstance(m, str) and "\n" not in m and "\r" not in m:
+        if layout.sentencepiece_respell:
+            if isinstance(m, str) and "\n" not in m and "\r" not in m:
+                parts = m.split(" ")
+                if len(parts) != 2:
+                    raise ValueError(f"{tok_path}: invalid sentencepiece merge entry")
+                a, b = parts
+            elif isinstance(m, list) and len(m) == 2 and all(isinstance(x, str) for x in m):
+                a, b = m[0], m[1]
+            else:
+                raise ValueError(f"{tok_path}: invalid merge entry")
+            if a not in raw_of or b not in raw_of or (a + b) not in raw_of:
+                raise ValueError(f"{tok_path}: sentencepiece merge {a!r} {b!r} outside vocab")
+            merges.append(f"{raw_of[a]} {raw_of[b]}")
+        elif isinstance(m, str) and "\n" not in m and "\r" not in m:
             merges.append(m)
         elif (isinstance(m, list) and len(m) == 2 and all(isinstance(x, str) for x in m)
               and not any(c in x for x in m for c in (" ", "\n", "\r"))):

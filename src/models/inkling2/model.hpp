@@ -27,6 +27,11 @@
 #include <utility>
 #include <vector>
 
+namespace basalt::core {
+class SafetensorsExpertSource;
+class SafetensorsLoadBatch;
+}  // namespace basalt::core
+
 namespace basalt::models::inkling2 {
 
 constexpr int64_t kDefaultContext = 8192;
@@ -428,6 +433,8 @@ private:
     void fill_prefill_arena();
     bool arena_filled_ = false;      ///< the fill already ran (idempotent)
     double lend_ms_ = 0;
+    std::unique_ptr<core::SafetensorsExpertSource> st_exp_;
+    core::SafetensorsLoadBatch* st_batch_ = nullptr;
 };
 
 /// A session over `model`; null with `err` set.

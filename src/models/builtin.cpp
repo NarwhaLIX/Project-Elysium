@@ -18,6 +18,12 @@ namespace qwen35 { void register_safetensors_provider(); }
 #ifdef BASALT_MODEL_MUSEGLIMMER
 namespace museglimmer { void register_safetensors_provider(); }
 #endif
+#ifdef BASALT_MODEL_INKLING2
+namespace inkling2 { void register_safetensors_provider(); }
+#endif
+#ifdef BASALT_MODEL_GEMMA4
+namespace gemma4 { void register_safetensors_provider(); }
+#endif
 
 void register_builtin_models() {
     register_model_table();
@@ -30,6 +36,12 @@ void register_builtin_models() {
 #endif
 #ifdef BASALT_MODEL_MUSEGLIMMER
     museglimmer::register_safetensors_provider();
+#endif
+#ifdef BASALT_MODEL_INKLING2
+    inkling2::register_safetensors_provider();
+#endif
+#ifdef BASALT_MODEL_GEMMA4
+    gemma4::register_safetensors_provider();
 #endif
 }
 

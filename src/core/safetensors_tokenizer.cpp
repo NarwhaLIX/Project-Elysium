@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -40,8 +41,7 @@ std::string join_path(const std::string& dir, const char* rel) {
 }
 
 bool nonneg_i64(const Json* j, int64_t& out) {
-    if (!j || j->type != Json::Type::Int || j->neg || j->u >= (uint64_t) kMaxVocabSize)
-        return false;
+    if (!j || j->type != Json::Type::Int || j->neg || j->u >= (uint64_t) kMaxVocabSize) return false;
     out = (int64_t) j->u;
     return true;
 }
@@ -83,14 +83,74 @@ bool matches_split_regex(const Json& tj, const std::string& expected) {
     };
     const Json* pt = pre->get("type");
     if (pt && pt->is_string() && pt->s == "Sequence") {
-        const Json* arr = pre->get("pretokenizers");
-        if (arr && arr->is_array()) {
+        if (const Json* arr = pre->get("pretokenizers"); arr && arr->is_array())
             for (const Json& item : arr->items) collect(item);
-        }
-    } else {
-        collect(*pre);
-    }
+    } else collect(*pre);
     return splits.size() == 1 && splits[0] == expected;
+}
+
+std::array<std::string, 256> build_byte_spelling() {
+    std::array<std::string, 256> out;
+    uint32_t nxt = 256u;
+    for (uint32_t b = 0; b < 256u; ++b) {
+        const bool plain = (b >= 33u && b <= 126u) || (b >= 161u && b <= 172u) || (b >= 174u && b <= 255u);
+        const uint32_t cp = plain ? b : nxt++;
+        out[b] = (cp < 0x80u) ? std::string(1, (char) cp)
+                              : std::string{(char) (0xC0u | (cp >> 6)), (char) (0x80u | (cp & 0x3Fu))};
+    }
+    return out;
+}
+
+bool parse_byte_token(std::string_view s, uint8_t& out) {
+    if (s.size() != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return false;
+    auto hex = [](char c) -> int { return (c >= '0' && c <= '9') ? (c - '0') : (c >= 'A' && c <= 'F') ? (c - 'A' + 10) : -1; };
+    const int hi = hex(s[3]), lo = hex(s[4]);
+    if (hi < 0 || lo < 0) return false;
+    out = (uint8_t) ((hi << 4) | lo);
+    return true;
+}
+
+std::string spell_spm_piece(std::string_view piece, const std::array<std::string, 256>& spell) {
+    std::string out;
+    out.reserve(piece.size() * 2);
+    for (size_t i = 0; i < piece.size();) {
+        if (i + 2 < piece.size() && (uint8_t) piece[i] == 0xE2u &&
+            (uint8_t) piece[i + 1] == 0x96u && (uint8_t) piece[i + 2] == 0x81u) {
+            out += spell[(uint8_t) ' '];
+            i += 3;
+        } else {
+            out += spell[(uint8_t) piece[i++]];
+        }
+    }
+    return out;
+}
+
+bool validate_spm_config(const Json& tj, const Json& model, const std::string& tok_path) {
+    const Json* bf = model.get("byte_fallback");
+    if (!bf || bf->type != Json::Type::Bool || !bf->b) {
+        basalt::log::warn("basalt", "safetensors tokenizer: byte_fallback must be true for sentencepiece BPE (%s)", tok_path.c_str());
+        return false;
+    }
+    const Json* norm = tj.get("normalizer");
+    const Json* nt = (norm && norm->is_object()) ? norm->get("type") : nullptr;
+    const Json* np = (norm && norm->is_object()) ? norm->get("pattern") : nullptr;
+    const Json* ns = (np && np->is_object()) ? np->get("String") : nullptr;
+    const Json* nc = (norm && norm->is_object()) ? norm->get("content") : nullptr;
+    if (!nt || !nt->is_string() || nt->s != "Replace" || !ns || !ns->is_string() || ns->s != " " ||
+        !nc || !nc->is_string() || nc->s != "\xE2\x96\x81") {
+        basalt::log::warn("basalt", "safetensors tokenizer: normalizer is not space->U+2581 Replace (%s)", tok_path.c_str());
+        return false;
+    }
+    if (const Json* pre = tj.get("pre_tokenizer"); pre && pre->type != Json::Type::Null) {
+        const Json* pt = pre->is_object() ? pre->get("type") : nullptr;
+        const Json* pp = pre->is_object() ? pre->get("pattern") : nullptr;
+        const Json* ps = (pp && pp->is_object()) ? pp->get("String") : nullptr;
+        if (!pt || !pt->is_string() || pt->s != "Split" || !ps || !ps->is_string() || ps->s != " ") {
+            basalt::log::warn("basalt", "safetensors tokenizer: unsupported sentencepiece pre_tokenizer (%s)", tok_path.c_str());
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -102,29 +162,20 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     std::string tok_path = join_path(root, "tokenizer.json");
     uint64_t fsize = 0;
     if (!platform::file_size(tok_path, fsize)) {
-        if (!opts.compat_subdir_fallback) {
-            basalt::log::warn("basalt", "safetensors tokenizer: no tokenizer.json under %s", root.c_str());
-            return;
-        }
-        tok_path = join_path(root, "tokenizer-compat/tokenizer.json");
-        if (!platform::file_size(tok_path, fsize)) {
+        if (!opts.compat_subdir_fallback || !platform::file_size(tok_path = join_path(root, "tokenizer-compat/tokenizer.json"), fsize)) {
             basalt::log::warn("basalt", "safetensors tokenizer: no tokenizer.json under %s", root.c_str());
             return;
         }
     }
     if (fsize == 0 || fsize > kMaxTokenizerBytes) {
-        basalt::log::warn("basalt", "safetensors tokenizer: %s size %llu out of bounds",
-                          tok_path.c_str(), (unsigned long long) fsize);
+        basalt::log::warn("basalt", "safetensors tokenizer: %s size %llu out of bounds", tok_path.c_str(), (unsigned long long) fsize);
         return;
     }
     std::string raw((size_t) fsize, '\0');
     const int fd = platform::open_fd_utf8(tok_path);
     const bool read_ok = fd >= 0 && platform::pread_all(fd, raw.data(), fsize, 0);
     if (fd >= 0) platform::close_fd(fd);
-    if (!read_ok) {
-        basalt::log::warn("basalt", "safetensors tokenizer: cannot read %s", tok_path.c_str());
-        return;
-    }
+    if (!read_ok) { basalt::log::warn("basalt", "safetensors tokenizer: cannot read %s", tok_path.c_str()); return; }
     Json tj;
     std::string perr;
     if (!parse_json(raw.data(), raw.size(), tj, perr, /*keep_all_arrays=*/true) || !tj.is_object()) {
@@ -132,14 +183,9 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
         return;
     }
     const Json* model = tj.get("model");
-    if (!model || !model->is_object()) {
-        basalt::log::warn("basalt", "safetensors tokenizer: missing model object in %s", tok_path.c_str());
-        return;
-    }
-    const Json* mtype = model->get("type");
-    if (!mtype || !mtype->is_string() || mtype->s != "BPE") {
-        basalt::log::warn("basalt", "safetensors tokenizer: unsupported model.type '%s' in %s",
-                          (mtype && mtype->is_string()) ? mtype->s.c_str() : "", tok_path.c_str());
+    const Json* mtype = (model && model->is_object()) ? model->get("type") : nullptr;
+    if (!model || !model->is_object() || !mtype || !mtype->is_string() || mtype->s != "BPE") {
+        basalt::log::warn("basalt", "safetensors tokenizer: unsupported model.type in %s", tok_path.c_str());
         return;
     }
     if (const Json* ign = model->get("ignore_merges"); ign && ign->type != Json::Type::Null) {
@@ -154,6 +200,7 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
                           opts.pre.c_str(), tok_path.c_str());
         return;
     }
+    if (opts.sentencepiece_respell && !validate_spm_config(tj, *model, tok_path)) return;
     const Json *vocab_j = model->get("vocab"), *merges_j = model->get("merges"), *added_j = tj.get("added_tokens");
     if (!vocab_j || !vocab_j->is_object() || !merges_j || !merges_j->is_array() ||
         (added_j && added_j->type != Json::Type::Null && !added_j->is_array())) {
@@ -163,10 +210,7 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     int64_t max_id = -1;
     for (const auto& [_, vj] : vocab_j->members) {
         int64_t id = -1;
-        if (!nonneg_i64(&vj, id)) {
-            basalt::log::warn("basalt", "safetensors tokenizer: invalid vocab id in %s", tok_path.c_str());
-            return;
-        }
+        if (!nonneg_i64(&vj, id)) { basalt::log::warn("basalt", "safetensors tokenizer: invalid vocab id in %s", tok_path.c_str()); return; }
         if (id > max_id) max_id = id;
     }
     struct AddedEntry { int64_t id; std::string content; bool special; };
@@ -189,27 +233,37 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     const int64_t cfg_vocab = opts.unpadded_vocab_size > 0 ? opts.unpadded_vocab_size : (int64_t) dir.n_vocab();
     const int64_t n_vocab = cfg_vocab > 0 ? cfg_vocab : (max_id + 1);
     if (n_vocab <= 0 || n_vocab > kMaxVocabSize || max_id >= n_vocab) {
-        basalt::log::warn("basalt", "safetensors tokenizer: max id %lld outside n_vocab=%lld",
-                          (long long) max_id, (long long) n_vocab);
+        basalt::log::warn("basalt", "safetensors tokenizer: max id %lld outside n_vocab=%lld", (long long) max_id, (long long) n_vocab);
         return;
     }
     std::vector<std::string> tokens((size_t) n_vocab);
     std::vector<uint8_t> present((size_t) n_vocab, 0), is_added((size_t) n_vocab, 0);
     std::vector<int> types((size_t) n_vocab, 5);
-    for (const auto& [tok, vj] : vocab_j->members) {
-        const size_t id = (size_t) vj.u;
-        tokens[id] = tok;
-        present[id] = 1;
-        types[id] = 1;
+    std::unordered_map<std::string, std::string> spm_raw_of;
+    if (opts.sentencepiece_respell) {
+        const auto spell = build_byte_spelling();
+        std::vector<uint8_t> added_slot((size_t) n_vocab, 0);
+        for (const auto& a : added) added_slot[(size_t) a.id] = 1;
+        spm_raw_of.reserve(vocab_j->members.size());
+        for (const auto& [tok, vj] : vocab_j->members) {
+            const size_t id = (size_t) vj.u;
+            if (added_slot[id]) continue;
+            uint8_t bval = 0;
+            if (parse_byte_token(tok, bval)) { spm_raw_of.emplace(tok, spell[bval]); tokens[id] = tok; types[id] = 6; }
+            else { std::string sp = spell_spm_piece(tok, spell); spm_raw_of.emplace(tok, sp); tokens[id] = std::move(sp); types[id] = 1; }
+            present[id] = 1;
+        }
+    } else {
+        for (const auto& [tok, vj] : vocab_j->members) {
+            const size_t id = (size_t) vj.u;
+            tokens[id] = tok; present[id] = 1; types[id] = 1;
+        }
     }
     for (auto& a : added) {
         const size_t id = (size_t) a.id;
         const bool angle = opts.angle_pipe_specials && a.content.starts_with("<|") && a.content.ends_with("|>");
-        const bool ctrl = a.special || angle;
-        tokens[id] = std::move(a.content);
-        present[id] = 1;
-        is_added[id] = 1;
-        types[id] = ctrl ? 3 : 4;
+        tokens[id] = std::move(a.content); present[id] = 1; is_added[id] = 1;
+        types[id] = (a.special || angle) ? 3 : 4;
     }
     for (int64_t i = 0; i < n_vocab; ++i)
         if (!present[(size_t) i]) tokens[(size_t) i] = "[PAD" + std::to_string(i) + "]";
@@ -225,8 +279,7 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
         std::string dup = "[DUP" + std::to_string(loser) + "]";
         for (int k = 1; seen.find(dup) != seen.end(); ++k)
             dup = "[DUP" + std::to_string(loser) + "_" + std::to_string(k) + "]";
-        tokens[(size_t) loser] = dup;
-        types[(size_t) loser] = 5;
+        tokens[(size_t) loser] = dup; types[(size_t) loser] = 5;
         seen.emplace(std::move(dup), loser);
     }
 
@@ -235,14 +288,33 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     for (size_t i = 0; i < merges_j->items.size(); ++i) {
         const Json& m = merges_j->items[i];
         if (i) mj += '\n';
-        if (m.is_string() && m.s.find_first_of("\r\n") == std::string::npos) {
+        if (opts.sentencepiece_respell) {
+            std::string a, b;
+            if (m.is_string() && m.s.find_first_of("\r\n") == std::string::npos) {
+                const size_t sp = m.s.find(' ');
+                if (sp == std::string::npos || m.s.find(' ', sp + 1) != std::string::npos) {
+                    basalt::log::warn("basalt", "safetensors tokenizer: invalid sentencepiece merge in %s", tok_path.c_str());
+                    return;
+                }
+                a = m.s.substr(0, sp); b = m.s.substr(sp + 1);
+            } else if (m.is_array() && m.items.size() == 2 && m.items[0].is_string() && m.items[1].is_string()) {
+                a = m.items[0].s; b = m.items[1].s;
+            } else {
+                basalt::log::warn("basalt", "safetensors tokenizer: invalid merge entry in %s", tok_path.c_str());
+                return;
+            }
+            const auto ia = spm_raw_of.find(a), ib = spm_raw_of.find(b);
+            if (ia == spm_raw_of.end() || ib == spm_raw_of.end() || spm_raw_of.find(a + b) == spm_raw_of.end()) {
+                basalt::log::warn("basalt", "safetensors tokenizer: sentencepiece merge outside vocab in %s", tok_path.c_str());
+                return;
+            }
+            mj += ia->second; mj += ' '; mj += ib->second;
+        } else if (m.is_string() && m.s.find_first_of("\r\n") == std::string::npos) {
             mj += m.s;
         } else if (m.is_array() && m.items.size() == 2 && m.items[0].is_string() && m.items[1].is_string() &&
                    m.items[0].s.find_first_of(" \r\n") == std::string::npos &&
                    m.items[1].s.find_first_of(" \r\n") == std::string::npos) {
-            mj += m.items[0].s;
-            mj += ' ';
-            mj += m.items[1].s;
+            mj += m.items[0].s; mj += ' '; mj += m.items[1].s;
         } else {
             basalt::log::warn("basalt", "safetensors tokenizer: invalid merge entry in %s", tok_path.c_str());
             return;
@@ -250,24 +322,18 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     }
 
     std::string vocab_json, type_json;
-    vocab_json.reserve((size_t) n_vocab * 16);
-    vocab_json += '{';
-    type_json.reserve((size_t) n_vocab * 2 + 2);
-    type_json += '[';
+    vocab_json.reserve((size_t) n_vocab * 16); vocab_json += '{';
+    type_json.reserve((size_t) n_vocab * 2 + 2); type_json += '[';
     for (int64_t i = 0; i < n_vocab; ++i) {
         if (i) { vocab_json += ','; type_json += ','; }
         append_json_str(vocab_json, tokens[(size_t) i]);
-        vocab_json += ':';
-        vocab_json += std::to_string(i);
+        vocab_json += ':'; vocab_json += std::to_string(i);
         type_json += (char) ('0' + types[(size_t) i]);
     }
-    vocab_json += '}';
-    type_json += ']';
-
+    vocab_json += '}'; type_json += ']';
     std::string pre_json = "{\"pre\": ";
     append_json_str(pre_json, opts.pre.empty() ? std::string_view("default") : std::string_view(opts.pre));
     pre_json += '}';
-
     push_held(sections, model_path, "tokenizer/vocab.json", vocab_json);
     push_held(sections, model_path, "tokenizer/token_type.json", type_json);
     push_held(sections, model_path, "tokenizer/merges.txt", mj);

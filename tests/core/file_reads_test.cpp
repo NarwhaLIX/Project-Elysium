@@ -143,6 +143,56 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // Multi-blob concurrent RepackFn hook: disjoint per-batch repack_buf_, explicit Slice::raw_off,
+    // forced is_dn=false (GuReady never publishes before repack completes), and error string propagation.
+    struct TestRepackCtx { uint8_t xor_key = 0; bool fail = false; };
+    auto test_repack = [](const void* ctx, const uint8_t* raw, size_t n, uint8_t* dst, std::string& e) -> bool {
+        const auto* c = static_cast<const TestRepackCtx*>(ctx);
+        if (c->fail) { e = "repack-injected-failure"; return false; }
+        for (size_t i = 0; i < n; ++i) dst[i] = (uint8_t) (raw[i] ^ c->xor_key);
+        return true;
+    };
+    auto check_repack_batch = [&](FileReads& fr, const std::vector<uint8_t>& src) {
+        TestRepackCtx ctx[3]{{0x5Au, false}, {0xA5u, false}, {0x3Cu, false}};
+        const uint64_t o[3][3] = {{13, 8192, 4097}, {120000, 4096, 33333}, {500000, 77777, 16384}};
+        const uint64_t l[3][3] = {{511, 4096, 1025}, {2048, 333, 6000}, {1024, 5000, 777}};
+        std::vector<uint8_t> out[3]; FileReads::ReadState st[3]{};
+        std::vector<FileReads::Blob> bs(3);
+        for (int i = 0; i < 3; ++i) {
+            const uint64_t tot = l[i][0] + l[i][1] + l[i][2];
+            out[i].assign((size_t) tot, 0);
+            bs[i].dst = out[i].data(); bs[i].bytes = tot; bs[i].state = &st[i];
+            bs[i].n_slices = 3; bs[i].repack = test_repack; bs[i].repack_ctx = &ctx[i]; bs[i].raw_bytes = tot;
+            // Deliberately permute raw_off and mark is_dn=true so file_reads must force is_dn=false.
+            const uint64_t ro[3] = {l[i][2], l[i][2] + l[i][0], 0};
+            for (int s = 0; s < 3; ++s) bs[i].slices[s] = {0, o[i][s], l[i][s], nullptr, s == 2, ro[s]};
+        }
+        fr.start(bs);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(fr.wait_phase(st[i], FileReads::State::GuReady, err) == FileReads::State::Ready);
+            std::vector<uint8_t> exp(out[i].size());
+            const uint64_t ro[3] = {l[i][2], l[i][2] + l[i][0], 0};
+            for (int s = 0; s < 3; ++s)
+                for (uint64_t k = 0; k < l[i][s]; ++k) exp[(size_t) (ro[s] + k)] = (uint8_t) (src[(size_t) (o[i][s] + k)] ^ ctx[i].xor_key);
+            CHECK(out[i] == exp);
+        }
+        CHECK(fr.wait(err));
+        // Failing repack on blob 1 propagates err_msg_ through both wait_one and wait without poisoning siblings.
+        ctx[1].fail = true;
+        fr.start(bs);
+        CHECK(fr.wait_one(st[0], err));
+        CHECK(fr.wait_one(st[2], err));
+        std::string rerr;
+        CHECK(!fr.wait_one(st[1], rerr) && rerr.find("repack-injected-failure") != std::string::npos);
+        std::string werr;
+        CHECK(!fr.wait(werr) && werr.find("repack-injected-failure") != std::string::npos);
+        ctx[1].fail = false;
+        fr.start({bs[1]});
+        CHECK(fr.wait_one(st[1], err) && fr.wait(err));
+    };
+    check_repack_batch(areads, adata);
+    check_repack_batch(reads, data);
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

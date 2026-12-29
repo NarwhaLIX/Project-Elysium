@@ -5,6 +5,7 @@
 
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
+#include "models/gemma4/safetensors_load.hpp"
 
 #include "basalt/models/gemma4/context_refusal.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -199,8 +200,9 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
         lay.gelu = true;
         s.layers.push_back(lay);
     }
+    const bool is_st = pack_.file.source_kind() == core::ModelSourceKind::Safetensors;
     s.path = req.paths.front();
-    s.fd = fd_;
+    s.fd = is_st ? -1 : fd_;
     s.range = pack_.experts_range;
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
@@ -214,8 +216,9 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
+    s.safetensors_source = st_exp_.get();
     s.preload_mode = static_cast<uint8_t>(req.preload_mode);
-    s.supports_lazy_ram = (req.gpus.cards.size() <= 1);
+    s.supports_lazy_ram = is_st ? false : (req.gpus.cards.size() <= 1);
     s.lossy_cpu_act_quant = req.lossy_cpu_act_quant;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
         cudaSuccess) {
@@ -230,6 +233,12 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     res.homes = res.beside_homes = need;
     res.per_off = 2 * (uint64_t) room.slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
+    if (is_st && tier_->spill().experts > 0) {
+        err = "direct HF safetensors loading requires all non-VRAM experts to fit in host RAM (" +
+              std::to_string(tier_->spill().experts) +
+              " experts spilled to disk; free host RAM or convert to .basalt with tools/convert/convert.py)";
+        return false;
+    }
     stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
     return true;
 }
@@ -252,6 +261,11 @@ void* Gemma4Model::device_buf(uint64_t bytes) {
 }
 
 float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
+    if (st_batch_) {
+        float* p = nullptr;
+        return queue_st_small(*pack_.file.safetensors(), pack_.geo, name, floats, device_,
+                              [this](uint64_t b) { return device_buf(b); }, *st_batch_, p, err) ? p : nullptr;
+    }
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of the expected size" : " is missing");
@@ -274,6 +288,15 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
 
 bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
                       std::string& err, bool per_row, bool nvfp4) {
+    if (st_batch_) {
+        auto alloc = [this](uint64_t b) { return device_buf(b); };
+        const core::SafetensorsDir& dir = *pack_.file.safetensors();
+        if (per_row) return queue_st_head(dir, rows, K, device_, alloc, reads, *st_batch_, m, weight_bytes_, err);
+        const bool is_gu = name.ends_with(".ffn_gate") || name.ends_with(".ffn_up");
+        const bool is_dn = name.ends_with(".ffn_down");
+        const int64_t sr = is_gu ? pack_.geo.n_ff : rows, sk = is_dn ? pack_.geo.n_ff : K;
+        return queue_st_mat(dir, name, sr, sk, rows, K, nvfp4, device_, alloc, reads, *st_batch_, m, weight_bytes_, err);
+    }
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
@@ -328,9 +351,19 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return {model::Status::Error, "gemma4: cannot open " + path};
-    const int file = reads.file_fd(fd_);
+    const bool is_st = pack_.file.source_kind() == core::ModelSourceKind::Safetensors;
+    const core::SafetensorsDir* st_dir = pack_.file.safetensors();
+    int file = -1;
+    if (!is_st) {
+        fd_ = platform::open_fd_utf8(path);
+        if (fd_ < 0) return {model::Status::Error, "gemma4: cannot open " + path};
+        file = reads.file_fd(fd_);
+    } else if (!st_dir || (g.moe() && !open_st_gemma4_experts(*st_dir, g, st_exp_, err))) {
+        return {model::Status::Error, "gemma4: " + (err.empty() ? "missing safetensors directory" : err)};
+    }
+    core::SafetensorsLoadBatch st_batch("gemma4-dense");
+    struct BatchGuard { core::SafetensorsLoadBatch*& slot; ~BatchGuard() { slot = nullptr; } } batch_guard{st_batch_};
+    if (is_st) st_batch_ = &st_batch;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
@@ -349,7 +382,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             return fail(err);
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
+        if (is_st) {
+            if (!queue_st_embed(*st_dir, V, E, static_cast<uint8_t*>(it.dev), it.host, it.device, reads, err)) return fail(err);
+        } else reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
@@ -425,6 +460,11 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         w.blob_bytes = el.blob_bytes;
     }
 
+    if (is_st) {
+        st_batch.attach(reads);
+        st_batch_ = nullptr;
+    }
+
     // the assistant drafter, when the pack has one and the verify window drafts
     if (req.spec >= 2 && g.drafter.present) {
         const DrafterGeometry& dg = g.drafter;
@@ -471,6 +511,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // handle) comes out of the card's spare, which is there for the kernels' modules.
     uint64_t vision_room = 0, vision_modules = 0;
     if (req.vision) {
+        if (is_st) return fail("vision: --vision is not supported for direct HF safetensors checkpoints yet (convert with tools/convert/convert.py)");
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
         if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);

@@ -107,6 +107,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const Json* n = hf->get("vision_config")->get("default_output_length");
         g.image_cells = n && n->is_number() ? (int) n->num() : 0;
     }
+    const bool is_st = p.file.source_kind() == core::ModelSourceKind::Safetensors;
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
@@ -114,14 +115,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
         r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
-        std::string section = "gguf";
-        if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
-        const core::ModelFile::Section* sec = p.file.find(section);
-        if (!sec) {
-            err = path + ": tensor " + name + " names a missing section " + section;
-            return false;
+        if (is_st) {
+            r.offset = 0;
+        } else {
+            std::string section = "gguf";
+            if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+            const core::ModelFile::Section* sec = p.file.find(section);
+            if (!sec) {
+                err = path + ": tensor " + name + " names a missing section " + section;
+                return false;
+            }
+            r.offset = sec->offset + t.get("offset")->u64();
         }
-        r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
 

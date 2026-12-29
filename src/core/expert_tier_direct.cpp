@@ -136,12 +136,21 @@ FileReads::Blob ExpertTier::make_read_blob(int layer, int e, uint8_t* dst, FileR
         if (meta && ent) {
             b.bytes = meta->blob_bytes;
             b.n_slices = ent->n_slices;
+            const bool repacked = ent->kind == ExpertLayoutKind::Repacked;
+            if (repacked) {
+                b.repack = &repack_expert_blob_cb;
+                b.repack_ctx = &ent->repack;
+                b.raw_bytes = ent->raw_bytes;
+            }
             for (uint8_t si = 0; si < ent->n_slices && si < 6; ++si) {
                 const SliceSpec& sl = ent->slices[si];
-                const bool is_dn = (si == 0) || (ent->kind == ExpertLayoutKind::Nvfp4Split6 && si == 3);
-                b.slices[si] = {sl.shard_idx, sl.file_offset, sl.bytes, dst + sl.dst_offset, is_dn};
+                const bool is_dn = repacked ? false
+                                            : ((si == 0) || (ent->kind == ExpertLayoutKind::Nvfp4Split6 && si == 3));
+                b.slices[si] = {sl.shard_idx, sl.file_offset, sl.bytes,
+                                repacked ? nullptr : (dst + sl.dst_offset), is_dn,
+                                repacked ? sl.dst_offset : 0ull};
             }
-            if (ent->kind == ExpertLayoutKind::Nvfp4Split6) {
+            if (!repacked && ent->kind == ExpertLayoutKind::Nvfp4Split6) {
                 std::memcpy(dst + meta->tail_offset, ent->ws2, 16);
                 if (meta->blob_bytes > meta->tail_offset + 16)
                     std::memset(dst + meta->tail_offset + 16, 0, (size_t) (meta->blob_bytes - meta->tail_offset - 16));

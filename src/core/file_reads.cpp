@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace basalt::core {
 namespace {
@@ -17,19 +18,66 @@ constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr uint32_t kPrefillMaxPiece = 2u << 20;
 
 template<class Fn>
-void for_each_span(const FileReads::Blob& b, Fn&& fn) {
+void for_each_span(const FileReads::Blob& b, uint8_t* repack_base, Fn&& fn) {
+    const bool rep = b.repack != nullptr;
     if (b.n_slices > 0) {
         for (uint8_t s = 0; s < b.n_slices && s < 6; ++s)
-            if (b.slices[s].bytes > 0) fn(b.slices[s].file_idx, b.slices[s].off, b.slices[s].bytes, b.slices[s].dst, b.slices[s].is_dn);
+            if (b.slices[s].bytes > 0)
+                fn(b.slices[s].file_idx, b.slices[s].off, b.slices[s].bytes,
+                   rep ? (repack_base + b.slices[s].raw_off) : b.slices[s].dst,
+                   rep ? false : b.slices[s].is_dn);
         return;
     }
-    if (b.bytes == 0) return;
-    if (b.gu_bytes > 0 && b.gu_bytes < b.bytes) {
+    const uint64_t bytes = rep ? b.raw_bytes : b.bytes;
+    if (bytes == 0) return;
+    if (!rep && b.gu_bytes > 0 && b.gu_bytes < bytes) {
         fn(b.file_idx, b.off, b.gu_bytes, b.dst, false);
-        fn(b.file_idx, b.off + b.gu_bytes, b.bytes - b.gu_bytes, b.dst + b.gu_bytes, true);
+        fn(b.file_idx, b.off + b.gu_bytes, bytes - b.gu_bytes, b.dst + b.gu_bytes, true);
     } else {
-        fn(b.file_idx, b.off, b.bytes, b.dst, false);
+        fn(b.file_idx, b.off, bytes, rep ? repack_base : b.dst, false);
     }
+}
+
+bool prepare_repack_batch(const std::vector<FileReads::Blob>& blobs, std::vector<uint8_t>& repack_buf,
+                          std::vector<uint64_t>& raw_offs, std::vector<uint8_t>& valid, std::string& first_err) {
+    raw_offs.assign(blobs.size(), 0);
+    valid.assign(blobs.size(), 1);
+    uint64_t total_raw = 0;
+    bool all_ok = true;
+    auto bad = [&](size_t i, const char* msg) {
+        valid[i] = 0;
+        all_ok = false;
+        if (first_err.empty()) first_err = msg;
+    };
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const FileReads::Blob& b = blobs[i];
+        if (!b.repack) continue;
+        if (!b.dst) { bad(i, "repack blob has null destination"); continue; }
+        uint64_t sum = 0;
+        bool ok = true;
+        if (b.n_slices > 0) {
+            if (b.n_slices > 6) { bad(i, "repack blob has too many slices"); continue; }
+            for (uint8_t s = 0; s < b.n_slices; ++s) {
+                const FileReads::Slice& sl = b.slices[s];
+                if (sl.raw_off > b.raw_bytes || sl.bytes > b.raw_bytes - sl.raw_off || sl.bytes > b.raw_bytes - sum) {
+                    ok = false;
+                    break;
+                }
+                sum += sl.bytes;
+            }
+        } else {
+            sum = b.raw_bytes;
+        }
+        if (!ok || sum != b.raw_bytes) { bad(i, "repack slice byte sum does not match raw_bytes"); continue; }
+        if (b.raw_bytes > std::numeric_limits<size_t>::max() - (size_t) total_raw) {
+            bad(i, "repack scratch size overflow");
+            continue;
+        }
+        raw_offs[i] = total_raw;
+        total_raw += b.raw_bytes;
+    }
+    if (total_raw > 0) repack_buf.resize((size_t) total_raw);
+    return all_ok;
 }
 
 static void close_fd_list(std::vector<int>& fds) {
@@ -120,6 +168,7 @@ void FileReads::start(const std::vector<Blob>& blobs) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
+        err_msg_.clear();
         for (const Blob& blob : batch_)
             if (blob.state) blob.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
@@ -136,7 +185,8 @@ bool FileReads::wait(std::string& err) {
     started_ = false;
     if (ok_) return true;
     ok_ = true;
-    err = "cannot read an expert from the pack";
+    err = err_msg_.empty() ? "cannot read an expert from the pack" : err_msg_;
+    err_msg_.clear();
     return false;
 }
 
@@ -148,7 +198,7 @@ FileReads::State FileReads::wait_phase(const ReadState& state, State min_state, 
     });
     const State s = state.load(std::memory_order_acquire);
     if (s == State::Failed || (done_ && s < min_state)) {
-        err = "cannot read an expert from the pack";
+        err = err_msg_.empty() ? "cannot read an expert from the pack" : err_msg_;
         return State::Failed;
     }
     return s;
@@ -161,6 +211,22 @@ void FileReads::publish(const Blob& blob, State st) {
     if (!blob.state) return;
     { std::lock_guard<std::mutex> lock(mu_); blob.state->store(st, std::memory_order_release); }
     cv_.notify_all();
+}
+void FileReads::record_error(const std::string& msg) {
+    if (msg.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (err_msg_.empty()) err_msg_ = msg;
+}
+bool FileReads::finish_blob(const Blob& blob, bool read_ok, bool valid, uint64_t raw_off) {
+    bool ok = read_ok && valid;
+    if (ok && blob.repack != nullptr) {
+        std::string rerr;
+        const uint8_t* src = blob.raw_bytes > 0 ? (repack_buf_.data() + raw_off) : nullptr;
+        ok = blob.repack(blob.repack_ctx, src, (size_t) blob.raw_bytes, blob.dst, rerr);
+        if (!ok) record_error(rerr.empty() ? "expert repack failed" : rerr);
+    }
+    publish(blob, ok ? State::Ready : State::Failed);
+    return ok;
 }
 
 void FileReads::run() {
@@ -179,15 +245,23 @@ void FileReads::run() {
 }
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
+    std::vector<uint64_t> raw_offs;
+    std::vector<uint8_t> valid;
+    std::string prep_err;
+    bool ok = prepare_repack_batch(blobs, repack_buf_, raw_offs, valid, prep_err);
+    record_error(prep_err);
     std::vector<uint8_t> has_gu(blobs.size(), 0), has_dn(blobs.size(), 0), blob_ok(blobs.size(), 1);
     size_t n_causal = 0;
     for (size_t i = 0; i < blobs.size(); ++i) {
-        for_each_span(blobs[i], [&](int, uint64_t, uint64_t, uint8_t*, bool is_dn) { (is_dn ? has_dn : has_gu)[i] = 1; });
+        if (!valid[i]) { blob_ok[i] = 0; continue; }
+        uint8_t* rbase = blobs[i].repack && blobs[i].raw_bytes > 0 ? (repack_buf_.data() + raw_offs[i]) : nullptr;
+        for_each_span(blobs[i], rbase, [&](int, uint64_t, uint64_t, uint8_t*, bool is_dn) { (is_dn ? has_dn : has_gu)[i] = 1; });
         if (has_gu[i] && has_dn[i]) ++n_causal;
     }
-    bool ok = true;
     auto read_phase = [&](size_t i, bool want_dn) {
-        for_each_span(blobs[i], [&](int fidx, uint64_t off, uint64_t bytes, uint8_t* dst, bool is_dn) {
+        if (!valid[i]) return;
+        uint8_t* rbase = blobs[i].repack && blobs[i].raw_bytes > 0 ? (repack_buf_.data() + raw_offs[i]) : nullptr;
+        for_each_span(blobs[i], rbase, [&](int fidx, uint64_t off, uint64_t bytes, uint8_t* dst, bool is_dn) {
             if (is_dn != want_dn) return;
             const int fd = fd_for(fidx);
             const bool landed = fd >= 0 && platform::pread_all(fd, dst, bytes, off);
@@ -198,17 +272,20 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     for (size_t i = 0; i < blobs.size(); ++i) {
         read_phase(i, false);
         if (n_causal >= 2) {
-            if (!has_dn[i]) publish(blobs[i], blob_ok[i] ? State::Ready : State::Failed);
+            if (!has_dn[i]) ok = finish_blob(blobs[i], blob_ok[i] != 0, valid[i] != 0, raw_offs[i]) && ok;
             else if (has_gu[i] && blob_ok[i]) publish(blobs[i], State::GuReady);
         } else {
             if (has_gu[i] && has_dn[i] && blob_ok[i]) publish(blobs[i], State::GuReady);
             read_phase(i, true);
-            publish(blobs[i], blob_ok[i] ? State::Ready : State::Failed);
+            ok = finish_blob(blobs[i], blob_ok[i] != 0, valid[i] != 0, raw_offs[i]) && ok;
         }
     }
     if (n_causal >= 2)
         for (size_t i = 0; i < blobs.size(); ++i)
-            if (has_dn[i]) { read_phase(i, true); publish(blobs[i], blob_ok[i] ? State::Ready : State::Failed); }
+            if (has_dn[i]) {
+                read_phase(i, true);
+                ok = finish_blob(blobs[i], blob_ok[i] != 0, valid[i] != 0, raw_offs[i]) && ok;
+            }
     return ok;
 }
 
@@ -220,11 +297,22 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         size_t gu_pending = 0, dn_pending = 0;
         bool ok = true, gu_notified = false;
     };
+    std::vector<uint64_t> raw_offs;
+    std::vector<uint8_t> valid;
+    std::string prep_err;
+    bool ok = prepare_repack_batch(blobs, repack_buf_, raw_offs, valid, prep_err);
+    record_error(prep_err);
     std::vector<Progress> progress(blobs.size());
     std::vector<Piece> gu_pieces, dn_pieces;
     size_t n_causal = 0;
     for (size_t i = 0; i < blobs.size(); ++i) {
-        for_each_span(blobs[i], [&](int fidx, uint64_t off, uint64_t bytes, uint8_t* base_dst, bool is_dn) {
+        if (!valid[i]) {
+            progress[i].ok = false;
+            publish(blobs[i], State::Failed);
+            continue;
+        }
+        uint8_t* rbase = blobs[i].repack && blobs[i].raw_bytes > 0 ? (repack_buf_.data() + raw_offs[i]) : nullptr;
+        for_each_span(blobs[i], rbase, [&](int fidx, uint64_t off, uint64_t bytes, uint8_t* base_dst, bool is_dn) {
             const uint64_t end = off + bytes;
             const uint64_t start_at = off / kAlign * kAlign;
             const uint64_t end_at = (end + kAlign - 1) / kAlign * kAlign;
@@ -241,7 +329,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 else { gu_pieces.push_back(pc); ++progress[i].gu_pending; }
             }
         });
-        if (progress[i].gu_pending == 0 && progress[i].dn_pending == 0) publish(blobs[i], State::Ready);
+        if (progress[i].gu_pending == 0 && progress[i].dn_pending == 0)
+            ok = finish_blob(blobs[i], true, true, raw_offs[i]) && ok;
         else if (progress[i].gu_pending > 0 && progress[i].dn_pending > 0) ++n_causal;
     }
     pieces_.clear();
@@ -256,14 +345,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             while (di < dn_pieces.size() && dn_pieces[di].blob == i) pieces_.push_back(dn_pieces[di++]);
         }
     }
-    bool ok = true;
     const auto landed = [&](const Piece& p, bool success) {
         Progress& b = progress[p.blob];
         b.ok = b.ok && success;
         ok = ok && success;
         if (p.is_dn) --b.dn_pending; else --b.gu_pending;
         if (b.gu_pending == 0 && b.dn_pending == 0) {
-            publish(blobs[p.blob], b.ok ? State::Ready : State::Failed);
+            ok = finish_blob(blobs[p.blob], b.ok, valid[p.blob] != 0, raw_offs[p.blob]) && ok;
         } else if (b.gu_pending == 0 && b.dn_pending > 0 && b.ok && !b.gu_notified) {
             b.gu_notified = true;
             publish(blobs[p.blob], State::GuReady);

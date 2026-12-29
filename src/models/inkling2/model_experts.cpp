@@ -1,5 +1,6 @@
 // src/models/inkling2/model_experts.cpp - Inkling 2's expert loading, split and peer placement, and the copies the cards hold.
 #include "models/inkling2/model_internal.hpp"
+#include "models/inkling2/safetensors_load.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -181,24 +182,26 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
             }
             if (past) cudaMemset(w.experts + eb, 0, past);
-            if (w.expert_stride == el.blob_bytes) {
-                core::LoadItem it;
-                it.file = file;
-                it.off = pack_.experts_range.offset + el.offset;
-                it.bytes = eb;
-                it.dev = w.experts;
-                it.device = dev;
-                reads.add(it);
-            } else {
-                cudaMemset(w.experts, 0, eb);
-                for (int e = 0; e < g.n_expert; ++e) {
+            if (w.expert_stride != el.blob_bytes) cudaMemset(w.experts, 0, eb);
+            if (!st_exp_) {
+                if (w.expert_stride == el.blob_bytes) {
                     core::LoadItem it;
                     it.file = file;
-                    it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    it.bytes = el.blob_bytes;
-                    it.dev = w.experts + (uint64_t) e * w.expert_stride;
+                    it.off = pack_.experts_range.offset + el.offset;
+                    it.bytes = eb;
+                    it.dev = w.experts;
                     it.device = dev;
                     reads.add(it);
+                } else {
+                    for (int e = 0; e < g.n_expert; ++e) {
+                        core::LoadItem it;
+                        it.file = file;
+                        it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                        it.bytes = el.blob_bytes;
+                        it.dev = w.experts + (uint64_t) e * w.expert_stride;
+                        it.device = dev;
+                        reads.add(it);
+                    }
                 }
             }
             experts += eb;
@@ -231,23 +234,40 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             if (w.expert_stride != el.blob_bytes && r.own) cudaMemset(w.experts, 0, r.own);
             for (int e = 0; e < g.n_expert; ++e) {
                 const int s = slot[(size_t) e];
-                core::LoadItem it;
-                it.file = file;
-                it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                it.bytes = el.blob_bytes;
                 if (s < keep) {
-                    it.dev = w.experts + (uint64_t) s * w.expert_stride;
-                    it.device = device_;
-                    table[(size_t) e] = (unsigned long long) it.dev;
+                    uint8_t* dst = w.experts + (uint64_t) s * w.expert_stride;
+                    table[(size_t) e] = (unsigned long long) dst;
+                    if (!st_exp_) {
+                        core::LoadItem it;
+                        it.file = file;
+                        it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                        it.bytes = el.blob_bytes;
+                        it.dev = dst;
+                        it.device = device_;
+                        reads.add(it);
+                    }
                 } else if (peer_held(l, e)) {   // the second card's slot; the CPU's entry is 0 as for any expert off the card
-                    it.dev = peer_->slot_ptr(peer_slot_[(size_t) l * g.n_expert + e]);
-                    it.device = peer_->device();
                     table[(size_t) e] = 0;
+                    if (!st_exp_) {
+                        core::LoadItem it;
+                        it.file = file;
+                        it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                        it.bytes = el.blob_bytes;
+                        it.dev = peer_->slot_ptr(peer_slot_[(size_t) l * g.n_expert + e]);
+                        it.device = peer_->device();
+                        reads.add(it);
+                    }
                 } else {
-                    it.host = host + (uint64_t) (s - keep) * w.expert_stride;
                     table[(size_t) e] = 0;   // the CPU computes it (cpu_experts.hpp)
+                    if (!st_exp_) {
+                        core::LoadItem it;
+                        it.file = file;
+                        it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                        it.bytes = el.blob_bytes;
+                        it.host = host + (uint64_t) (s - keep) * w.expert_stride;
+                        reads.add(it);
+                    }
                 }
-                reads.add(it);
             }
             experts += (uint64_t) keep * w.expert_stride;
             std::vector<int32_t> by_slot = slot;   // a prompt chunk leaves the second card's experts out (-1)
@@ -265,6 +285,12 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         if (!(w.blob_table = reinterpret_cast<unsigned long long*>(device_buf(table.size() * 8))) ||
             basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
             return fail("out of device memory loading layer " + std::to_string(l) + "'s expert table");
+    }
+    if (st_exp_) {
+        std::string err;
+        if (!queue_st_inkling_experts(*st_exp_, g, layers_, spill_, peer_.get(), peer_slot_, spill_arena_,
+                                      [this](int l) { return card_device(card_of(l)); }, device_, reads, err))
+            return fail(err);
     }
     cudaSetDevice(device_);
     return {};

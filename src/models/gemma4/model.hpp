@@ -18,6 +18,11 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class SafetensorsExpertSource;
+class SafetensorsLoadBatch;
+}  // namespace basalt::core
+
 namespace basalt::models::gemma4 {
 
 constexpr int64_t kDefaultContext = 8192;
@@ -186,6 +191,8 @@ private:
     std::weak_ptr<void> shared_;
     std::unique_ptr<DrafterWeights> drafter_;
     mutable ImageEncoder vis_;   // [vision]
+    std::unique_ptr<core::SafetensorsExpertSource> st_exp_;
+    core::SafetensorsLoadBatch* st_batch_ = nullptr;
 };
 
 /// A session over `model`; null with `err` set.

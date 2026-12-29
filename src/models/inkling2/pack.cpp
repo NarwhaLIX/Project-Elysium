@@ -121,6 +121,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         df.rms_eps = f("dflash2.attention.layer_norm_rms_epsilon", 1e-6);
     }
 
+    const bool is_st = p.file.source_kind() == core::ModelSourceKind::Safetensors;
     p.vision = p.file.range("vision/mmproj");
     for (const auto& [name, t] : tj->members) {
         if (!t.is_object()) {
@@ -133,19 +134,23 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (const Json* sh = t.get("shape"); sh && sh->is_array())
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
         r.bytes = (uint64_t) num_or(t.get("bytes"), 0);
-        std::string section = "gguf";
-        if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
-        const core::ModelFile::Section* sec = p.file.find(section);
-        if (!sec) {
-            err = path + ": tensor " + name + " names a missing section " + section;
-            return false;
+        if (is_st) {
+            r.offset = 0;
+        } else {
+            std::string section = "gguf";
+            if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+            const core::ModelFile::Section* sec = p.file.find(section);
+            if (!sec) {
+                err = path + ": tensor " + name + " names a missing section " + section;
+                return false;
+            }
+            const Json* off = t.get("offset");
+            if (!off || off->type != Json::Type::Int || off->neg) {
+                err = path + ": tensor " + name + " has no valid offset";
+                return false;
+            }
+            r.offset = sec->offset + off->u64();
         }
-        const Json* off = t.get("offset");
-        if (!off || off->type != Json::Type::Int || off->neg) {
-            err = path + ": tensor " + name + " has no valid offset";
-            return false;
-        }
-        r.offset = sec->offset + off->u64();
         p.tensors.emplace(name, std::move(r));
     }
 

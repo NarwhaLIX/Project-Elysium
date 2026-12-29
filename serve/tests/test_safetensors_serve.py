@@ -12,7 +12,9 @@ from unittest import mock
 
 from serve.engine import modelfile
 from serve.models import dialect_for
+from serve.models.gemma4 import Gemma4
 from serve.models.hf_layouts import MUSEGLIMMER_SPLIT
+from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.server import tokenizer_of
@@ -320,6 +322,114 @@ class SafetensorsServeTests(unittest.TestCase):
         probs2 = model_file_problems([self._setting(mg_fake)])
         self.assertEqual(len(probs2), 1)
         self.assertIn("convert.py", probs2[0])
+
+    def test_inkling2_direct_hf_and_rejections(self):
+        ik_tok = _make_tokenizer_json(ignore_merges=True)
+        ik_tok["pre_tokenizer"] = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": MUSEGLIMMER_SPLIT}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        }
+        ik_cfg = {
+            "model_type": "inkling2_loop",
+            "text_config": {"model_type": "inkling2_loop_text", "num_hidden_layers": 1, "vocab_size": 300, "unpadded_vocab_size": 286},
+        }
+        ik_ok = _write_hf_dir(self.dir / "ik_ok", config=ik_cfg, tokenizer=ik_tok, chat_template_file="{{ messages }}")
+        (ik_ok / "hf_quant_config.json").write_text(json.dumps({
+            "model": {"parameter_groups": [{
+                "weight_transform": "nvfp4_nearest", "weight_scale_format": "amax_denominator",
+                "tensors": ["model.llm.layers.0.mlp.experts.w13_weight", "model.llm.layers.0.mlp.experts.w2_weight"],
+            }]}
+        }), encoding="utf-8")
+        self.assertEqual(model_file_problems([self._setting(ik_ok)]), [])
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(ik_ok)), str(self.engine_bin))
+        self.assertEqual(cfg["arch"], "inkling2")
+        self.assertEqual(cfg["tokenizer"]["tokenizer.json"], b'{"pre": "inkling2"}')
+        self.assertEqual(len(json.loads(cfg["tokenizer"]["vocab.json"])), 286)
+        self.assertIs(type(dialect_for(cfg["arch"], "{{ messages }}", cfg["chat_protocol"])), Inkling2)
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            modelfile.model_config(modelfile.ModelSpec(str(ik_ok), vision=True), str(self.engine_bin))
+
+        ik_no_q = _write_hf_dir(self.dir / "ik_no_q", config=ik_cfg, tokenizer=ik_tok)
+        self.assertIn("hf_quant_config.json", model_file_problems([self._setting(ik_no_q)])[0])
+
+    def test_gemma4_option_c_sentencepiece_and_rejections(self):
+        import struct
+
+        def pack_shard(hdr: dict) -> bytes:
+            hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            return struct.pack("<Q", len(hb)) + hb + b"\x00" * 8
+
+        sp_vocab = {f"<0x{b:02X}>": b for b in range(256)}
+        sp_vocab.update({"\u2581": 256, "\u2581h": 257, "i": 258, "\u2581hi": 259, "\u2581w": 260,
+                         "o": 261, "r": 262, "l": 263, "d": 264, "h": 265, "\u00e9": 266})
+        sp_tok = {
+            "version": "1.0",
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+            "added_tokens": [
+                {"id": 280, "content": "<eos>", "special": True},
+                {"id": 281, "content": "<turn|>", "special": True},
+                {"id": 282, "content": '<|"|>', "special": False},
+                {"id": 283, "content": "<|tool_call>", "special": False},
+                {"id": 284, "content": "<|image|>", "special": False},
+                {"id": 285, "content": "<|video|>", "special": False},
+            ],
+            "model": {"type": "BPE", "byte_fallback": True, "vocab": sp_vocab, "merges": [["\u2581", "h"], ["\u2581h", "i"]]},
+        }
+        # MoE Option-C fixture (FP8 attn/MLP + 3D NVFP4 experts)
+        p = "model.language_model."
+        hdr = {f"{p}embed_tokens.weight": {"dtype": "BF16", "shape": [32, 128], "data_offsets": [0, 8]}}
+        for nm in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                   "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+            hdr[f"{p}layers.0.{nm}.weight"] = {"dtype": "F8_E4M3", "shape": [128, 128], "data_offsets": [0, 8]}
+            hdr[f"{p}layers.0.{nm}.weight_scale"] = {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}
+        hdr[f"{p}layers.0.experts.gate_up_proj"] = {"dtype": "U8", "shape": [2, 128, 64], "data_offsets": [0, 8]}
+        hdr[f"{p}layers.0.experts.gate_up_proj_scale"] = {"dtype": "F8_E4M3", "shape": [2, 128, 8], "data_offsets": [0, 8]}
+        hdr[f"{p}layers.0.experts.gate_up_proj_scale_2"] = {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}
+        hdr[f"{p}layers.0.experts.down_proj"] = {"dtype": "U8", "shape": [2, 128, 32], "data_offsets": [0, 8]}
+        hdr[f"{p}layers.0.experts.down_proj_scale"] = {"dtype": "F8_E4M3", "shape": [2, 128, 4], "data_offsets": [0, 8]}
+        hdr[f"{p}layers.0.experts.down_proj_scale_2"] = {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}
+        hdr[f"{p}layers.0.router.per_expert_scale"] = {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}
+
+        g4_moe_cfg = {
+            "model_type": "gemma4_unified",
+            "text_config": {"model_type": "gemma4_unified_text", "vocab_size": 300, "enable_moe_block": True,
+                            "tie_word_embeddings": True},
+        }
+        g4_ok = _write_hf_dir(self.dir / "g4_ok", config=g4_moe_cfg, tokenizer=sp_tok, shard=False,
+                              chat_template_file="{{ messages }}")
+        (g4_ok / "model-00001-of-00001.safetensors").write_bytes(pack_shard(hdr))
+        self.assertEqual(model_file_problems([self._setting(g4_ok)]), [])
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(g4_ok)), str(self.engine_bin))
+        self.assertEqual(cfg["arch"], "gemma4")
+        self.assertEqual(cfg["tokenizer"]["tokenizer.json"], b'{"pre": "gemma4"}')
+        self.assertIs(type(dialect_for(cfg["arch"], "{{ messages }}", cfg["chat_protocol"])), Gemma4)
+        types = json.loads(cfg["tokenizer"]["token_type.json"].decode("utf-8"))
+        self.assertEqual(types[0x0A], 6)
+        self.assertEqual(types[280], 3)
+        self.assertEqual(types[281], 3)
+        for tid in (282, 283, 284, 285):
+            self.assertEqual(types[tid], 4)
+        tok = tokenizer_of(cfg["tokenizer"])
+        ids = tok.encode('<turn|> hi\n\u00e9<|"|><eos>', parse_special=True)
+        self.assertEqual(ids[0], 281)
+        self.assertIn(259, ids)   # merged " hi"
+        self.assertIn(0x0A, ids)  # <0x0A> byte token
+        self.assertIn(282, ids)   # non-special <|"|> preserved
+        self.assertEqual(ids[-1], 280)
+        self.assertEqual(tok.decode(ids), '<turn|> hi\n\u00e9<|"|><eos>')
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            modelfile.model_config(modelfile.ModelSpec(str(g4_ok), vision="dynamic"), str(self.engine_bin))
+
+        # Raw BF16 gemma4 rejected at both start_checks and model_config
+        bf_hdr = {f"{p}layers.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [128, 128], "data_offsets": [0, 8]}}
+        g4_bf = _write_hf_dir(self.dir / "g4_bf", config=g4_moe_cfg, tokenizer=sp_tok, shard=False)
+        (g4_bf / "model-00001-of-00001.safetensors").write_bytes(pack_shard(bf_hdr))
+        self.assertIn("convert.py", model_file_problems([self._setting(g4_bf)])[0])
+        with self.assertRaisesRegex(ValueError, r"convert\.py"):
+            modelfile.model_config(modelfile.ModelSpec(str(g4_bf)), str(self.engine_bin))
 
 
 if __name__ == "__main__":
