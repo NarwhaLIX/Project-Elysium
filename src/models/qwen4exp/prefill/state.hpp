@@ -196,6 +196,7 @@ struct Prefill::Impl {
     // int8 and FP4 activation scales of a product whose input rows are split come from the full row's amax, exchanged
     // through tp_amax (3 T K + 4 floats); tp_comb: the MoE half's combine, left to the all-reduce's per-slice producer
     const kernels::TpSync* tp_sync = nullptr;
+    bool lossy_fp4_prefill = false;
     float* tp_bo32 = nullptr;
     float* tp_amax = nullptr;
     struct TpComb {

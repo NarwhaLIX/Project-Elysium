@@ -14,19 +14,55 @@
 namespace basalt::prefill {
 using namespace detail;
 
+namespace {
+
+bool ozaki_type40_enabled(bool lossy, const kernels::TpSync* tp_sync) {
+    return !lossy && tp_sync == nullptr && ((N | FF) & 127) == 0 && (((size_t) FF / 64u) * 36u) % 8u == 0u;
+}
+
+void run_ozaki_type40_batch(const uint8_t* const* blob_ptrs, int n, const int32_t* bounds, int32_t* blk_off,
+                            unsigned long long* blobs, const int32_t* ids, const void* a4x, int64_t a4x_rows,
+                            uint16_t* h_bf16, void* a4h, int64_t a4h_rows, int64_t max_rows, const int32_t* q_begin,
+                            const int32_t* q_end, size_t down_off, size_t tail_off, float* dm_f32, uint16_t* dm_bf16,
+                            bool small_m, cudaStream_t cs) {
+    fp4::OzakiBlobTable bt;
+    bt.n = n;
+    for (int i = 0; i < n; ++i) bt.blob[i] = blob_ptrs[i];
+    fp4::ozaki_write_blobs(bt, blobs, cs);
+    fp4::ozaki_plan_blocks(bounds, n, blk_off, small_m, cs);
+    fp4::OzakiMoeArgs gu{};
+    gu.blobs = blobs; gu.bounds = bounds; gu.blk_off = blk_off; gu.ids = ids;
+    gu.n_experts = n; gu.hidden = (int) N; gu.ff = (int) FF;
+    gu.blocks = fp4::ozaki_max_blocks(max_rows, n, small_m);
+    gu.w_rows = 2 * FF; gu.w_cols = N; gu.a4 = a4x; gu.a4_rows = a4x_rows;
+    gu.dst_bf16 = h_bf16; gu.ld_dst = FF; gu.tail_off = tail_off;
+    gu.swiglu = true; gu.small_m = small_m;
+    fp4::ozaki_moe_type40(gu, cs);
+    fp4::ozaki_quantize_type40_bf16(h_bf16, nullptr, max_rows, FF, FF, a4h, cs, nullptr, q_begin, q_end, a4h_rows);
+    fp4::OzakiMoeArgs dn = gu;
+    dn.swiglu = false; dn.ids = nullptr; dn.w_off = down_off; dn.w_rows = N; dn.w_cols = FF;
+    dn.a4 = a4h; dn.a4_rows = a4h_rows; dn.dst_f32 = dm_f32; dn.dst_bf16 = dm_bf16; dn.ld_dst = N;
+    fp4::ozaki_moe_type40(dn, cs);
+}
+
+}  // namespace
+
 bool Prefill::Run::Chunk::Experts::fp4_fused() {
+    const bool ozaki_ok = ozaki_type40_enabled(m.lossy_fp4_prefill, m.tp_sync);
     if (static bool said = false; !said) {
         said = true;
-        basalt::log::info("basalt", "prompt experts on the fused flat NVFP4 kernels (GPU-grouped)");
+        basalt::log::info("basalt", ozaki_ok ? "prompt experts on lossless Ozaki-S3 Type-40 NVFP4 kernels (GPU-grouped)"
+                                             : "prompt experts on the fused flat NVFP4 kernels (GPU-grouped)");
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+    if (ozaki_ok) fp4::ozaki_quantize_type40_f32(m.mixed32(T, m.cs), nullptr, T, N, N, fp.a4x, m.cs);
+    else if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
     else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
-    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
+    if (!ozaki_ok) fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
     // the TMA down product leaves BF16 slot rows in Dm's region
     const bool tma = fp4::tma_fits((int) N, (int) FF);
     const auto& f = lay.fmt[(size_t) l];
@@ -89,7 +125,14 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         core::progress_beat();
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
         if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
-        fp4::run_batch(b, m.cs);
+        if (ozaki_ok) {
+            run_ozaki_type40_batch(b.blob, b.n, off_dev + e0, fp.blk_off, fp.blobs, m.src_dev, fp.a4x, T,
+                                   reinterpret_cast<uint16_t*>(m.H), fp.a4h, T * K, T * K, off_dev + e0,
+                                   off_dev + e0 + b.n, f.down_off, f.bytes - f.tail, tma ? nullptr : m.Dm,
+                                   tma ? reinterpret_cast<uint16_t*>(m.Dm) : nullptr, T * K <= (int64_t) E * 5, m.cs);
+        } else {
+            fp4::run_batch(b, m.cs);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             if (!chunk.record_used(rel, m.cs)) return false;
@@ -114,20 +157,38 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     if (fp4_n == 0) return true;
     if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
-    // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
-    // layer's Dm and row -> token table the absolute ones
-    fp4::Group fg;
-    fg.n = fp4_n;
-    for (int i = 0; i < fp4_n; ++i) fg.blob[i] = fp4_blob[i];
-    fg.bounds_host = m.bounds_host.data() + fp4_j0;
-    fg.bounds_dev = m.bounds_dev + fp4_j0;
-    fg.ids = m.src_dev; fg.a4x = fp.a4x; fg.gsx = fp.gsx; fg.tokens = T;
-    fg.down_off = lay.fmt[(size_t) l].down_off;
-    fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
-    fg.h = m.H; fg.dm = m.Dm;
-    fg.n_embd = (int) N; fg.ff = (int) FF;
-    fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
-    fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    const auto& f = lay.fmt[(size_t) l];
+    if (ozaki_type40_enabled(m.lossy_fp4_prefill, m.tp_sync)) {
+        const int64_t row_cap = (int64_t) group_rows_cap((size_t) m.T);
+        const int32_t* bh = m.bounds_host.data() + fp4_j0;
+        for (int i0 = 0; i0 < fp4_n;) {
+            int n = 1;
+            int64_t nr = bh[i0 + 1] - bh[i0];
+            while (i0 + n < fp4_n && nr + (bh[i0 + n + 1] - bh[i0 + n]) <= row_cap) { nr += bh[i0 + n + 1] - bh[i0 + n]; ++n; }
+            const int64_t r0 = bh[i0];
+            if (nr > 0) {
+                fp4::rebase(m.bounds_dev + fp4_j0 + i0, n, fp.rel, m.cs);
+                run_ozaki_type40_batch(fp4_blob + i0, n, fp.rel, fp.blk_off, fp.blobs, m.src_dev + r0, fp.a4x, T,
+                                       reinterpret_cast<uint16_t*>(m.H), fp.a4h, nr, nr, nullptr, nullptr,
+                                       f.down_off, f.bytes - f.tail, m.Dm + r0 * N, nullptr, nr <= (int64_t) n * 5, m.cs);
+            }
+            i0 += n;
+        }
+    } else {
+        // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
+        // layer's Dm and row -> token table the absolute ones
+        fp4::Group fg;
+        fg.n = fp4_n;
+        for (int i = 0; i < fp4_n; ++i) fg.blob[i] = fp4_blob[i];
+        fg.bounds_host = m.bounds_host.data() + fp4_j0;
+        fg.bounds_dev = m.bounds_dev + fp4_j0;
+        fg.ids = m.src_dev; fg.a4x = fp.a4x; fg.gsx = fp.gsx; fg.tokens = T;
+        fg.down_off = f.down_off; fg.tail_off = f.bytes - f.tail;
+        fg.h = m.H; fg.dm = m.Dm;
+        fg.n_embd = (int) N; fg.ff = (int) FF;
+        fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
+        fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    }
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel_slot, m.cs)) return false;

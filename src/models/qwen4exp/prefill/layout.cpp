@@ -239,11 +239,20 @@ bool fp4_pack() {
     return any;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
-    return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
+    const size_t s1 = al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
+    return std::max(s1, al256(fp4::ozaki_a4_bytes((int64_t) tokens, N)));
+}
+size_t fp4_h_plane_bytes(size_t rows) {
+    return al256(std::max(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP), fp4::ozaki_a4_bytes((int64_t) rows, FF)));
+}
+size_t fp4_fused_h_plane_bytes(size_t T, int64_t n_expert) {
+    return al256(std::max(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert),
+                          fp4::ozaki_a4_bytes((int64_t) (T * K), FF)));
 }
 size_t fp4_h_bytes(size_t rows) {
-    return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
-           al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    return fp4_h_plane_bytes(rows) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
+           al256((size_t) 2 * (MMQ_GROUP + 1) * 4) + al256((size_t) MMQ_GROUP * sizeof(unsigned long long)) +
+           al256((size_t) (MMQ_GROUP + 1) * sizeof(int32_t));
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
@@ -291,8 +300,9 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
-        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
-                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
+        const size_t hq_fused = fp4_fused_h_plane_bytes(T, n_expert) +
+                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float)) +
+                                al256((size_t) fp4::kMaxBatch * sizeof(unsigned long long));
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
@@ -305,10 +315,11 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         return {gr * 2 * FF, gr * FF, xq, hq};
     }
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
+    size_t xq = std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N));
+    size_t hq = mmq::q8_bytes((int64_t) (ts * K), FF);
+    if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T, n_expert)); hq = std::max(hq, fp4_h_bytes(group_rows_cap(T))); }
     return {std::max(ts * K * 2 * FF, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
-            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
-            mmq::q8_bytes((int64_t) (ts * K), FF)};
+            std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4), xq, hq};
 }
 // The MXFP8 path's share of the buffers (Mx8Ptrs): bytes of Xq and Hq, floats of GU and H.
 MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
@@ -344,9 +355,15 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
     const size_t hrows = group_rows_cap((size_t) T);
-    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, FF, MMQ_GROUP)));
-    p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
+    uint8_t* cur = h + fp4_h_plane_bytes(hrows);
+    p.gsh = (float*) cur;
+    cur += al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4);
+    p.toh = (int32_t*) cur;
     p.rel = p.toh + (MMQ_GROUP + 1);
+    cur += al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    p.blobs = (unsigned long long*) cur;
+    cur += al256((size_t) MMQ_GROUP * sizeof(unsigned long long));
+    p.blk_off = (int32_t*) cur;
     return p;
 }
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert) {
@@ -356,7 +373,10 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, FF, (int) n_expert)));
+    uint8_t* cur = h + fp4_fused_h_plane_bytes((size_t) T, n_expert);
+    p.gsh = (float*) cur;
+    cur += al256(fp4::scale_count(T * K, (int) n_expert) * sizeof(float));
+    p.blobs = (unsigned long long*) cur;
     p.grp = gu;
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
@@ -674,7 +694,28 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them
     const size_t T = (size_t) chunk;
+    const bool fz = fused_layout(T, m.src != nullptr);
     const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
+    if (ok && (mmq_plan().any || mmq_plan().mx8_any) && fp4_pack()) {
+        const MoeBufs mb = moe_bufs(T, g.n_expert, fz, fp4_fz);
+        const uint64_t moe_bytes = moe_set_bytes(T, g.n_expert, fz, fp4_fz);
+        const uintptr_t xq_end = (uintptr_t) m.Xq + mb.xq;
+        const uintptr_t hq_end = (uintptr_t) m.Hq + mb.hq;
+        const uintptr_t moe_end = (uintptr_t) m.region + (size_t) moe_bytes;
+        if (hq_end > moe_end || moe_end > (uintptr_t) m.region + (size_t) m.region_bytes) ok = false;
+        const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, (int64_t) T, g.n_expert);
+        const size_t hrows = group_rows_cap(T);
+        if ((uintptr_t) fp.a4x + fp4::ozaki_a4_bytes((int64_t) T, N) > xq_end) ok = false;
+        if ((uintptr_t) fp.gsx + T * sizeof(float) > xq_end) ok = false;
+        if ((uintptr_t) fp.a4h + fp4::ozaki_a4_bytes((int64_t) hrows, FF) > (uintptr_t) fp.gsh) ok = false;
+        if ((uintptr_t) (fp.blk_off + (MMQ_GROUP + 1)) > hq_end) ok = false;
+        if (fp4_fz) {
+            const Fp4FusedPtrs ffp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, (int64_t) T, g.n_expert);
+            if ((uintptr_t) ffp.a4x + fp4::ozaki_a4_bytes((int64_t) T, N) > xq_end) ok = false;
+            if ((uintptr_t) ffp.a4h + fp4::ozaki_a4_bytes((int64_t) (T * K), FF) > (uintptr_t) ffp.gsh) ok = false;
+            if ((uintptr_t) (ffp.blobs + fp4::kMaxBatch) > hq_end) ok = false;
+        }
+    }
     const auto span = [](const void* p, size_t bytes) {
         return std::pair<uintptr_t, uintptr_t>{(uintptr_t) p, (uintptr_t) p + (p != nullptr ? bytes : 0)};
     };

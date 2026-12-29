@@ -131,6 +131,8 @@ public:
 
     /// Tensor mode: this rank's half of every layer, its FP32 partials summed with the other rank's over `sync`.
     void set_tp(const kernels::TpSync* sync);
+    /// Opt-in lossy S=1 FP4 prefill activation quantization (default false: lossless Ozaki-S3 on aligned 1-GPU).
+    void set_lossy_fp4_prefill(bool on);
     /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
     void set_tp_ple_share(TpPleShare* share);
 

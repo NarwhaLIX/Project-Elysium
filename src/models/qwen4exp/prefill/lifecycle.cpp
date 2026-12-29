@@ -85,6 +85,10 @@ void Prefill::set_tp(const kernels::TpSync* sync) {
     impl_->tp_sync = sync;
 }
 
+void Prefill::set_lossy_fp4_prefill(bool on) {
+    impl_->lossy_fp4_prefill = on;
+}
+
 void Prefill::set_tp_ple_share(TpPleShare* share) {
     impl_->tp_ple = share;
 }

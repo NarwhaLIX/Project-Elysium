@@ -175,6 +175,7 @@ void run_batches_tp(const Batch* bs, int nb, const TpAmax& h, void* stream);
 struct OzakiMoeArgs {
     const uint8_t* base = nullptr; size_t stride = 0;
     const unsigned long long* blobs = nullptr;
+    size_t w_off = 0, tail_off = 0;
     const int32_t *bounds = nullptr, *blk_off = nullptr, *ids = nullptr, *dst_ids = nullptr;
     const void* a4 = nullptr;
     int64_t a4_rows = 0, w_rows = 0, w_cols = 0, ld_dst = 0, blocks = 0;
@@ -183,13 +184,25 @@ struct OzakiMoeArgs {
     float gate_softcap = 0.0f, up_softcap = 0.0f, swiglu_limit = 0.0f;
     bool swiglu = false, gelu = false, small_m = false;
 };
+struct OzakiBlobTable {
+    int n = 0;
+    const uint8_t* blob[kMaxBatch] = {};
+};
 size_t ozaki_a4_bytes(int64_t rows, int64_t cols);
 int64_t ozaki_max_blocks(int64_t total_rows, int n_experts, bool small_m = false);
 void ozaki_plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, bool small_m, void* stream);
+void ozaki_write_blobs(const OzakiBlobTable& t, unsigned long long* dst, void* stream);
 void ozaki_quantize_bf16(const uint16_t* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* a4, void* stream, uint8_t* uf = nullptr);
 void ozaki_quantize_f32(const float* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* a4, void* stream, uint8_t* uf = nullptr);
+void ozaki_quantize_type40_bf16(const uint16_t* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* a4,
+                                void* stream, uint8_t* uf = nullptr, const int32_t* row_begin = nullptr,
+                                const int32_t* row_end = nullptr, int64_t a4_rows = 0);
+void ozaki_quantize_type40_f32(const float* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* a4,
+                               void* stream, uint8_t* uf = nullptr, const int32_t* row_begin = nullptr,
+                               const int32_t* row_end = nullptr, int64_t a4_rows = 0);
 void ozaki_dense_gemm(const uint8_t* w_codes, const uint8_t* w_scales, float w_ws2, const void* a4, int64_t M, int64_t N, int64_t K, float* dst_f32, uint16_t* dst_bf16, int64_t ld_dst, void* stream);
 void ozaki_moe_split(const OzakiMoeArgs& m, void* stream);
+void ozaki_moe_type40(const OzakiMoeArgs& m, void* stream);
 void ozaki_warm();
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).

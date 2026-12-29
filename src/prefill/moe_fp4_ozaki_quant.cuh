@@ -88,14 +88,22 @@ __device__ __forceinline__ void load_x16(const float* p, float (&v)[16]) {
     }
 }
 
-// Adjacent (2j, 2j+1) E2M1 block packing (matches HF ModelOpt & native m16n8k64 layout).
-__device__ __forceinline__ void e2m1_block_adj(const float* x, float inv, uint32_t* w) {
+__device__ __forceinline__ float safe_rcp(float v) {
+    const float r = v > 0.0f ? 1.0f / v : 0.0f;
+    return isfinite(r) ? r : 0.0f;
+}
+
+// E2M1 block packing: adjacent (2j, 2j+1) when SPLIT_HALF=false (Type-47), split-half (j, j+8) when SPLIT_HALF=true (Type-40).
+template <bool SPLIT_HALF = false>
+__device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* w) {
     w[0] = w[1] = 0u;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+        const float x0 = SPLIT_HALF ? x[j] : x[2 * j];
+        const float x1 = SPLIT_HALF ? x[j + 8] : x[2 * j + 1];
         uint16_t c;
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-            : "=h"(c) : "f"(x[2 * j] * inv), "f"(x[2 * j + 1] * inv));
+            : "=h"(c) : "f"(x0 * inv), "f"(x1 * inv));
         w[j >> 2] |= (uint32_t) (c & 0xFFu) << (8 * (j & 3));
     }
 }
@@ -110,37 +118,48 @@ __device__ __forceinline__ uint32_t e2m1_byte_to_bf16x2(uint32_t byte) {
     return bf2 | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
 #endif
 }
-__device__ __forceinline__ float e2m1_residual_adj(float* x, const uint32_t* w, float sd_g) {
+template <bool SPLIT_HALF = false>
+__device__ __forceinline__ float e2m1_residual(float* x, const uint32_t* w, float sd_g) {
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+        const int i0 = SPLIT_HALF ? j : (2 * j);
+        const int i1 = SPLIT_HALF ? (j + 8) : (2 * j + 1);
         const uint32_t bf2 = e2m1_byte_to_bf16x2((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
-        x[2 * j] -= __uint_as_float(bf2 << 16) * sd_g;
-        x[2 * j + 1] -= __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
-        m = fmaxf(m, fmaxf(fabsf(x[2 * j]), fabsf(x[2 * j + 1])));
+        x[i0] -= __uint_as_float(bf2 << 16) * sd_g;
+        x[i1] -= __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
+        m = fmaxf(m, fmaxf(fabsf(x[i0]), fabsf(x[i1])));
     }
     return m;
 }
-__device__ __forceinline__ float e2m1_block_lse_adj(const float* x, uint8_t sb0, float g, uint8_t& best_sb, uint32_t (&best_w)[2]) {
+template <bool SPLIT_HALF = false>
+__device__ __forceinline__ float e2m1_block_lse(const float* x, uint8_t sb0, float g, uint8_t& best_sb, uint32_t (&best_w)[2]) {
     constexpr int kOffs[4] = {-1, 0, 2, 4};
     float best_e = 0.0f; bool have = false; best_sb = sb0; best_w[0] = best_w[1] = 0u;
 #pragma unroll
     for (int ci = 0; ci < 4; ++ci) {
         const int cand = (int) sb0 + kOffs[ci];
         if (cand < 0 || cand > 126) continue;
-        const float sd_g = ue4m3_to_f32((uint8_t) cand) * g, inv_s = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
-        uint32_t w[2]; e2m1_block_adj(x, inv_s, w);
+        const float sd_g = ue4m3_to_f32((uint8_t) cand) * g, inv_s = safe_rcp(sd_g);
+        uint32_t w[2]; e2m1_block<SPLIT_HALF>(x, inv_s, w);
         float e = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
+            const int i0 = SPLIT_HALF ? j : (2 * j);
+            const int i1 = SPLIT_HALF ? (j + 8) : (2 * j + 1);
             const uint32_t bf2 = e2m1_byte_to_bf16x2((w[j >> 2] >> (8 * (j & 3))) & 0xFFu);
-            const float d0 = x[2 * j] - __uint_as_float(bf2 << 16) * sd_g;
-            const float d1 = x[2 * j + 1] - __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
+            const float d0 = x[i0] - __uint_as_float(bf2 << 16) * sd_g;
+            const float d1 = x[i1] - __uint_as_float(bf2 & 0xFFFF0000u) * sd_g;
             e = fmaf(d0, d0, fmaf(d1, d1, e));
         }
         if (!have || e < best_e) { have = true; best_e = e; best_sb = (uint8_t) cand; best_w[0] = w[0]; best_w[1] = w[1]; }
     }
     return ue4m3_to_f32(best_sb) * g;
+}
+__device__ __forceinline__ void e2m1_block_adj(const float* x, float inv, uint32_t* w) { e2m1_block<false>(x, inv, w); }
+__device__ __forceinline__ float e2m1_residual_adj(float* x, const uint32_t* w, float sd_g) { return e2m1_residual<false>(x, w, sd_g); }
+__device__ __forceinline__ float e2m1_block_lse_adj(const float* x, uint8_t sb0, float g, uint8_t& best_sb, uint32_t (&best_w)[2]) {
+    return e2m1_block_lse<false>(x, sb0, g, best_sb, best_w);
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
@@ -158,14 +177,21 @@ inline size_t a4_total_bytes(int64_t rows, int64_t cols) {
 }
 
 // Zero-SMEM, runtime-K, adaptive 2-pass dyadic S=3 EFT quantizer (1 warp/row, 8 warps/block).
-template <typename XT>
+template <typename XT, bool SPLIT_HALF = false>
 __global__ void __launch_bounds__(256)
 k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uint8_t* __restrict__ a_codes,
                   uint8_t* __restrict__ a_scales, float* __restrict__ a_gs, uint8_t* __restrict__ underflow_flags,
-                  int64_t rows, int64_t cols, int64_t ld) {
+                  int64_t rows, int64_t cols, int64_t ld,
+                  const int32_t* __restrict__ row_begin = nullptr, const int32_t* __restrict__ row_end = nullptr) {
     const int lane = threadIdx.x & 31;
-    const int64_t tok = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (tok >= rows) return;
+    const int64_t idx = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int64_t tok = idx;
+    if (row_begin) {
+        const int64_t r0 = (int64_t) *row_begin;
+        const int64_t r1 = row_end ? (int64_t) *row_end : rows;
+        tok = r0 + idx;
+        if (idx >= rows || tok < 0 || tok >= r1) return;
+    } else if (tok >= rows) return;
     const int64_t nb = cols >> 4;
     const size_t row_c = (size_t) (cols >> 1), row_s = (size_t) (cols >> 4);
     const XT* xr = x + (ids ? (int64_t) ids[tok] : tok) * ld;
@@ -177,7 +203,7 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
         for (int j = 0; j < 16; ++j) amax0 = fmaxf(amax0, fabsf(v[j]));
     }
     amax0 = warp_max(amax0);
-    const float g0 = dyadic_ceil_scale(amax0), inv_g0 = g0 > 0.0f ? 1.0f / g0 : 0.0f;
+    const float g0 = dyadic_ceil_scale(amax0), inv_g0 = safe_rcp(g0);
     if (lane == 0) a_gs[tok * kSlices] = g0;
 
     uint8_t *c0 = a_codes + (size_t) (tok * kSlices) * row_c, *s0 = a_scales + (size_t) (tok * kSlices) * row_s;
@@ -192,13 +218,13 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
         for (int j = 0; j < 16; ++j) bm = fmaxf(bm, fabsf(xv[j]));
         const uint8_t sb0 = f32_to_ue4m3_rn(bm * inv_g0 * (1.0f / 6.0f));
         if (bm > 0.0f && bm >= 1e-4f * amax0 && sb0 == 0u) subnorm_hit = 1;
-        const float sd_g = ue4m3_to_f32(sb0) * g0, inv_s = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
-        uint32_t w[2]; e2m1_block_adj(xv, inv_s, w);
+        const float sd_g = ue4m3_to_f32(sb0) * g0, inv_s = safe_rcp(sd_g);
+        uint32_t w[2]; e2m1_block<SPLIT_HALF>(xv, inv_s, w);
         *reinterpret_cast<uint2*>(c0 + b * 8) = make_uint2(w[0], w[1]); s0[b] = sb0;
-        amax1 = fmaxf(amax1, e2m1_residual_adj(xv, w, sd_g));
+        amax1 = fmaxf(amax1, e2m1_residual<SPLIT_HALF>(xv, w, sd_g));
     }
     amax1 = warp_max(amax1);
-    const float g1 = dyadic_ceil_scale(amax1), inv_g1 = g1 > 0.0f ? 1.0f / g1 : 0.0f;
+    const float g1 = dyadic_ceil_scale(amax1), inv_g1 = safe_rcp(g1);
     if (lane == 0) a_gs[tok * kSlices + 1] = g1;
 
     float amax2 = 0.0f;
@@ -206,30 +232,30 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
         float xv[16]; load_x16(xr + (b << 4), xv);
         const uint2 u0 = *reinterpret_cast<const uint2*>(c0 + b * 8);
         const uint32_t w0[2] = {u0.x, u0.y};
-        const float bm = e2m1_residual_adj(xv, w0, ue4m3_to_f32(s0[b]) * g0);
+        const float bm = e2m1_residual<SPLIT_HALF>(xv, w0, ue4m3_to_f32(s0[b]) * g0);
         const float raw_sb = bm * inv_g1 * (1.0f / 6.0f);
         const uint8_t sb0 = f32_to_ue4m3_rn(raw_sb);
         if (bm > 0.0f && bm >= 1e-4f * amax1 && sb0 == 0u) subnorm_hit = 1;
-        const float sd_g = ue4m3_to_f32(sb0) * g1, inv_s = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
-        uint32_t w1[2]; e2m1_block_adj(xv, inv_s, w1);
+        const float sd_g = ue4m3_to_f32(sb0) * g1, inv_s = safe_rcp(sd_g);
+        uint32_t w1[2]; e2m1_block<SPLIT_HALF>(xv, inv_s, w1);
         *reinterpret_cast<uint2*>(c1 + b * 8) = make_uint2(w1[0], w1[1]); s1[b] = sb0;
-        amax2 = fmaxf(amax2, e2m1_residual_adj(xv, w1, sd_g));
+        amax2 = fmaxf(amax2, e2m1_residual<SPLIT_HALF>(xv, w1, sd_g));
     }
     amax2 = warp_max(amax2);
-    const float g2 = dyadic_ceil_scale(amax2), inv_g2 = g2 > 0.0f ? 1.0f / g2 : 0.0f;
+    const float g2 = dyadic_ceil_scale(amax2), inv_g2 = safe_rcp(g2);
     if (lane == 0) a_gs[tok * kSlices + 2] = g2;
 
     for (int64_t b = lane; b < nb; b += 32) {
         float xv[16]; load_x16(xr + (b << 4), xv);
         const uint2 u0 = *reinterpret_cast<const uint2*>(c0 + b * 8), u1 = *reinterpret_cast<const uint2*>(c1 + b * 8);
         const uint32_t w0[2] = {u0.x, u0.y}, w1[2] = {u1.x, u1.y};
-        (void) e2m1_residual_adj(xv, w0, ue4m3_to_f32(s0[b]) * g0);
-        const float bm = e2m1_residual_adj(xv, w1, ue4m3_to_f32(s1[b]) * g1);
+        (void) e2m1_residual<SPLIT_HALF>(xv, w0, ue4m3_to_f32(s0[b]) * g0);
+        const float bm = e2m1_residual<SPLIT_HALF>(xv, w1, ue4m3_to_f32(s1[b]) * g1);
         const float raw_sb = bm * inv_g2 * (1.0f / 6.0f);
         const uint8_t sb0 = f32_to_ue4m3_rn(raw_sb);
         if (bm > 0.0f && bm >= 1e-4f * amax2 && sb0 == 0u) subnorm_hit = 1;
         uint8_t sb = sb0; uint32_t w2[2];
-        (void) e2m1_block_lse_adj(xv, sb0, g2, sb, w2);
+        (void) e2m1_block_lse<SPLIT_HALF>(xv, sb0, g2, sb, w2);
         *reinterpret_cast<uint2*>(c2 + b * 8) = make_uint2(w2[0], w2[1]); s2[b] = sb;
     }
     const uint32_t uf_mask = __ballot_sync(0xFFFFFFFFu, subnorm_hit);

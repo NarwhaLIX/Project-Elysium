@@ -269,35 +269,48 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
     MoeScratch& ms = m.moe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
-    const int pair_cap = (L.experts_type != kTypeNvfp4Split && !m.o.lossy_fp4_prefill) ? kernels::kPlanMaxPairs : 32768;
-    const int tile_cap = std::min(kMoeTile, std::max(1, pair_cap / K));
+    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && !m.o.lossy_fp4_prefill && (((H | F) & 127) == 0);
+    const bool use_ozaki = (L.experts_type == kTypeNvfp4Split) || type40_ozaki;
+    const int pair_cap = (use_ozaki || (L.experts_type == kernels::moe::kTypeNvfp4 && m.o.lossy_fp4_prefill)) ? 32768 : kernels::kPlanMaxPairs;
+    const int max_tile = m.moe_tile_rows > 0 ? m.moe_tile_rows : kMoeTile;
+    const int tile_cap = std::min(max_tile, std::max(1, pair_cap / K));
     for (int t0 = 0; t0 < T; t0 += tile_cap) {
         const int n = std::min(tile_cap, T - t0), pairs = n * K;
         const float* x = xn + (size_t) t0 * H;
         kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (L.experts_type == kTypeNvfp4Split) {
-            if (static std::atomic<bool> warned{false}; m.o.lossy_fp4_prefill && !warned.exchange(true, std::memory_order_relaxed))
-                basalt::log::warn("basalt elysium", "--lossy-fp4-prefill ignored on NVFP4_SPLIT routed experts; lossless Ozaki-S3 stays active");
+        if (use_ozaki) {
+            if (!type40_ozaki) {
+                if (static std::atomic<bool> warned{false}; m.o.lossy_fp4_prefill && !warned.exchange(true, std::memory_order_relaxed))
+                    basalt::log::warn("basalt elysium", "--lossy-fp4-prefill ignored on NVFP4_SPLIT routed experts; lossless Ozaki-S3 stays active");
+            }
+            if (!ms.a4x || !ms.a4h) {
+                basalt::log::error("basalt", "dense: ozaki scratch a4x/a4h not allocated");
+                std::abort();
+            }
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
             const bool small_m = n <= 8;
             fp4::ozaki_plan_blocks(ms.bounds, E, ms.blk_off, small_m, s);
-            fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
+            if (type40_ozaki) fp4::ozaki_quantize_type40_f32(x, nullptr, n, H, H, ms.a4x, s);
+            else fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
             auto* h_bf16 = reinterpret_cast<uint16_t*>(ms.gu);
             fp4::OzakiMoeArgs p{};
             p.base = L.experts; p.stride = ex.blob; p.blobs = L.expert_blobs; p.bounds = ms.bounds; p.blk_off = ms.blk_off;
             p.ids = ms.tok; p.n_experts = E; p.hidden = H; p.ff = F; p.blocks = fp4::ozaki_max_blocks(pairs, E, small_m);
             p.w_rows = 2 * F; p.w_cols = H; p.a4 = ms.a4x; p.a4_rows = n; p.dst_bf16 = h_bf16; p.ld_dst = F;
             p.swiglu = true; p.small_m = small_m;
-            fp4::ozaki_moe_split(p, s);
-            fp4::ozaki_quantize_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
+            if (type40_ozaki) { p.tail_off = kernels::moe::tail_offset(H, F); fp4::ozaki_moe_type40(p, s); }
+            else fp4::ozaki_moe_split(p, s);
+            if (type40_ozaki) fp4::ozaki_quantize_type40_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
+            else fp4::ozaki_quantize_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
             fp4::OzakiMoeArgs d = p;
             d.swiglu = false; d.ids = nullptr; d.dst_ids = ms.dst; d.w_rows = H; d.w_cols = F;
             d.a4 = ms.a4h; d.a4_rows = pairs; d.dst_bf16 = nullptr; d.dst_f32 = ms.y; d.ld_dst = H;
-            fp4::ozaki_moe_split(d, s);
+            if (type40_ozaki) { d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36); fp4::ozaki_moe_type40(d, s); }
+            else fp4::ozaki_moe_split(d, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        } else if (!m.o.lossy_fp4_prefill) {
+        } else if (L.experts_type != kernels::moe::kTypeNvfp4 || !m.o.lossy_fp4_prefill) {
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, pairs};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);

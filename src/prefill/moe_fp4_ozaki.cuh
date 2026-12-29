@@ -12,7 +12,7 @@ namespace basalt::prefill::fp4::oz {
 struct OzakiKernelArgs {
     const uint8_t *w_codes = nullptr, *w_scales = nullptr, *base = nullptr;
     float w_ws2 = 1.0f;
-    size_t stride = 0;
+    size_t stride = 0, w_off = 0, tail_off = 0;
     const unsigned long long* blobs = nullptr;
     const int32_t *bounds = nullptr, *blk_off = nullptr, *ids = nullptr, *dst_ids = nullptr;
     int n_experts = 0, hidden = 0, ff = 0;
@@ -172,10 +172,32 @@ __device__ __forceinline__ void oz_epilogue_subtile(const OzakiKernelArgs& a, fl
     __syncwarp();
 }
 
-// Small-M Dead-Lane T_SUB=5 (5 tokens x 3 slices = 15/16 MMA rows, 8 N-warps, 0 idle warps).
 template <bool SWIGLU, bool FLAT, int ROWS_N>
+struct SplitType47Loader {
+    static constexpr size_t kBStage = (size_t) ROWS_N * 72u;
+    static constexpr size_t kBCodeB = (size_t) ROWS_N * 64u;
+    const uint8_t *w0_c = nullptr, *w0_s = nullptr, *w1_c = nullptr, *w1_s = nullptr;
+    size_t c_stride = 0, s_stride = 0;
+
+    __device__ __forceinline__ void init(const OzakiKernelArgs& a, int j, int /*N_out*/, float& ws2_0, float& ws2_1) {
+        resolve_weights<SWIGLU, FLAT>(a, j, w0_c, w0_s, ws2_0, w1_c, w1_s, ws2_1);
+        c_stride = (size_t) (a.K >> 1);
+        s_stride = (size_t) (a.K >> 4);
+    }
+    __device__ __forceinline__ void load_stage(uint8_t* bs, int nb_blk, int N_out, int kt, bool half_k) const {
+        load_b_stage<SWIGLU, ROWS_N>(bs, bs + kBCodeB, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+    }
+    __device__ __forceinline__ void load_frag(const uint8_t* bs, int /*nb_blk*/, int /*N_out*/, int sr, int s, int /*kt*/,
+                                              int tig, uint32_t& b0, uint32_t& b1, uint32_t& sb) const {
+        load_b_frag(bs, bs + kBCodeB, sr, s, tig, b0, b1, sb);
+    }
+};
+
+// Small-M Dead-Lane T_SUB=5 (5 tokens x 3 slices = 15/16 MMA rows, 8 N-warps, 0 idle warps).
+template <bool SWIGLU, bool FLAT, int ROWS_N, typename BLoader = SplitType47Loader<SWIGLU, FLAT, ROWS_N>>
 __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArgs a) {
-    constexpr int kACodeB = 1024, kAStage = 1152, kBCodeB = ROWS_N * 64, kBStage = ROWS_N * 72;
+    constexpr int kACodeB = 1024, kAStage = 1152;
+    constexpr size_t kBStage = BLoader::kBStage;
     constexpr int kWarpCols = ROWS_N / 8, kWarpR = kWarpCols / 8;
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int64_t tok_s[kTSub];
@@ -201,16 +223,16 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
     }
     __syncthreads();
 
-    const uint8_t *w0_c, *w0_s, *w1_c, *w1_s;
-    float ws2_0, ws2_1;
-    resolve_weights<SWIGLU, FLAT>(a, j, w0_c, w0_s, ws2_0, w1_c, w1_s, ws2_1);
     const int nkt = (int) ((a.K + kKTile - 1) >> 7), N_out = SWIGLU ? (int) (a.N / 2) : (int) a.N;
     const size_t c_stride = (size_t) (a.K >> 1), s_stride = (size_t) (a.K >> 4);
+    float ws2_0 = 1.0f, ws2_1 = 0.0f;
+    BLoader bl;
+    bl.init(a, j, N_out, ws2_0, ws2_1);
 
     auto load_stage = [&](int stage, int kt) {
         const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
         uint8_t *as_code = smem + stage * kAStage, *as_scale = as_code + kACodeB;
-        uint8_t *bs_code = smem + 2 * kAStage + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        uint8_t* bs = smem + 2 * kAStage + (size_t) stage * kBStage;
         if (threadIdx.x < 64) {
             const int r = threadIdx.x >> 2, q = threadIdx.x & 3;
             uint8_t* dst = as_code + r * 64 + ((q ^ ((r >> 1) & 3)) << 4);
@@ -224,7 +246,7 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
             const int64_t gr = r < active_ar ? tok_s[r / kSlices] * kSlices + (r % kSlices) : 0;
             load_a_scale_row(as_scale + r * 8, a.a_scales + (size_t) gr * s_stride + (size_t) kt * 8, r < active_ar, half_k);
         }
-        load_b_stage<SWIGLU, ROWS_N>(bs_code, bs_scale, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+        bl.load_stage(bs, nb_blk, N_out, kt, half_k);
     };
 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
@@ -238,7 +260,7 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
         __syncthreads();
         const int stage = kt & 1;
         const uint8_t *as_code = smem + stage * kAStage, *as_scale = as_code + kACodeB;
-        const uint8_t *bs_code = smem + 2 * kAStage + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        const uint8_t* bs = smem + 2 * kAStage + (size_t) stage * kBStage;
         const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
@@ -252,7 +274,7 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
                                                          : ROWS_N / 2 + warp * (kWarpCols / 2) + (r - kWarpR / 2) * 8)
                                        : warp * kWarpCols + r * 8) + group;
                 uint32_t b0, b1, sb;
-                load_b_frag(bs_code, bs_scale, sr, s, tig, b0, b1, sb);
+                bl.load_frag(bs, nb_blk, N_out, sr, s, kt, tig, b0, b1, sb);
                 mma_fp4_m16n8k64(acc[r], af, b0, b1, asc, sb);
             }
         }
@@ -264,13 +286,14 @@ __global__ void __launch_bounds__(256, 2) k_ozaki_s3_smallm(const OzakiKernelArg
         nb_blk, warp, N_out, ws2_0, ws2_1, lane);
 }
 
-// Large-M Prefill Dead-Lane T_SUB=5 (2 M-groups x 4 subtiles = 40 tokens/CTA x ROWS_N cols, <= 55,296 B SMEM).
+// Large-M Prefill Dead-Lane T_SUB=5 (2 M-groups x 4 subtiles = 40 tokens/CTA x ROWS_N cols, <= 59,392 B SMEM).
 constexpr int kLargeMt = 4, kLargeBlkTokens = 2 * kLargeMt * kTSub;
 
-template <bool SWIGLU, bool FLAT, int ROWS_N>
+template <bool SWIGLU, bool FLAT, int ROWS_N, typename BLoader = SplitType47Loader<SWIGLU, FLAT, ROWS_N>>
 __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelArgs a) {
     constexpr int kACodeB = 1024, kAStage = 1152, kASlot = 8 * kAStage;
-    constexpr int kBCodeB = ROWS_N * 64, kBStage = ROWS_N * 72, kWarpCols = ROWS_N / 4, kWarpR = kWarpCols / 8;
+    constexpr size_t kBStage = BLoader::kBStage;
+    constexpr int kWarpCols = ROWS_N / 4, kWarpR = kWarpCols / 8;
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int64_t tok_s[kLargeBlkTokens];
 
@@ -295,15 +318,15 @@ __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelAr
     }
     __syncthreads();
 
-    const uint8_t *w0_c, *w0_s, *w1_c, *w1_s;
-    float ws2_0, ws2_1;
-    resolve_weights<SWIGLU, FLAT>(a, j, w0_c, w0_s, ws2_0, w1_c, w1_s, ws2_1);
     const int nkt = (int) ((a.K + kKTile - 1) >> 7), N_out = SWIGLU ? (int) (a.N / 2) : (int) a.N;
     const size_t c_stride = (size_t) (a.K >> 1), s_stride = (size_t) (a.K >> 4);
+    float ws2_0 = 1.0f, ws2_1 = 0.0f;
+    BLoader bl;
+    bl.init(a, j, N_out, ws2_0, ws2_1);
 
     auto load_stage = [&](int stage, int kt) {
         const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
-        uint8_t *as_base = smem + stage * kASlot, *bs_code = smem + 2 * kASlot + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        uint8_t *as_base = smem + stage * kASlot, *bs = smem + 2 * kASlot + (size_t) stage * kBStage;
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int idx = p * 256 + threadIdx.x, st = idx >> 6, rr = (idx >> 2) & 15, q = idx & 3;
@@ -320,7 +343,7 @@ __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelAr
             const int64_t gr = live ? tok_s[t_blk] * kSlices + (rr % kSlices) : 0;
             load_a_scale_row(as_base + st * kAStage + kACodeB + rr * 8, a.a_scales + (size_t) gr * s_stride + (size_t) kt * 8, live, half_k);
         }
-        load_b_stage<SWIGLU, ROWS_N>(bs_code, bs_scale, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+        bl.load_stage(bs, nb_blk, N_out, kt, half_k);
     };
 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warp_m = warp >> 2, warp_n = warp & 3;
@@ -334,7 +357,7 @@ __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelAr
         else cp_wait<0>();
         __syncthreads();
         const int stage = kt & 1;
-        const uint8_t *as_base = smem + stage * kASlot, *bs_code = smem + 2 * kASlot + stage * kBStage, *bs_scale = bs_code + kBCodeB;
+        const uint8_t *as_base = smem + stage * kASlot, *bs = smem + 2 * kASlot + (size_t) stage * kBStage;
         const bool half_k = (kt == nkt - 1) && ((a.K & (kKTile - 1)) != 0);
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
@@ -345,7 +368,7 @@ __global__ void __launch_bounds__(256, 1) k_ozaki_s3_prefill(const OzakiKernelAr
                 const int sr = (SWIGLU ? (r < kWarpR / 2 ? warp_n * (kWarpCols / 2) + r * 8
                                                          : ROWS_N / 2 + warp_n * (kWarpCols / 2) + (r - kWarpR / 2) * 8)
                                        : warp_n * kWarpCols + r * 8) + group;
-                load_b_frag(bs_code, bs_scale, sr, s, tig, b0[r], b1[r], sb[r]);
+                bl.load_frag(bs, nb_blk, N_out, sr, s, kt, tig, b0[r], b1[r], sb[r]);
             }
 #pragma unroll
             for (int mt = 0; mt < kLargeMt; ++mt) {

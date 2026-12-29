@@ -76,12 +76,15 @@ struct Fp4Ptrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     int32_t *toh, *rel;
+    unsigned long long* blobs;
+    int32_t* blk_off;
 };
 struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
     int32_t *tile_off, *blk_off, *blk_gate;
+    unsigned long long* blobs;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 

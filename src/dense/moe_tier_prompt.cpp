@@ -84,7 +84,7 @@ bool stage_expert_blob(Model& m, int layer, int e, uint64_t blob_b, uint8_t* dst
 }
 
 void run_ozaki_range(const Model& m, const MoeScratch& ms, const MoeTierScratch& ts, int n, int pairs,
-                     int e0, int e1, uint64_t blob_b, cudaStream_t s) {
+                     int e0, int e1, uint64_t blob_b, cudaStream_t s, bool type40 = false) {
     namespace fp4 = prefill::fp4;
     const int H = m.g.n_embd, F = m.g.moe_ff, m_exp = e1 - e0;
     const bool full = (e0 == 0 && e1 == m.g.moe_experts);
@@ -101,11 +101,15 @@ void run_ozaki_range(const Model& m, const MoeScratch& ms, const MoeTierScratch&
     p.blocks = fp4::ozaki_max_blocks(range_rows, m_exp, small_m);
     p.w_rows = 2 * F; p.w_cols = H; p.a4 = ms.a4x; p.a4_rows = n;
     p.dst_bf16 = h_bf16; p.ld_dst = F; p.swiglu = true; p.small_m = small_m;
-    fp4::ozaki_moe_split(p, s);
+    if (type40) { p.tail_off = kernels::moe::tail_offset(H, F); fp4::ozaki_moe_type40(p, s); }
+    else fp4::ozaki_moe_split(p, s);
 
-    if (full) fp4::ozaki_quantize_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
-    else {
-        fp4::ozaki_quantize_bf16(h_bf16 + (size_t) r_lo * (size_t) F, nullptr, range_rows, F, F, ms.a4h, s);
+    if (full) {
+        if (type40) fp4::ozaki_quantize_type40_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
+        else fp4::ozaki_quantize_bf16(h_bf16, nullptr, pairs, F, F, ms.a4h, s);
+    } else {
+        if (type40) fp4::ozaki_quantize_type40_bf16(h_bf16 + (size_t) r_lo * (size_t) F, nullptr, range_rows, F, F, ms.a4h, s);
+        else fp4::ozaki_quantize_bf16(h_bf16 + (size_t) r_lo * (size_t) F, nullptr, range_rows, F, F, ms.a4h, s);
         for (int j = 0; j <= m_exp; ++j) ts.h_mask_bounds[j] = ts.h_bounds[e0 + j] - r_lo;
         cudaMemcpyAsync(ts.d_mask_bounds, ts.h_mask_bounds, (size_t) (m_exp + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     }
@@ -113,7 +117,8 @@ void run_ozaki_range(const Model& m, const MoeScratch& ms, const MoeTierScratch&
     d.swiglu = false; d.ids = nullptr; d.bounds = full ? ms.bounds : ts.d_mask_bounds;
     d.dst_ids = full ? ms.dst : (ms.dst + r_lo); d.w_rows = H; d.w_cols = F;
     d.a4 = ms.a4h; d.a4_rows = full ? pairs : range_rows; d.dst_bf16 = nullptr; d.dst_f32 = ms.y; d.ld_dst = H;
-    fp4::ozaki_moe_split(d, s);
+    if (type40) { d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36); fp4::ozaki_moe_type40(d, s); }
+    else fp4::ozaki_moe_split(d, s);
 }
 
 void run_w4a16_range(const Model& m, const Layer& L, const MoeScratch& ms, const MoeTierScratch& ts, const float* x,
@@ -169,7 +174,9 @@ void moe_apply_tier_chunk(Model& m, const Layer& L, uint16_t* resid, const float
         else prompt_fail("moe_tier_chunk stage", err);
     }
 
-    const int pair_cap = (L.experts_type != kTypeNvfp4Split) ? kernels::kPlanMaxPairs : 32768;
+    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && (((H | F) & 127) == 0);
+    const bool use_ozaki = (L.experts_type == kTypeNvfp4Split) || type40_ozaki;
+    const int pair_cap = use_ozaki ? 32768 : kernels::kPlanMaxPairs;
     const int tile_cap = std::min(m.moe_tile_rows > 0 ? m.moe_tile_rows : kMoeTile, std::max(1, pair_cap / K));
     for (int t0 = 0; t0 < T; t0 += tile_cap) {
         const int n = std::min(tile_cap, T - t0), pairs = n * K;
@@ -178,17 +185,21 @@ void moe_apply_tier_chunk(Model& m, const Layer& L, uint16_t* resid, const float
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
 
         if (full_staged) {
-            if (L.experts_type == kTypeNvfp4Split) {
+            if (use_ozaki) {
                 kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-                fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
-                run_ozaki_range(m, ms, ts, n, pairs, 0, E, blob_b, s);
+                if (type40_ozaki) fp4::ozaki_quantize_type40_f32(x, nullptr, n, H, H, ms.a4x, s);
+                else fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
+                run_ozaki_range(m, ms, ts, n, pairs, 0, E, blob_b, s, type40_ozaki);
             } else run_w4a16_range(m, L, ms, ts, x, n, pairs, blob_b, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
             continue;
         }
         kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-        if (L.experts_type == kTypeNvfp4Split) fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
+        if (use_ozaki) {
+            if (type40_ozaki) fp4::ozaki_quantize_type40_f32(x, nullptr, n, H, H, ms.a4x, s);
+            else fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);
+        }
         if (!ck_cu(cudaMemcpyAsync(ts.h_bounds, ms.bounds, (size_t) (E + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "moe_tier bounds", err) ||
             !ck_cu(cudaStreamSynchronize(s), "moe_tier bounds sync", err)) prompt_fail("moe_tier_chunk bounds", err);
 
@@ -215,7 +226,7 @@ void moe_apply_tier_chunk(Model& m, const Layer& L, uint16_t* resid, const float
             }
             if (!ck_cu(cudaMemcpyAsync(ts.d_blobs, ts.h_blobs, (size_t) E * sizeof(unsigned long long), cudaMemcpyHostToDevice, s),
                        "moe_tier blobs H2D", err)) prompt_fail("moe_tier_chunk blobs", err);
-            if (L.experts_type == kTypeNvfp4Split) run_ozaki_range(m, ms, ts, n, pairs, e0, e1, blob_b, s);
+            if (use_ozaki) run_ozaki_range(m, ms, ts, n, pairs, e0, e1, blob_b, s, type40_ozaki);
             else run_w4a16_range(m, L, ms, ts, x, n, pairs, blob_b, s);
             e0 = e1;
             if (e0 < E && !ck_cu(cudaStreamSynchronize(s), "moe_tier batch sync", err)) prompt_fail("moe_tier_chunk sync", err);
