@@ -317,6 +317,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
+        flush_pending_rls();
         rank_ahead();   // the host waits on the drafts from here
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
@@ -369,6 +370,8 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
+    flush_pending_rls();
+    rank_ahead();
     const bool took = use_batch_graph
                           ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
                           : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
@@ -426,6 +429,7 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
             state->ple.table->prefetch_rows(rows);
         }
     }
+    flush_pending_rls();
     solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }

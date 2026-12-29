@@ -78,7 +78,8 @@ void test_tier_decode_reads_guard_unwind() {
         sp.keep_homes = true; sp.fetch_scratch = 2; sp.diag_tier_vram = 1; sp.diag_tier_ram = ram_slots; sp.preload_mode = 1;
         core::ExpertTier tier(std::move(sp)); core::LoadPlan lp; core::ExpertTier::Reserve res; std::string err;
         if (!tier.open(res, nullptr, lp, err) || !(core::Loader{}.run(lp, err)) || !tier.attach(err)) {
-            if (fd >= 0) platform::close_fd(fd); return false;
+            if (fd >= 0) platform::close_fd(fd);
+            return false;
         }
         cudaStream_t stream = nullptr; (void) cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         std::vector<float> hx((size_t) kH, 0.1f), hy((size_t) kK * kH, 0.0f);

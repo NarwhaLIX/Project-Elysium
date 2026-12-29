@@ -188,16 +188,45 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
+void Engine::flush_pending_rls() {
+    if (rls_pending_rows_.empty()) return;
+    if (!rls_.empty()) {
+        size_t off = 0;
+        for (const auto& [layer, count] : rls_pending_rows_) {
+            if (count > 0 && off + (size_t) count <= rls_pending_ids_.size())
+                rls_.update_layer(layer, rls_pending_ids_.data() + off, nullptr, count);
+            off += (size_t) std::max<int32_t>(0, count);
+        }
+        rls_scores_dirty_ = true;
+    }
+    rls_pending_rows_.clear();
+    rls_pending_ids_.clear();
+}
+
 SwapRankInput Engine::rank_input() {
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+    flush_pending_rls();
+    if (!rls_scores_.empty() && rls_scores_dirty_) {
+        sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+        rls_scores_dirty_ = false;
+    }
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
     return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts, rls_scores_};
 }
 
 void Engine::solo_commit_usage(int keep) {
     if (drive.d.pending_routes.empty()) return;
-    basalt::core::commit_usage(drive.d, keep, rls_.empty() ? nullptr : &rls_);
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+    const std::pair<int, int> span{0, keep};
+    if (rls_.empty()) {
+        basalt::core::commit_usage_ranges(drive.d, {&span, 1}, nullptr);
+        return;
+    }
+    basalt::core::commit_usage_ranges_with(drive.d, {&span, 1}, [&](int32_t layer, const int32_t* ids, int n) {
+        if (layer < 0 || layer >= rls_.n_layers() || n <= 0) return;
+        rls_pending_rows_.emplace_back(layer, (int32_t) n);
+        rls_pending_ids_.insert(rls_pending_ids_.end(), ids, ids + n);
+    });
+    rls_scores_dirty_ = true;
+    if (rls_pending_rows_.size() >= (size_t) g.n_layers * 32) flush_pending_rls();
 }
 
 void Engine::seed_prompt_usage(const std::vector<uint32_t>& hist, int64_t hist_tokens) {
@@ -205,8 +234,10 @@ void Engine::seed_prompt_usage(const std::vector<uint32_t>& hist, int64_t hist_t
                                 g.n_expert, peer))
         return;
     seed_usage_ = drive.d.usage;
+    rls_pending_rows_.clear();
+    rls_pending_ids_.clear();
     rls_.reset();
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+    rls_scores_dirty_ = true;
 }
 
 void Engine::decay_usage(float factor) {
@@ -220,7 +251,7 @@ void Engine::decay_usage(float factor) {
         }
         if (max_s == 0.0f) seed_usage_.clear();
     }
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+    rls_scores_dirty_ = true;
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -676,6 +707,11 @@ int Engine::init_tiers() {
         drive.d.pending_routes.reserve((size_t) g.n_layers * (size_t) basalt::kernels::kVerifyMaxT * 10);
         rls_.init((int) g.n_layers, (int) g.n_expert);
         rls_scores_.assign(drive.d.usage.size(), 0.0f);
+        rls_pending_rows_.clear();
+        rls_pending_rows_.reserve((size_t) g.n_layers * 32);
+        rls_pending_ids_.clear();
+        rls_pending_ids_.reserve((size_t) g.n_layers * 32 * 10);
+        rls_scores_dirty_ = false;
     }
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {

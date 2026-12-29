@@ -84,10 +84,12 @@ public:
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
                 const float u = scores[i];
+                const float raw = input.usage.size() == scores.size() ? input.usage[i] : u;
                 if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
-                else if (u >= 1.5f)
+                else if (raw >= 1.5f && u >= 1.5f)
                     cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
-                else if (u >= once_bar && !input.on_peer(i)) once_.push_back({u, input.profile[i], l, e});
+                else if (raw >= once_bar && u >= once_bar && !input.on_peer(i))
+                    once_.push_back({u, input.profile[i], l, e});
             }
         }
 
@@ -145,8 +147,9 @@ public:
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
                 const float u = scores[i];
+                const float raw = input.usage.size() == scores.size() ? input.usage[i] : u;
                 if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
-                else if (u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);
+                else if (raw >= 2.0f && u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);
             }
             if (layer_cand_.empty() || layer_vict_.empty()) continue;
             // Keep the full sort ranges and comparators: ties in the per-layer path use their sort order.
@@ -201,20 +204,29 @@ inline void sync_rls_scores(const basalt::core::RlsCachePolicy& rls, std::span<c
     out.resize(total);
     const bool has_u = usage.size() == total, has_s = seed.size() == total;
     const double fb = (std::isfinite(fallback_layer_mass) && fallback_layer_mass > 0.0) ? fallback_layer_mass : 0.0;
+    double s_stack[1024];
+    std::vector<double> s_heap;
+    double* s_buf = s_stack;
+    if (E > 1024) {
+        s_heap.resize((size_t) E);
+        s_buf = s_heap.data();
+    }
     for (int l = 0; l < L; ++l) {
         const size_t off = (size_t) l * (size_t) E;
         double s_sum = 0.0, u_sum = has_u ? 0.0 : fb;
         for (int e = 0; e < E; ++e) {
-            const double s = rls.score(l, e);
-            if (std::isfinite(s) && s > 0.0) s_sum += s;
+            const double raw_s = rls.score(l, e);
+            const double s = (std::isfinite(raw_s) && raw_s > 0.0) ? raw_s : 0.0;
+            s_buf[e] = s;
+            s_sum += s;
             const float u = has_u ? canon(usage[off + (size_t) e]) : 0.0f, sd = has_s ? canon(seed[off + (size_t) e]) : 0.0f;
             if (has_u && u > sd) u_sum += (double) (u - sd);
         }
         if (s_sum > 1e-12 && u_sum > 0.0) {
             const double scale = u_sum / s_sum;
             for (int e = 0; e < E; ++e) {
-                const double s = rls.score(l, e), base = has_s ? (double) canon(seed[off + (size_t) e]) : 0.0;
-                out[off + (size_t) e] = canon(static_cast<float>(base + ((std::isfinite(s) && s > 0.0) ? s * scale : 0.0)));
+                const double base = has_s ? (double) canon(seed[off + (size_t) e]) : 0.0;
+                out[off + (size_t) e] = canon(static_cast<float>(base + s_buf[e] * scale));
             }
         } else if (const auto fb_s = (s_sum <= 1e-12 && has_u) ? usage : (has_s ? seed : std::span<const float>{}); !fb_s.empty())
             for (int e = 0; e < E; ++e) out[off + (size_t) e] = canon(fb_s[off + (size_t) e]);

@@ -314,6 +314,9 @@ private:
     basalt::core::RlsCachePolicy rls_{};
     std::vector<float> rls_scores_{};
     std::vector<float> seed_usage_{};
+    std::vector<std::pair<int32_t, int32_t>> rls_pending_rows_{};
+    std::vector<int32_t> rls_pending_ids_{};
+    bool rls_scores_dirty_ = false;
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
@@ -551,6 +554,7 @@ private:
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
     const std::vector<float>& active_rank_scores() const { return !rls_scores_.empty() ? rls_scores_ : drive.d.usage; }
+    void flush_pending_rls();
     void solo_commit_usage(int keep);
     void batch_commit_usage(basalt::model::ModelSession* const* sessions, const int* kept, int n);
     void seed_prompt_usage(const std::vector<uint32_t>& hist, int64_t hist_tokens);

@@ -348,8 +348,18 @@ void Engine::batch_commit_usage(basalt::model::ModelSession* const* sessions, co
         const Session& s = *static_cast<const Session*>(sessions[i]);
         spans[i] = {s.r0_, kept[i]};
     }
-    basalt::core::commit_usage_ranges(drive.d, {spans, (size_t) count}, rls_.empty() ? nullptr : &rls_);
-    if (!rls_scores_.empty()) sync_rls_scores(rls_, drive.d.usage, rls_scores_, 0.0, seed_usage_);
+    if (rls_.empty()) {
+        basalt::core::commit_usage_ranges(drive.d, {spans, (size_t) count}, nullptr);
+        return;
+    }
+    basalt::core::commit_usage_ranges_with(drive.d, {spans, (size_t) count},
+        [&](int32_t layer, const int32_t* ids, int rn) {
+            if (layer < 0 || layer >= rls_.n_layers() || rn <= 0) return;
+            rls_pending_rows_.emplace_back(layer, (int32_t) rn);
+            rls_pending_ids_.insert(rls_pending_ids_.end(), ids, ids + rn);
+        });
+    rls_scores_dirty_ = true;
+    if (rls_pending_rows_.size() >= (size_t) g.n_layers * 32) flush_pending_rls();
 }
 
 void Engine::measure_link(int c) {

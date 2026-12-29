@@ -444,6 +444,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr,
                                         rt.pipe_batch_on ? (dc & 1) : 0))
                 return {Status::Error, err};
+            rt.flush_pending_rls();
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does

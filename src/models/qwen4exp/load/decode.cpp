@@ -158,6 +158,7 @@ int decode(Context& context) {
             if (!pending.empty()) {
                 return true;   // the previous swaps are still in flight
             }
+            if (!rls_scores.empty()) basalt::models::qwen4exp::serve::sync_rls_scores(rls, drive.d.usage, rls_scores);
             using basalt::models::qwen4exp::serve::Swap;
             std::vector<Swap> swaps;
             ranker.by_layer({g.n_layers, g.n_expert, drive.d.usage, host_res, {}, {}, {}, rls_scores},
@@ -209,7 +210,6 @@ int decode(Context& context) {
                 adapt_ev_live = true;
             }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
-            if (!rls_scores.empty()) basalt::models::qwen4exp::serve::sync_rls_scores(rls, drive.d.usage, rls_scores);
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
@@ -297,7 +297,6 @@ int decode(Context& context) {
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
             if (!drive.d.pending_routes.empty()) {
                 basalt::core::commit_usage(drive.d, a + 1, rls.empty() ? nullptr : &rls);
-                if (!rls_scores.empty()) basalt::models::qwen4exp::serve::sync_rls_scores(rls, drive.d.usage, rls_scores);
             }
             if (first_window) {
                 first_window = false;

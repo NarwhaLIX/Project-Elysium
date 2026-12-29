@@ -167,15 +167,15 @@ inline void discard_pending_routes(ExpertDispatch& d) {
     d.pending_weight = 1.0f;
 }
 
-inline void commit_usage_ranges(ExpertDispatch& d, std::span<const std::pair<int, int>> keep_ranges,
-                                RlsCachePolicy* rls = nullptr) {
+template <class OnRow>
+inline void commit_usage_ranges_with(ExpertDispatch& d, std::span<const std::pair<int, int>> keep_ranges,
+                                     OnRow&& on_row) {
     const float w = d.pending_weight;
-    const bool use_rls = rls != nullptr && !rls->empty();
     int32_t row_e[64];
     int row_n = 0;
     int32_t cur_layer = -1, cur_row = -1;
     const auto flush_row = [&]() {
-        if (use_rls && row_n > 0) rls->update_layer(cur_layer, row_e, nullptr, row_n);
+        if (row_n > 0) on_row(cur_layer, static_cast<const int32_t*>(row_e), row_n);
         row_n = 0;
     };
     for (const ExpertDispatch::PendingRoute& r : d.pending_routes) {
@@ -186,7 +186,7 @@ inline void commit_usage_ranges(ExpertDispatch& d, std::span<const std::pair<int
         if (!d.usage.empty() && d.n_expert > 0 && r.layer >= 0 && r.expert >= 0 && r.expert < d.n_expert &&
             (size_t) r.layer < d.usage.size() / (size_t) d.n_expert)
             d.usage[(size_t) r.layer * (size_t) d.n_expert + (size_t) r.expert] += w;
-        if (use_rls && r.layer >= 0 && r.layer < rls->n_layers() && r.expert >= 0 && r.expert < rls->n_expert()) {
+        if (r.layer >= 0 && r.expert >= 0 && (d.n_expert <= 0 || r.expert < d.n_expert)) {
             if (row_n > 0 && (r.layer != cur_layer || r.tok_row != cur_row)) flush_row();
             cur_layer = r.layer;
             cur_row = r.tok_row;
@@ -195,6 +195,17 @@ inline void commit_usage_ranges(ExpertDispatch& d, std::span<const std::pair<int
     }
     flush_row();
     discard_pending_routes(d);
+}
+
+inline void commit_usage_ranges(ExpertDispatch& d, std::span<const std::pair<int, int>> keep_ranges,
+                                RlsCachePolicy* rls = nullptr) {
+    if (rls != nullptr && !rls->empty()) {
+        commit_usage_ranges_with(d, keep_ranges, [&](int32_t layer, const int32_t* ids, int n) {
+            if (layer < rls->n_layers()) rls->update_layer(layer, ids, nullptr, n);
+        });
+    } else {
+        commit_usage_ranges_with(d, keep_ranges, [](int32_t, const int32_t*, int) {});
+    }
 }
 
 inline void commit_usage(ExpertDispatch& d, int n_keep, RlsCachePolicy* rls = nullptr) {

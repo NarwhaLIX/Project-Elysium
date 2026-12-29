@@ -765,12 +765,14 @@ void test_conversation_store_hash_dir() {
     const std::string cfg1 = "{\"model_type\":\"qwen3_5_moe\",\"vocab_size\":64}";
     const std::string cfg2 = "{\"model_type\":\"qwen3_5_moe\",\"vocab_size\":128}";
     std::vector<uint8_t> w1(128, 0x11), w2(128, 0x22);
+    const std::vector<SyntheticTensor> ts1 = {{"w", "BF16", {8, 8}, w1}};
+    const std::vector<SyntheticTensor> ts2 = {{"w", "BF16", {8, 8}, w2}};
     check(write_text(td_a.dir / "config.json", cfg1) &&
-          write_shard(td_a.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w1}}) &&
+          write_shard(td_a.dir / "model-00001-of-00001.safetensors", ts1) &&
           write_text(td_b.dir / "config.json", cfg2) &&
-          write_shard(td_b.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w1}}) &&
+          write_shard(td_b.dir / "model-00001-of-00001.safetensors", ts1) &&
           write_text(td_c.dir / "config.json", cfg1) &&
-          write_shard(td_c.dir / "model-00001-of-00001.safetensors", {{"w", "BF16", {8, 8}, w2}}),
+          write_shard(td_c.dir / "model-00001-of-00001.safetensors", ts2),
           "conv_hash: write HF directory fixtures");
     const uint64_t seed = 0x123456789abcdef0ull;
     const uint64_t ha1 = conversation_store_hash_file(from_path(td_a.dir), seed);
@@ -782,10 +784,10 @@ void test_conversation_store_hash_dir() {
     check(ha1 != hb, "conv_hash: distinct config.json yields distinct directory identity");
     check(ha1 != hc, "conv_hash: identical-size shard byte change yields distinct directory identity");
     check(ha1 != he, "conv_hash: populated HF directory differs from empty directory");
-    std::string home;
-    if (const char* up = std::getenv("USERPROFILE")) home = up;
-    else if (const char* hm = std::getenv("HOME")) home = hm;
-    if (!home.empty()) {
+    const char* env_home = std::getenv("USERPROFILE");
+    if (!env_home || !env_home[0]) env_home = std::getenv("HOME");
+    if (env_home && env_home[0]) {
+        const std::string home(env_home);
         const fs::path snap = to_path(home) / ".cache" / "huggingface" / "hub" /
                               "models--Cadododoom--Qwen3.6-35B-A3B-TextOnly-FP4" / "snapshots" /
                               "d5a133031b08a21f59c8c57478c1ef1134e66e64";
@@ -811,10 +813,10 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--dump") == 0) dump_root = argv[i + 1];
 
     // Check explicit --model <label> <path> args or default local HF cache paths if present.
-    std::string home;
-    if (const char* up = std::getenv("USERPROFILE")) home = up;
-    else if (const char* hm = std::getenv("HOME")) home = hm;
-    if (!home.empty()) {
+    const char* env_home = std::getenv("USERPROFILE");
+    if (!env_home || !env_home[0]) env_home = std::getenv("HOME");
+    if (env_home && env_home[0]) {
+        const std::string home(env_home);
         const fs::path hub = to_path(home) / ".cache" / "huggingface" / "hub";
         test_snapshot("cado35", from_path(hub / "models--Cadododoom--Qwen3.6-35B-A3B-TextOnly-FP4" / "snapshots" / "d5a133031b08a21f59c8c57478c1ef1134e66e64"),
                       173, false, true, dump_root.empty() ? "" : from_path(to_path(dump_root) / "cado35"));

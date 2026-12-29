@@ -379,6 +379,180 @@ bool phase_sampler_apply_checks() {
     ps.apply(ans);
     return (ans.temperature == 0.7f && !ans.greedy) || fail_msg("D-10(e) post-</think>");
 }
+
+bool pending_rls_queue_parity_checks() {
+    using basalt::core::ExpertDispatch;
+    using basalt::core::RlsCachePolicy;
+    // Test both L=1 consecutive windows with identical tok_row=0 (must NOT coalesce across windows!) and L=4 multi-slot spans.
+    for (int L : {1, 4}) {
+        constexpr int E = 64, K = 8;
+        ExpertDispatch d_imm, d_q;
+        d_imm.n_expert = d_q.n_expert = E;
+        d_imm.usage.assign((size_t) (L * E), 0.0f);
+        d_q.usage.assign((size_t) (L * E), 0.0f);
+        RlsCachePolicy rls_imm(L, E), rls_q(L, E);
+        std::vector<std::pair<int32_t, int32_t>> q_rows;
+        std::vector<int32_t> q_ids;
+        for (int w = 0; w < 8; ++w) {
+            const int n_rows = (w < 4) ? 1 : 6;
+            const float wt = (w % 2 == 0) ? 1.0f : 0.75f;
+            d_imm.pending_weight = d_q.pending_weight = wt;
+            for (int l = 0; l < L; ++l) {
+                for (int row = 0; row < n_rows; ++row) {
+                    for (int j = 0; j < K; ++j) {
+                        const int32_t ex = (w * 11 + l * 7 + row * 5 + j * 3) % E;
+                        d_imm.pending_routes.push_back({l, row, ex});
+                        d_q.pending_routes.push_back({l, row, ex});
+                    }
+                }
+            }
+            std::pair<int, int> spans[2];
+            size_t n_sp = 0;
+            if (n_rows == 1) {
+                spans[n_sp++] = {0, 1};
+            } else {
+                spans[n_sp++] = {0, 2};
+                spans[n_sp++] = {3, 2};
+            }
+            basalt::core::commit_usage_ranges(d_imm, {spans, n_sp}, &rls_imm);
+            basalt::core::commit_usage_ranges_with(d_q, {spans, n_sp}, [&](int32_t layer, const int32_t* ids, int n) {
+                if (layer < 0 || layer >= rls_q.n_layers() || n <= 0) return;
+                q_rows.emplace_back(layer, (int32_t) n);
+                q_ids.insert(q_ids.end(), ids, ids + n);
+            });
+        }
+        size_t off = 0;
+        for (const auto& [layer, count] : q_rows) {
+            rls_q.update_layer(layer, q_ids.data() + off, nullptr, count);
+            off += (size_t) count;
+        }
+        if (off != q_ids.size() || d_imm.usage != d_q.usage) return fail_msg("pending RLS queue usage parity");
+        for (int l = 0; l < L; ++l) {
+            if (rls_imm.step(l) != rls_q.step(l)) return fail_msg("pending RLS queue step count parity");
+            for (int e = 0; e < E; ++e) {
+                if (std::bit_cast<uint64_t>(rls_imm.score(l, e)) != std::bit_cast<uint64_t>(rls_q.score(l, e)) ||
+                    std::bit_cast<uint64_t>(rls_imm.score_before(l, e)) != std::bit_cast<uint64_t>(rls_q.score_before(l, e)))
+                    return fail_msg("pending RLS queue bit-identical score parity");
+            }
+        }
+    }
+    return true;
+}
+
+bool one_hit_cold_miss_churn_checks() {
+    using basalt::core::RlsCachePolicy;
+    using basalt::models::qwen4exp::serve::sync_rls_scores;
+    // 1. Direct steady-state L=60, E=512 churn scenario: 300+ 1-hit cold misses spiked to 10.15f by kGammaFast*U_l/S_l.
+    {
+        constexpr int L = 60, E = 512;
+        std::vector<float> usage((size_t) L * E, 0.0f), scores((size_t) L * E, 0.0f);
+        std::vector<int32_t> res((size_t) L * E, -1), prof((size_t) L * E, 0);
+        for (int l = 0; l < L; ++l) {
+            const size_t off = (size_t) l * E;
+            for (int e = 0; e < E; ++e) prof[off + e] = e;
+            // Warm resident experts [0..255] with steady-state scores in [2.0, 5.0] (not dead).
+            for (int e = 0; e < 256; ++e) {
+                res[off + e] = e;
+                usage[off + e] = 5.0f;
+                scores[off + e] = 2.0f + (float) (e % 32) * 0.1f;
+            }
+            // Six 1-hit cold misses per layer (360 total across L=60) spiked to 10.15f by RLS!
+            for (int e = 256; e < 262; ++e) {
+                usage[off + e] = 1.0f;
+                scores[off + e] = 10.15f;
+            }
+        }
+        SwapRanker ranker;
+        std::vector<Swap> swaps;
+        const SwapRankInput in{L, E, usage, res, prof, {}, {}, scores};
+        const bool sat = ranker.across(in, /*base=*/96, /*cap=*/384, /*saturation=*/192, swaps);
+        if (sat || !swaps.empty()) return fail_msg("1-hit cold miss must not enter cand_ or saturate across()");
+        const bool sat_bl = ranker.by_layer(in, 0.0f, 384, 192, swaps);
+        if (sat_bl || !swaps.empty()) return fail_msg("1-hit cold miss must not enter by_layer()");
+
+        // Dead victims (< 0.5f) allow at most once_cap=16 one-hit fills and STILL must not trigger saturation.
+        for (int l = 0; l < 24; ++l) scores[(size_t) l * E + 0] = 0.0f;
+        const bool sat_once = ranker.across(in, /*base=*/96, /*cap=*/384, /*saturation=*/192, swaps);
+        if (sat_once || swaps.size() > 16) return fail_msg("1-hit cold miss once_ fill must stay capped <= 16 and unsaturated");
+    }
+    // 2. End-to-end RlsCachePolicy + sync_rls_scores steady-state U_l ~ 1,380 with 1-hit misses vs multi-hit promotions.
+    {
+        constexpr int E = 256, C = 128, K = 10;
+        RlsCachePolicy rls(1, E);
+        std::vector<float> usage(E, 0.0f), scores(E, 0.0f);
+        std::vector<int32_t> res(E, -1), prof(E, 0);
+        for (int e = 0; e < E; ++e) prof[e] = e;
+        for (int e = 0; e < C; ++e) res[e] = e;
+        int32_t re[K];
+        // Realistic bursty resident routing (~20 tokens per adapt_every=4 windows -> U_l ~ 1,330, high fast weight).
+        for (int step = 0; step < 300; ++step) {
+            const int hot_base = ((step / 8) * K) % C;
+            for (int j = 0; j < K; ++j) {
+                re[j] = (hot_base + j) % C;
+                usage[(size_t) re[j]] += 1.0f;
+            }
+            rls.update_layer(0, re, nullptr, K);
+            if ((step + 1) % 20 == 0) for (float& v : usage) v *= 0.85f;
+        }
+        // Inject 10 brand-new 1-hit cold misses (usage == 1.0f) so RLS spikes their calibrated score well above 1.5f.
+        for (int j = 0; j < K; ++j) {
+            re[j] = 160 + j;
+            usage[(size_t) re[j]] = 1.0f;
+        }
+        rls.update_layer(0, re, nullptr, K);
+        sync_rls_scores(rls, usage, scores);
+        if (!(scores[160] > 5.0f)) {
+            std::printf("FAIL end-to-end 1-hit cold miss spike setup (scores[160]=%.3f th0=%.3f)\n",
+                        scores[160], rls.theta(0)[0]);
+            return false;
+        }
+        SwapRanker ranker;
+        std::vector<Swap> swaps;
+        const SwapRankInput in1{1, E, usage, res, prof, {}, {}, scores};
+        const bool sat1 = ranker.across(in1, 4, 16, 8, swaps);
+        if (sat1) return fail_msg("end-to-end 1-hit misses must not saturate");
+        for (const Swap& s : swaps)
+            if (s.in >= 160 && s.in < 170) return fail_msg("end-to-end 1-hit miss must not evict warm resident");
+        ranker.by_layer(in1, 0.0f, 16, 8, swaps);
+        for (const Swap& s : swaps)
+            if (s.in >= 160 && s.in < 170) return fail_msg("end-to-end 1-hit miss must not enter by_layer()");
+
+        // Now give experts {200, 201} genuine multi-hit usage (>= 2.0f) where 201 is hotter in RLS than 200 despite lower raw usage.
+        usage[200] = 4.0f;
+        usage[201] = 2.0f;
+        int32_t m1[K];
+        for (int j = 0; j < K; ++j) m1[j] = (j == 0) ? 200 : ((j * 7) % C);
+        rls.update_layer(0, m1, nullptr, K);
+        for (int s = 0; s < 5; ++s) {
+            for (int j = 0; j < K; ++j) re[j] = (s * K + j) % C;
+            rls.update_layer(0, re, nullptr, K);
+        }
+        int32_t m2[K];
+        for (int j = 0; j < K; ++j) m2[j] = (j == 0) ? 201 : ((j * 11) % C);
+        rls.update_layer(0, m2, nullptr, K);
+        rls.update_layer(0, m2, nullptr, K);
+        sync_rls_scores(rls, usage, scores);
+        if (!(scores[201] > scores[200])) return fail_msg("multi-hit RLS ranking setup");
+        const SwapRankInput in2{1, E, usage, res, prof, {}, {}, scores};
+        ranker.across(in2, 4, 16, 8, swaps);
+        if (swaps.empty() || swaps[0].in != 201) return fail_msg("multi-hit expert must be ranked/promoted first by RLS across()");
+        ranker.by_layer(in2, 0.0f, 16, 8, swaps);
+        if (swaps.empty() || swaps[0].in != 201) return fail_msg("multi-hit expert must be ranked/promoted first by RLS by_layer()");
+    }
+    // 3. Exercise sync_rls_scores() heap fallback branch when E > 1024.
+    {
+        constexpr int E = 1100;
+        RlsCachePolicy rls(1, E);
+        std::vector<float> usage(E, 0.0f), scores;
+        const int32_t ids[4] = {0, 512, 1024, 1099};
+        for (int32_t e : ids) usage[(size_t) e] = 4.0f;
+        rls.update_layer(0, ids, nullptr, 4);
+        sync_rls_scores(rls, usage, scores);
+        if (scores.size() != (size_t) E || std::fabs(scores[1099] - 4.0f) > 1e-4f || scores[1050] != 0.0f)
+            return fail_msg("sync_rls_scores E > 1024 heap fallback");
+    }
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -439,6 +613,7 @@ int main() {
     if (!snapshot_checks(bench_tables.front())) return 1;
     if (!deferred_usage_checks() || !prompt_seed_residual_checks()) return 1;
     if (!rls_soak_and_snapshot_checks() || !phase_sampler_apply_checks()) return 1;
+    if (!pending_rls_queue_parity_checks() || !one_hit_cold_miss_churn_checks()) return 1;
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;
