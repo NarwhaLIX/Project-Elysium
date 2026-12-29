@@ -54,9 +54,7 @@ public:
     ~Session() override;
     bool init(std::string& err);
 
-    int max_window() const override {
-        return block_ || drafter_ || (m_.o.cpu_mtp && m_.cpu_mtp) ? std::clamp(m_.o.spec, 1, kWindow) : 1;
-    }
+    int max_window() const override { return std::clamp(m_.o.spec, 1, kWindow); }
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }

@@ -120,11 +120,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "-r") o.reps = next_int();
         else if (a == "--seed") {
             const std::string v = next("--seed");
+            if (!err.empty()) return false;
             const auto res = std::from_chars(v.data(), v.data() + v.size(), o.seed);
-            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() || o.seed == 0) {
-                err = "--seed needs a positive unsigned 64-bit integer";
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size()) {
+                err = "--seed needs an unsigned 64-bit integer";
                 return false;
             }
+            o.seed_set = true;
         } else if (a == "--kld-t") { o.kld_t = next_int(); o.quality_mod_set = true; }
         else if (a == "--smoke") { o.smoke = true; o.quality_mod_set = true; }
         else if (a == "--quality-top") { o.quality_top = next_int(); o.quality_mod_set = true; }
@@ -187,7 +189,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
                         : !o.config.empty() ? "--config"
                         : o.quality ? "--quality" : o.kld ? "--kld" : o.quality_mod_set ? "--quality / --kld options"
                         : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
-                        : o.seed ? "--seed" : o.no_windows ? "--no-windows"
+                        : o.seed_set ? "--seed" : o.no_windows ? "--no-windows"
                         : o.format != "md" ? "-o" : nullptr;   // engine flags (--set, others) are refused in main, which can ask the engine
         if (bad != nullptr) {
             err = std::string("--community runs the fixed preset: ") + bad + " would make the row incomparable";

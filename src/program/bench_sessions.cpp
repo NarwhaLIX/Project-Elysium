@@ -8,11 +8,11 @@ namespace {
 
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
-std::string sampling_keys(double temperature, unsigned long long seed) {
+std::string sampling_keys(double temperature, unsigned long long seed, bool seed_set) {
     std::string k;
     if (temperature > 0.0) k += fmt(" temperature=%.17g", temperature);
     k += " top_p=0.95 top_k=20";
-    if (seed) k += " seed=" + std::to_string(seed);
+    if (seed_set) k += " seed=" + std::to_string(seed);
     return k;
 }
 
@@ -169,7 +169,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         }
         // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
         // only random part of a prefill prompt); without it the prompts differ between invocations as before
-        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+        std::mt19937_64 rng(o.seed_set ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull + (o.seed == 0 ? 1ull : 0ull)
                                        : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
                                              ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
@@ -272,7 +272,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 Result r;
                 r.name = kDecode[i].name;
                 r.run = run;
-                std::string keys = sampling_keys(kDecode[i].temperature, o.seed);
+                std::string keys = sampling_keys(kDecode[i].temperature, o.seed, o.seed_set);
                 if (kDecode[i].grammar != nullptr) {
                     keys += " grammar=";
                     keys += kDecode[i].grammar;

@@ -23,9 +23,11 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <initializer_list>
 #include <cstddef>
 #include <vector>
@@ -204,9 +206,24 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
+static inline bool ozaki_planes_act_ok(const Model& m, int type, int64_t cols) {
+    return type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill && (cols & 63) == 0;
+}
+static inline bool ozaki_planes_gemm_ok(const Model& m, const Linear& l) {
+    return ozaki_planes_act_ok(m, l.type, l.cols) && (l.rows & 127) == 0;
+}
+
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
 static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+    if (ozaki_planes_gemm_ok(m, l)) {
+        prefill::fp4::ozaki_dense_planes_gemm(l.w, l.scale, m.cs.a4, T, l.rows, l.cols, y, nullptr, l.rows, s, false);
+        return;
+    }
+    if (ozaki_planes_act_ok(m, l.type, l.cols)) {
+        basalt::log::error("basalt", "dense: NVFP4 planes rows %lld not a multiple of 128", (long long) l.rows);
+        std::abort();
+    }
     const void* xq = m.cs.xq;
     if (l.type == kTypeBf16 || l.type == kTypeNvfp4Split ||
         (l.type == kTypeF8 && !m.o.lossy_fp8_prefill) || (l.type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill)) {
@@ -242,6 +259,10 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
 // planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
 static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
+    if (ozaki_planes_act_ok(m, type, cols)) {
+        prefill::fp4::ozaki_quantize_f32(x, nullptr, T, cols, cols, b.a4, s);
+        return;
+    }
     if (type == kTypeBf16 || type == kTypeNvfp4Split ||
         (type == kTypeF8 && !m.o.lossy_fp8_prefill) || (type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill))
         lossless_chunk_act(m, x, type, cols, T, s);
@@ -417,6 +438,15 @@ static inline void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStrea
 // residual in their epilogue (in fp32, rounded once), others through tmp
 static inline void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
+    if (ozaki_planes_gemm_ok(m, l)) {
+        if (cols != l.cols) {
+            basalt::log::error("basalt", "dense: NVFP4 planes cols mismatch (%lld vs %lld)", (long long) cols, (long long) l.cols);
+            std::abort();
+        }
+        prefill::fp4::ozaki_quantize_f32(a, nullptr, T, cols, cols, b.a4, s);
+        prefill::fp4::ozaki_dense_planes_gemm(l.w, l.scale, b.a4, T, l.rows, cols, nullptr, residual(b), l.rows, s, true);
+        return;
+    }
     chunk_act(m, a, l.type, cols, T, s);
     if (l.type == kTypeF8 && m.o.lossy_fp8_prefill) {
         chunk_residual_f8(m, l, T, s);

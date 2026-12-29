@@ -16,10 +16,6 @@ using namespace detail;
 
 namespace {
 
-bool ozaki_type40_enabled(bool lossy, const kernels::TpSync* tp_sync) {
-    return !lossy && tp_sync == nullptr && ((N | FF) & 127) == 0 && (((size_t) FF / 64u) * 36u) % 8u == 0u;
-}
-
 void run_ozaki_type40_batch(const uint8_t* const* blob_ptrs, int n, const int32_t* bounds, int32_t* blk_off,
                             unsigned long long* blobs, const int32_t* ids, const void* a4x, int64_t a4x_rows,
                             uint16_t* h_bf16, void* a4h, int64_t a4h_rows, int64_t max_rows, const int32_t* q_begin,
@@ -48,7 +44,6 @@ void run_ozaki_type40_batch(const uint8_t* const* blob_ptrs, int n, const int32_
 }  // namespace
 
 bool Prefill::Run::Chunk::Experts::fp4_fused() {
-    const bool ozaki_ok = ozaki_type40_enabled(m.lossy_fp4_prefill, m.tp_sync);
     if (static bool said = false; !said) {
         said = true;
         basalt::log::info("basalt", ozaki_ok ? "prompt experts on lossless Ozaki-S3 Type-40 NVFP4 kernels (GPU-grouped)"
@@ -129,7 +124,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             run_ozaki_type40_batch(b.blob, b.n, off_dev + e0, fp.blk_off, fp.blobs, m.src_dev, fp.a4x, T,
                                    reinterpret_cast<uint16_t*>(m.H), fp.a4h, T * K, T * K, off_dev + e0,
                                    off_dev + e0 + b.n, f.down_off, f.bytes - f.tail, tma ? nullptr : m.Dm,
-                                   tma ? reinterpret_cast<uint16_t*>(m.Dm) : nullptr, T * K <= (int64_t) E * 5, m.cs);
+                                   tma ? reinterpret_cast<uint16_t*>(m.Dm) : nullptr, T * K <= (int64_t) E * 12, m.cs);
         } else {
             fp4::run_batch(b, m.cs);
         }
@@ -170,7 +165,7 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
                 fp4::rebase(m.bounds_dev + fp4_j0 + i0, n, fp.rel, m.cs);
                 run_ozaki_type40_batch(fp4_blob + i0, n, fp.rel, fp.blk_off, fp.blobs, m.src_dev + r0, fp.a4x, T,
                                        reinterpret_cast<uint16_t*>(m.H), fp.a4h, nr, nr, nullptr, nullptr,
-                                       f.down_off, f.bytes - f.tail, m.Dm + r0 * N, nullptr, nr <= (int64_t) n * 5, m.cs);
+                                       f.down_off, f.bytes - f.tail, m.Dm + r0 * N, nullptr, nr <= (int64_t) n * 12, m.cs);
             }
             i0 += n;
         }

@@ -24,6 +24,13 @@ cudaError_t copy_stage_spans(const uint8_t* stage_dev, const SpanCopy* spans, in
             ce != cudaSuccess) return ce;
     return cudaSuccess;
 }
+void ensure_zero_row(float*& zero_row, int n_embd) {
+    if (zero_row != nullptr || n_embd <= 0) return;
+    if (cudaMalloc((void**) &zero_row, (size_t) n_embd * sizeof(float)) == cudaSuccess &&
+        cudaMemset(zero_row, 0, (size_t) n_embd * sizeof(float)) == cudaSuccess) return;
+    (void) cudaGetLastError();
+    if (zero_row != nullptr) { cudaFree(zero_row); zero_row = nullptr; }
+}
 }  // namespace
 
 bool ExpertTier::open_direct_staging(uint64_t max_blob) {
@@ -74,6 +81,22 @@ bool ExpertTier::bind_direct_staging() {
             stage_dev_ = nullptr;
         }
     }
+    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) ensure_zero_row(zero_row_, s_.n_embd);
+    return true;
+}
+
+bool ExpertTier::ensure_direct_overflow(int need_slots) {
+    if (need_slots <= 0) return true;
+    if (need_slots <= direct_overflow_slots_ && direct_overflow_buf_ != nullptr) return true;
+    if (stage_stride_ == 0) return false;
+    if (reads_.busy()) { std::string rerr; (void) reads_.wait(rerr); }
+    const size_t bytes = (size_t) need_slots * (size_t) stage_stride_;
+    uint8_t* buf = static_cast<uint8_t*>(platform::alloc_aligned(bytes, 65536));
+    if (buf == nullptr) return false;
+    std::memset(buf, 0, bytes);
+    if (direct_overflow_buf_ != nullptr) platform::free_aligned(direct_overflow_buf_);
+    direct_overflow_buf_ = buf;
+    direct_overflow_slots_ = need_slots;
     return true;
 }
 
@@ -92,6 +115,11 @@ void ExpertTier::close_direct_staging() {
         if (stage_direct_registered_) { reads_.unregister_staging_buffer(); stage_direct_registered_ = false; }
         if (stage_aligned_alloc_) { platform::free_aligned(stage_buf_); stage_aligned_alloc_ = false; }
         stage_buf_ = nullptr; stage_dev_ = nullptr;
+    }
+    if (direct_overflow_buf_) {
+        platform::free_aligned(direct_overflow_buf_);
+        direct_overflow_buf_ = nullptr;
+        direct_overflow_slots_ = 0;
     }
     stage_stride_ = stage_bytes_ = 0; stage_head_ = 0;
     direct_pending_.clear();
@@ -283,20 +311,19 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             return na > nb;
         });
     }
+    const int max_overflow = std::max(0, n_ord - kStageSlots);
+    if (max_overflow > 0) (void) ensure_direct_overflow(max_overflow);
     blobs_.clear();
     direct_pending_.clear();
-    int started = 0;
+    int started = 0, stage_used = 0, overflow_used = 0;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     for (int idx = 0; idx < n_ord; ++idx) {
         const int i = order[idx];
         const int e = lk.experts[i];
-        // Duplicate expert in the same lookup: reuse the slot already queued in this batch.
+        // Duplicate expert in the same lookup: reuse the VRAM promotion or CPU read already queued in this batch.
         int32_t dup_slot = -1;
         for (const DirectPending& dp : direct_pending_) {
-            if (dp.expert == e) {
-                dup_slot = dp.vram_slot;
-                break;
-            }
+            if (dp.expert == e) { dup_slot = dp.vram_slot; break; }
         }
         if (dup_slot >= 0) {
             lk.dev[i] = slot_ptr(dup_slot);
@@ -307,28 +334,69 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             ++started;
             continue;
         }
-        if ((int) blobs_.size() >= kStageSlots) break;
-        const uint64_t bytes = blob_bytes_at(layer, e);
-        uint64_t best = ~0ull;
-        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
-        if (vslot < 0 || best == tick_) continue;
+        int dup_prev = -1;
+        for (int p = 0; p < idx; ++p) {
+            const int prev = order[p];
+            if ((lk.reading[prev] || lk.dropped[prev]) && lk.experts[prev] == e) { dup_prev = prev; break; }
+        }
+        if (dup_prev >= 0) {
+            if (lk.reading[dup_prev]) {
+                lk.host[i] = lk.host[dup_prev];
+                lk.reading[i] = true;
+                read_index_[i] = read_index_[dup_prev];
+            } else {
+                lk.host[i] = nullptr;
+                lk.dropped[i] = true;
+                --cpu_;
+                ++dropped_;
+            }
+            continue;
+        }
+        if (stage_used >= kStageSlots) {
+            uint8_t* dst = (direct_overflow_buf_ != nullptr && overflow_used < direct_overflow_slots_)
+                               ? (direct_overflow_buf_ + (size_t) overflow_used * (size_t) stage_stride_)
+                               : nullptr;
+            if (dst != nullptr && (int) blobs_.size() < kMaxK) {
+                ++overflow_used;
+                const int bi = (int) blobs_.size();
+                blobs_.push_back(make_read_blob(layer, e, dst, &read_states_[bi]));
+                lk.host[i] = dst;
+                lk.reading[i] = true;
+                read_index_[i] = bi;
+            } else {
+                ensure_zero_row(zero_row_, s_.n_embd);
+                basalt::log::error(s_.area.c_str(), "direct SSD overflow staging unavailable for layer %d expert %d; dropping", layer, e);
+                tier_failed_ = true;
+                lk.host[i] = nullptr;
+                lk.dropped[i] = true;
+                --cpu_;
+                ++dropped_;
+            }
+            continue;
+        }
         const int ss = stage_head_;
         stage_head_ = (stage_head_ + 1) % kStageSlots;
+        ++stage_used;
         if (stage_in_flight_[ss]) {
             cudaEventSynchronize(stage_ev_[ss]);
             stage_in_flight_[ss] = false;
         }
-        const int32_t old_e = owner_[(size_t) vslot];
-        uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
+        const uint64_t bytes = blob_bytes_at(layer, e);
+        uint64_t best = ~0ull;
+        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
+        const bool can_evict = vslot >= 0 && best != tick_;
+        const int32_t old_e = can_evict ? owner_[(size_t) vslot] : -1;
+        uint8_t* stage = stage_buf_ + (size_t) ss * (size_t) stage_stride_;
         blobs_.push_back(make_read_blob(layer, e, stage));
-        // Apply the same admission margin, Belady Shield, and RLS >= 1.10x hysteresis as promote().
+        // Apply the same admission margin, Belady Shield, and RLS >= 1.10x hysteresis as promote(); when no VRAM
+        // slot is evictable (!can_evict), still serve via CPU from the staged slot so lk.host is never null.
         const double admit_ratio = 1.0 + (double) std::max(0.0f, s_.admit_hysteresis);
         const bool rls_blocked = old_e >= 0 && rls_ &&
                                  (rls_->is_protected(layer, old_e) ||
                                   (rls_active() && !rls_->allows_admit(layer, e, old_e, admit_ratio, /*pre_touch=*/true)));
-        if ((s_.admit_uses > 0 && !lk.again[i]) ||
+        if (!can_evict || (s_.admit_uses > 0 && !lk.again[i]) ||
             (old_e >= 0 && s_.admit_margin > 0 && !looks_.empty() &&
-             looks_[base + e] < looks_[base + old_e] + s_.admit_margin) || rls_blocked) {
+             looks_[base + (size_t) e] < looks_[base + (size_t) old_e] + s_.admit_margin) || rls_blocked) {
             lk.host[i] = stage;
             lk.reading[i] = true;
             // CPU dispatch waits on this blob, including when a GPU read precedes it.

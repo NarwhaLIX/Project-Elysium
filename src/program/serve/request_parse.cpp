@@ -34,7 +34,8 @@ Flow Request::parse() {
     req_top_p = 1.0f;
     req_top_k = 0;    // absent: no top-k limit (the whole vocabulary)
     req_seed = 0;
-    req_seed_given = false;   // absent: a seed from the clock
+    req_seed_given = false;   // absent: inherit server --seed, else a seed from the CSPRNG
+    req_seed_bad = false;
     req_min_p = 0.0f;
     req_penalty_repeat = 1.0f;
     req_penalty_freq = 0.0f;
@@ -126,7 +127,10 @@ Flow Request::parse() {
             else if (key == "dyna_exp") req_dyna_exp = fv;
             else if (key == "sm_f") req_smooth_factor = fv;
             else if (key == "sm_c") req_smooth_curve = fv;
-            else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
+            else if (key == "seed") {
+                if (parse_request_seed(std::string_view(tok).substr(eq + 1), req_seed)) req_seed_given = true;
+                else req_seed_bad = true;
+            }
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
@@ -170,18 +174,14 @@ Flow Request::parse() {
              ((req_tfs > 0.0f && req_tfs < 1.0f) || (req_typical > 0.0f && req_typical < 1.0f) || req_top_a > 0.0f ||
               req_xtc_prob > 0.0f || req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f))
         bad = "tfs, typ, top_a, xtc_p, dyna_*, sm_f: start the engine with --more-samplers on";
-    else if ((req_tfs > 0.0f && req_tfs < 1.0f) || (req_typical > 0.0f && req_typical < 1.0f) || req_top_a > 0.0f ||
-             req_xtc_prob > 0.0f) {
-        // the list filters run on the top_k survivors (koboldcpp's chain applies them after top_k too); the
-        // wide path (top_k off or over 64) does not carry them
-        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
-            bad = "tfs, typ, top_a, xtc_p: the list filters need top_k 1..64";
-    } else if (req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f) {
-        // dynatemp and smoothing reshape the list the pick softmaxes; the engine implements them on the
-        // narrow path only (the same list scope), so they are refused on the wide path too
-        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
-            bad = "dyna_lo/dyna_hi, sm_f: the dynamic temperature needs top_k 1..64";
-    }
+    else if (req_seed_bad) bad = "seed: an integer in [-2^63, 2^64-1]";
+    else if (((req_tfs > 0.0f && req_tfs < 1.0f) || (req_typical > 0.0f && req_typical < 1.0f) || req_top_a > 0.0f ||
+              req_xtc_prob > 0.0f) &&
+             (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax))
+        bad = "tfs, typ, top_a, xtc_p: the list filters need top_k 1..64";
+    else if ((req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f) &&
+             (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax))
+        bad = "dyna_lo/dyna_hi, sm_f: the dynamic temperature needs top_k 1..64";
     else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
     if (bad != nullptr) {

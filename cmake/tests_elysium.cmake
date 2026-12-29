@@ -17,6 +17,14 @@ basalt_embed_manifest(safetensors_tokenizer_test)
 basalt_cpu_test(NAME safetensors_tokenizer_test COMMAND safetensors_tokenizer_test)
 set_tests_properties(safetensors_tokenizer_test PROPERTIES TIMEOUT 120)
 
+add_executable(nvfp4_planes_ozaki_parity tests/kernels/nvfp4_planes_ozaki_parity.cu)
+set_target_properties(nvfp4_planes_ozaki_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(nvfp4_planes_ozaki_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(nvfp4_planes_ozaki_parity PRIVATE prefill_fp4 kernels core warnings ${_gpu_runtime_target})
+basalt_embed_manifest(nvfp4_planes_ozaki_parity)
+basalt_gpu_test(NAME nvfp4_planes_ozaki_parity COMMAND nvfp4_planes_ozaki_parity)
+set_tests_properties(nvfp4_planes_ozaki_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(nvfp4_split_ozaki_parity tests/kernels/nvfp4_split_ozaki_parity.cu)
 set_target_properties(nvfp4_split_ozaki_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(nvfp4_split_ozaki_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -166,6 +174,29 @@ target_link_libraries(dekker_ring_test PRIVATE kernels_cpu platform warnings)
 basalt_embed_manifest(dekker_ring_test)
 basalt_cpu_test(NAME dekker_ring_test COMMAND dekker_ring_test)
 set_tests_properties(dekker_ring_test PROPERTIES TIMEOUT 120)
+
+add_executable(e1_seed_and_direct_hf_test
+  tests/program/e1_seed_and_direct_hf_test.cpp
+  src/program/cli/arguments.cpp
+  src/program/bench_options.cpp
+  src/program/quality_suite.cpp)
+target_include_directories(e1_seed_and_direct_hf_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/program
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/program/cli
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/program/serve
+  ${CMAKE_BINARY_DIR}/stamp
+  ${CMAKE_BINARY_DIR}/generated
+  ${_gpu_include_directories})
+target_link_libraries(e1_seed_and_direct_hf_test PRIVATE serve_shared engine_session model platform warnings ${_gpu_runtime_target})
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+  target_compile_definitions(e1_seed_and_direct_hf_test PRIVATE BASALT_HAS_QWEN35=1)
+  target_link_libraries(e1_seed_and_direct_hf_test PRIVATE model_qwen35)
+endif()
+add_dependencies(e1_seed_and_direct_hf_test git_stamp)
+basalt_embed_manifest(e1_seed_and_direct_hf_test)
+basalt_cpu_test(NAME e1_seed_and_direct_hf_test COMMAND e1_seed_and_direct_hf_test)
+set_tests_properties(e1_seed_and_direct_hf_test PROPERTIES TIMEOUT 60)
 
 add_executable(expert_f32_repro_parity tests/kernels/expert_f32_repro_parity.cu src/program/cli/arguments.cpp)
 target_include_directories(expert_f32_repro_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/cli ${_gpu_include_directories})

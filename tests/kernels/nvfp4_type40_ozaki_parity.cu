@@ -294,12 +294,13 @@ void test_qwen4exp_layout_containment() {
     Prefill::set_stream_all_min(2048); Prefill::set_ring_depth(256);
     for (bool hc_bf16 : {false, true}) { g.hc_bf16 = hc_bf16;
         for (int64_t ff : {int64_t{320}, int64_t{640}}) { g.n_ff = ff;
-            for (int64_t T : {int64_t{1024}, int64_t{2048}, int64_t{8192}})
+            for (int64_t T : {int64_t{1}, int64_t{64}, int64_t{256}, int64_t{512}, int64_t{1023},
+                              int64_t{1024}, int64_t{2048}, int64_t{8192}})
                 for (bool src : {false, true}) { uint64_t u = 0, c = 0; if (!Prefill::layout_fits(g, ss, T, src, &u, &c, false)) ok = false; }
         }
     }
     ss.qsa_states = nullptr;
-    check(ok, "W7-TG-11 qwen4exp Prefill::layout_fits() m.Hq containment (hc_bf16 x T={1024,2048,8192} x FF={320,640})");
+    check(ok, "W7-TG-11 qwen4exp Prefill::layout_fits() m.Hq containment (hc_bf16 x T={1..8192} x FF={320,640})");
 }
 #endif
 }  // namespace

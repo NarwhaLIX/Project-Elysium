@@ -37,7 +37,9 @@ struct CommonOptions {
     /// that spills raises it (#1076).  0 = never.
     int stall_seconds = model::flag_default::stall_seconds;
     bool greedy = true;
+    bool greedy_given = false;
     uint64_t seed = (uint64_t) model::flag_default::seed;
+    bool seed_given = false;
     int top_k = model::flag_default::top_k;
     float top_p = (float) model::flag_default::top_p;
     float temperature = (float) model::flag_default::temperature;

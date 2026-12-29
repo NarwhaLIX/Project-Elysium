@@ -497,7 +497,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                      (((size_t) f.n_ff / 64u) * 36u) % 8u == 0u;
             const char* prefill_mode =
                 mx8 ? "MXFP8 tensor cores"
-                    : nvfp4_ozaki ? "Ozaki-S3 NVFP4 (T>=1024) / MMQ"
+                    : nvfp4_ozaki ? "Ozaki-S3 NVFP4"
                     : nvfp4 ? "NVFP4 tensor cores (T>=1024) / MMQ"
                     : mmq_ok ? "MMQ" : "dequant GEMM";
             const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode);

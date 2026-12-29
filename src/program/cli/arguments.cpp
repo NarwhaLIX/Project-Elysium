@@ -98,7 +98,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::image: o.images.push_back(text); break;
     case Flag::image_at: o.image_at.push_back(v.number); break;
     case Flag::image_pad_id: o.image_pad_id = v.number; o.image_pad_given = true; break;
-    case Flag::greedy: o.greedy = true; break;
+    case Flag::greedy:
+        o.greedy = true;
+        o.greedy_given = true;
+        break;
     case Flag::seed: {
         const std::string value = args.next(row.name);
         uint64_t s = 0;
@@ -108,7 +111,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             return 2;
         }
         o.seed = s;
-        o.greedy = false;
+        o.seed_given = true;
+        if (!o.greedy_given) o.greedy = false;
         break;
     }
     case Flag::top_k: o.top_k = (int) v.number; break;

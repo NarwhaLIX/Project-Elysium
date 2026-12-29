@@ -171,7 +171,8 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t widest = std::max<size_t>({2 * H, (size_t) g.n_ff, VD, AQ});
     const size_t xq_b = std::max({prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest), T * widest * 2});
     const size_t keep = 6 * T * H * 4 + H * 4 + xq_b + (size_t) kDequantSliceRows * widest * 2 +
-                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 6 * 256;
+                        std::max(prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest),
+                                 prefill::fp4::ozaki_a4_bytes((int64_t) T, (int64_t) widest)) + 2 * T * 4 + 6 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
@@ -413,8 +414,9 @@ bool Model::ensure_chunk_sized(int want_chunk, std::string& err) {
         b.hn = pre_arena.take<float>((T + 1) * H);
     }
     if (o.drafter == Drafter::Block) b.dacc = pre_arena.take<float>(T * H);
-    // the FP4 activations (fp4_dense) of the widest product input and their token scales
-    b.a4 = pre_arena.take_bytes(prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest));
+    // the FP4 activations (fp4_dense or Ozaki-S3) of the widest product input and their token scales
+    b.a4 = pre_arena.take_bytes(std::max(prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest),
+                                         prefill::fp4::ozaki_a4_bytes((int64_t) T, (int64_t) widest)));
     b.gs = pre_arena.take<float>(T);
     b.hmax = pre_arena.take<float>(T);
     const size_t phase = pre_arena.mark();

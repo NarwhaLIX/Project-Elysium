@@ -3,7 +3,35 @@
 
 #include "state.hpp"
 
+#include <charconv>
+
 namespace basalt::program::serve {
+
+inline bool parse_request_seed(std::string_view text, unsigned long long& out) {
+    if (text.empty()) return false;
+    if (text.front() == '-') {
+        int64_t sv = 0;
+        const auto res = std::from_chars(text.data(), text.data() + text.size(), sv);
+        if (res.ec != std::errc{} || res.ptr != text.data() + text.size()) return false;
+        out = static_cast<unsigned long long>(static_cast<uint64_t>(sv));
+        return true;
+    }
+    uint64_t uv = 0;
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), uv);
+    if (res.ec != std::errc{} || res.ptr != text.data() + text.size()) return false;
+    out = static_cast<unsigned long long>(uv);
+    return true;
+}
+inline void resolve_request_seed(const CommonOptions& o, float req_temperature, bool req_seed_given,
+                                 unsigned long long req_seed, basalt::kernels::SamplerParams& sp,
+                                 unsigned long long fallback_csprng) {
+    sp.greedy = o.greedy_given || req_temperature <= 0.0f;
+    if (o.greedy_given) { sp.temperature = 0.0f; sp.think_temperature = -1.0f; }
+    const bool has_seed = req_seed_given || o.seed_given;
+    sp.seed = req_seed_given ? req_seed : (o.seed_given ? (unsigned long long) o.seed : fallback_csprng);
+    sp.draw_drafts = !has_seed;
+    sp.use_gumbel_fgs = has_seed && !sp.greedy;
+}
 
 class Request {
 public:
@@ -27,6 +55,7 @@ protected:
     int req_top_k{};
     unsigned long long req_seed{};
     bool req_seed_given{};
+    bool req_seed_bad{};
     float req_min_p{};
     float req_penalty_repeat{};
     float req_penalty_freq{};

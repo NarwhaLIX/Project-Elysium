@@ -34,10 +34,11 @@ void ensure_dyn_smem(size_t smem) {
     }
 }
 
-template <bool PREFILL, bool SWIGLU, bool FLAT, int ROWS_N>
+template <bool PREFILL, bool SWIGLU, bool FLAT, int ROWS_N,
+          typename BLoader = oz::SplitType47Loader<SWIGLU, FLAT, ROWS_N>>
 void launch_ozaki(oz::OzakiKernelArgs a, int64_t y_blocks, cudaStream_t s) {
-    constexpr size_t kSmem = PREFILL ? (2u * (8u * 1152u + (size_t) ROWS_N * 72u))
-                                     : (2u * (1152u + (size_t) ROWS_N * 72u));
+    constexpr size_t kSmem = PREFILL ? (2u * (8u * 1152u + BLoader::kBStage))
+                                     : (2u * (1152u + BLoader::kBStage));
     static_assert(kSmem <= 73728u, "Ozaki-S3 SMEM must stay <= 73,728 B");
     constexpr const char* kWhat = PREFILL ? "ozaki prefill" : "ozaki smallm";
     if (y_blocks <= 0) return;
@@ -53,16 +54,16 @@ void launch_ozaki(oz::OzakiKernelArgs a, int64_t y_blocks, cudaStream_t s) {
     }
     const int64_t n_tiles = (a.N + ROWS_N - 1) / ROWS_N;
     if (n_tiles <= 0) return;
-    if constexpr (PREFILL) ensure_dyn_smem<oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N>>(kSmem);
-    else ensure_dyn_smem<oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N>>(kSmem);
+    if constexpr (PREFILL) ensure_dyn_smem<oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N, BLoader>>(kSmem);
+    else ensure_dyn_smem<oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N, BLoader>>(kSmem);
     constexpr int64_t kMaxGridY = 65535;
     for (int64_t y0 = 0; y0 < y_blocks;) {
         const int64_t chunk_y = std::min<int64_t>(kMaxGridY, y_blocks - y0);
         a.y_offset = y0;
         if constexpr (PREFILL) {
-            oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
+            oz::k_ozaki_s3_prefill<SWIGLU, FLAT, ROWS_N, BLoader><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
         } else {
-            oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
+            oz::k_ozaki_s3_smallm<SWIGLU, FLAT, ROWS_N, BLoader><<<dim3((unsigned) n_tiles, (unsigned) chunk_y, 1), 256, kSmem, s>>>(a);
         }
         ck_oz(cudaGetLastError(), kWhat);
         y0 += chunk_y;
@@ -155,6 +156,43 @@ void ozaki_dense_gemm(const uint8_t* w_codes, const uint8_t* w_scales, float w_w
         const int64_t yb = (M + oz::kLargeBlkTokens - 1) / oz::kLargeBlkTokens;
         if (narrow_n) launch_ozaki<true, false, false, 128>(a, yb, s);
         else launch_ozaki<true, false, false, 256>(a, yb, s);
+    }
+}
+
+void ozaki_dense_planes_gemm(const void* w_planes, const float* w_ws2_dev, const void* a4,
+                             int64_t M, int64_t N, int64_t K, float* dst_f32, uint16_t* dst_bf16,
+                             int64_t ld_dst, void* stream, bool add_bf16) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (w_planes == nullptr || a4 == nullptr || (N & 127) != 0 || (K & 63) != 0) {
+        basalt::log::error("basalt", "prefill ozaki-fp4: planes invalid args (N=%lld K=%lld)",
+                           (long long) N, (long long) K);
+        core::end_engine(1);
+    }
+    oz::OzakiKernelArgs a{};
+    a.w_codes = static_cast<const uint8_t*>(w_planes);
+    a.w_scales = a.w_codes + ((size_t) N * (size_t) K) / 2;
+    a.w_ws2_dev = w_ws2_dev;
+    a.w_ws2 = 1.0f;
+    split_a4_ptrs(a4, M, K, a.a_codes, a.a_scales, a.a_gs);
+    a.dst_f32 = dst_f32;
+    a.dst_bf16 = dst_bf16;
+    a.M = M;
+    a.N = N;
+    a.K = K;
+    a.ld_dst = ld_dst;
+    a.add_bf16 = (add_bf16 && dst_bf16 != nullptr) ? 1 : 0;
+    const auto s = (cudaStream_t) stream;
+    if (M <= 3 * oz::kTSub) {
+        const int64_t yb = (M + oz::kTSub - 1) / oz::kTSub;
+        launch_ozaki<false, false, false, 128, oz::PlanesType45Loader<false, false, 128>>(a, yb, s);
+    } else {
+        const int64_t yb = (M + oz::kLargeBlkTokens - 1) / oz::kLargeBlkTokens;
+        const int64_t n256 = N / 256;
+        const bool use_256 = (n256 > 0) && (yb >= (170 + n256 - 1) / n256);
+        if (use_256)
+            launch_ozaki<true, false, false, 256, oz::PlanesType45Loader<false, false, 256>>(a, yb, s);
+        else
+            launch_ozaki<true, false, false, 128, oz::PlanesType45Loader<false, false, 128>>(a, yb, s);
     }
 }
 

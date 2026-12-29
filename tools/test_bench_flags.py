@@ -141,9 +141,9 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
     def test_seed_is_the_benchs_and_is_not_passed_to_the_engine(self):
-        for seed in ("1", str(2**64 - 1)):
+        for seed in ("0", "1", str(2**64 - 1)):
             self.assertNotIn("--seed", self.command("--seed", seed))
-        for bad in ("0", "-3", "x", "7x", str(2**64)):
+        for bad in ("-3", "x", "7x", str(2**64)):
             r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", "--fixtures", str(self.fixtures),
                                 "--print-command", "--seed", bad], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2)
@@ -195,7 +195,7 @@ class BenchFlags(unittest.TestCase):
         for extra in (["--spec", "0"], ["--kv", "int8"], ["-t", "conv"], ["-p", "16384"], ["-r", "2"],
                       ["--quality", "ref.safetensors"], ["--kld"], ["--smoke"], ["--quality-top", "64"],
                       ["--quality-role", "all"], ["--quality-max-context", "4096"], ["--quality-boot", "100"],
-                      ["--kld-base", "base.kld"], ["--kld-t", "5"], ["--seed", "7"],
+                      ["--kld-base", "base.kld"], ["--kld-t", "5"], ["--seed", "0"], ["--seed", "7"],
                       ["--set", "--kv int8"], ["-o", "json"], ["--engine", "x"], ["--config", "x"], ["--", "--spec", "3"]):
             with self.subTest(extra=extra):
                 r = subprocess.run([str(BENCH), "--model", "m.basalt", "--community", *extra],

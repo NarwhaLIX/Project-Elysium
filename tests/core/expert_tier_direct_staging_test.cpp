@@ -57,6 +57,15 @@ struct ExpertTierDirectTestAccess {
     static int32_t oldest_slot(const ExpertTier& t, int l, bool homes, uint64_t& best, uint64_t need) { return t.oldest_slot(l, homes, best, need); }
     static void enable_direct_ssd(ExpertTier& t) { t.direct_vram_ssd_ = true; }
     static int fetch_direct_ssd(ExpertTier& t, int l, ExpertTier::Lookup& lk) { return t.fetch_direct_ssd(l, lk, nullptr, nullptr); }
+    static bool await_direct_ssd(ExpertTier& t, cudaStream_t s, std::string& err) { return t.await_direct_ssd(s, err); }
+    static uint8_t* overflow_buf(const ExpertTier& t) { return t.direct_overflow_buf_; }
+    static int overflow_slots(const ExpertTier& t) { return t.direct_overflow_slots_; }
+    static int read_index(const ExpertTier& t, int i) { return t.read_index_[i]; }
+    static bool open_cache_slots(ExpertTier& t, int n_slots, int ne, uint64_t blob_bytes, std::string& err) {
+        if (!t.cache_.open(n_slots, 1, ne, (int64_t) blob_bytes, err)) return false;
+        t.per_layer_ = n_slots;
+        return true;
+    }
 };
 
 }  // namespace basalt::core
@@ -560,6 +569,84 @@ int test_gpu_staging_lifecycle(const SafetensorsExpertSource& src) {
     return 0;
 }
 
+// 4. Regression test for fetch_direct_ssd > 16 misses, vslot < 0 constrained VRAM, and overflow dedup.
+void test_direct_ssd_overflow_gt_16() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) return;
+    TempDirGuard td("nvfp4_overflow24");
+    constexpr int kHidden = 256, kFf = 128, kExperts = 24, kVramSlots = 4;
+    CHECK(build_3shard_nvfp4_dir(td.dir, kHidden, kFf, kExperts));
+    SafetensorsDir sdir;
+    SafetensorsExpertSource src;
+    std::string err;
+    CHECK(sdir.open(from_path(td.dir), err));
+    CHECK(src.open(sdir, err));
+    const uint64_t blob_bytes = src.blob_bytes(0);
+    std::vector<std::vector<uint8_t>> refs(kExperts, std::vector<uint8_t>((size_t) blob_bytes, 0));
+    for (int e = 0; e < kExperts; ++e) CHECK(src.read_expert_blob(0, e, refs[(size_t) e].data(), err));
+
+    ExpertTierSpec spec;
+    spec.area = "basalt test"; spec.name = "direct-ssd-overflow";
+    spec.n_layers = 1; spec.n_expert = kExperts; spec.n_embd = kHidden; spec.n_ff = kFf;
+    spec.admit_uses = 0; spec.victim_half_life = 0; spec.safetensors_source = &src;
+    spec.layers.push_back({47, 47, 0, blob_bytes});
+    auto tier_p = std::make_unique<ExpertTier>(spec);
+    ExpertTier& tier = *tier_p;
+
+    CHECK(ExpertTierDirectTestAccess::open_cache_slots(tier, kVramSlots, kExperts, blob_bytes, err));
+    std::vector<uint64_t> caps(kVramSlots, blob_bytes);
+    std::vector<int32_t> owners(kVramSlots, -1);
+    std::vector<uint64_t> stamps(kExperts, 0);
+    ExpertTierDirectTestAccess::setup_rls_slots(tier, 1, kExperts, caps, owners, stamps, /*tick=*/10);
+    CHECK(ExpertTierDirectTestAccess::open_direct_staging(tier, blob_bytes));
+    CHECK(ExpertTierDirectTestAccess::reads(tier).open_shards(src.shard_paths(), err, /*mapped_elsewhere=*/false));
+    CHECK(ExpertTierDirectTestAccess::bind_direct_staging(tier));
+    CHECK(tier.zero_row() != nullptr);
+    ExpertTierDirectTestAccess::enable_direct_ssd(tier);
+
+    // 20 misses (> kStageSlots=16): 0..3 promote to 4 VRAM slots, idx 4 dup of VRAM expert 1,
+    // 5..16 hit vslot<0 (12 stage_buf_ CPU slots), 17..18 overflow (2 overflow_buf_ slots), 19 dup of overflow expert 16.
+    const int picks[20] = {0, 1, 2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 16};
+    ExpertTier::Lookup lk{};
+    lk.k = 20;
+    for (int i = 0; i < 20; ++i) lk.experts[i] = picks[i];
+    const int started = ExpertTierDirectTestAccess::fetch_direct_ssd(tier, 0, lk);
+    CHECK(started == 5);   // 4 VRAM promotions + 1 VRAM duplicate
+    CHECK(ExpertTierDirectTestAccess::overflow_buf(tier) != nullptr);
+    CHECK(ExpertTierDirectTestAccess::overflow_slots(tier) >= 4);
+    CHECK((reinterpret_cast<uintptr_t>(ExpertTierDirectTestAccess::overflow_buf(tier)) % DirectFile::alignment()) == 0);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(!lk.dropped[i]);
+        CHECK((lk.dev[i] != nullptr) || (lk.host[i] != nullptr));
+    }
+    CHECK(lk.dev[4] == lk.dev[1] && lk.fetched[4]);
+    CHECK(lk.reading[5] && lk.host[5] != nullptr && !lk.fetched[5]);     // vslot < 0 -> non-null staged CPU read
+    CHECK(lk.reading[17] && lk.host[17] != nullptr && lk.reading[18] && lk.host[18] != nullptr);
+    CHECK(lk.reading[19] && lk.host[19] == lk.host[17] &&
+          ExpertTierDirectTestAccess::read_index(tier, 19) == ExpertTierDirectTestAccess::read_index(tier, 17));
+
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(ExpertTierDirectTestAccess::await_direct_ssd(tier, stream, err));
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+    CHECK(ExpertTierDirectTestAccess::reads(tier).wait(err));
+    std::vector<uint8_t> back((size_t) blob_bytes, 0);
+    for (int i = 0; i < 20; ++i) {
+        const int e = picks[i];
+        if (lk.dev[i]) {
+            CHECK(cudaMemcpy(back.data(), lk.dev[i], (size_t) blob_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), refs[(size_t) e].data(), (size_t) blob_bytes) == 0);
+        } else {
+            CHECK(std::memcmp(lk.host[i], refs[(size_t) e].data(), (size_t) blob_bytes) == 0);
+        }
+    }
+    CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+    ExpertTierDirectTestAccess::close_direct_staging(tier);
+    CHECK(ExpertTierDirectTestAccess::overflow_buf(tier) == nullptr);
+    CHECK(ExpertTierDirectTestAccess::overflow_slots(tier) == 0);
+    std::printf("ok   test_direct_ssd_overflow_gt_16\n");
+}
+
 }  // namespace
 
 int main() {
@@ -579,6 +666,7 @@ int main() {
     test_multishard_and_causal_reads(src, td.dir);
     test_expert_tier_rls_pretouch_and_v8_tiebreak(src);
     const int gpu_rc = test_gpu_staging_lifecycle(src);
+    test_direct_ssd_overflow_gt_16();
 
     if (g_fail) {
         std::fprintf(stderr, "expert_tier_direct_staging_test: FAILED (%d checks)\n", g_fail);

@@ -21,9 +21,9 @@
     "                     only the gate; with -p / -t it runs after them\n" \
     "  --kld-base FILE    llama.cpp KL-divergence base for the wikitext KLD gate\n" \
     "  --kld-t T          tokens per verify window in the wikitext KLD gate (default 3)\n" \
-    "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n" \
-    "                     (conv, prose) give the same text on every run; without it each request is seeded\n" \
-    "                     from the clock\n"
+    "  --seed N           sampling seed (N >= 0, unsigned 64-bit integer) sent with every decode request,\n" \
+    "                     so the sampled fixtures (conv, prose) give the same text on every run; without it\n" \
+    "                     each request is seeded from the clock\n"
 #define BASALT_BENCH_HELP_COMMUNITY \
     "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n" \
     "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n" \

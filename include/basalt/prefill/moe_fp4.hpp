@@ -201,6 +201,15 @@ void ozaki_quantize_type40_f32(const float* x, const int32_t* ids, int64_t rows,
                                void* stream, uint8_t* uf = nullptr, const int32_t* row_begin = nullptr,
                                const int32_t* row_end = nullptr, int64_t a4_rows = 0);
 void ozaki_dense_gemm(const uint8_t* w_codes, const uint8_t* w_scales, float w_ws2, const void* a4, int64_t M, int64_t N, int64_t K, float* dst_f32, uint16_t* dst_bf16, int64_t ld_dst, void* stream);
+// Dense NVFP4_PLANES (Type-45) Ozaki-S3 GEMM:
+// w_planes: [N][K/2] adjacent-nibble E2M1 codes + tiled UE4M3 scales at N*K/2 (nvfp4_planes.hpp).
+// w_ws2_dev: device pointer to scalar float tensor scale (read on device; zero host sync).
+// a4: output of ozaki_quantize_f32 / ozaki_quantize_bf16 (M rows, K cols, SPLIT_HALF=false).
+// add_bf16: when true and dst_bf16 != nullptr, fuses dst_bf16[r,c] = bf16(f32(dst_bf16[r,c]) + acc).
+// Requires (N & 127) == 0 && (K & 63) == 0.
+void ozaki_dense_planes_gemm(const void* w_planes, const float* w_ws2_dev, const void* a4,
+                             int64_t M, int64_t N, int64_t K, float* dst_f32, uint16_t* dst_bf16,
+                             int64_t ld_dst, void* stream, bool add_bf16 = false);
 void ozaki_moe_split(const OzakiMoeArgs& m, void* stream);
 void ozaki_moe_type40(const OzakiMoeArgs& m, void* stream);
 void ozaki_warm();

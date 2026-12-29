@@ -14,7 +14,6 @@ Flow Request::read_prompt() {
         return Flow::error;
     }
 
-    req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
     // Per-phase sampling: the serve API's thinking_temperature applies until the `</think>` tag, then
     // `temperature`.  The serve sends the tag's token, or its ordinary spelling, with the temperature.
@@ -24,9 +23,10 @@ Flow Request::read_prompt() {
     for (int i = 0; i < 4; ++i) req_sp.think_close_seq[i] = req_think_close_seq[i];
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
-    req_sp.seed = req_seed_given ? req_seed : (unsigned long long) basalt::kernels::gumbel_csprng_seed_host();
-    req_sp.draw_drafts = !req_seed_given;   // a given seed fixes the reply at any window (sampler.hpp)
-    req_sp.use_gumbel_fgs = req_seed_given && !req_sp.greedy;
+    const unsigned long long fallback_seed =
+        (req_seed_given || runtime_.o.seed_given) ? 0ull
+                                                  : (unsigned long long) basalt::kernels::gumbel_csprng_seed_host();
+    resolve_request_seed(runtime_.o, req_temperature, req_seed_given, req_seed, req_sp, fallback_seed);
     req_sp.min_p = req_min_p;
     req_sp.penalty_last_n = req_penalty_last_n;   // 0..kPenaltyWindowCap: request_parse refuses a wider window
     req_sp.penalty_repeat = req_penalty_repeat;

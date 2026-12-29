@@ -15,6 +15,8 @@ def main(bench, engine):
     largest = str(2**64 - 1)
     assert report("-t", "prose", "--seed", largest)["seed"] == largest
     assert report("-p", "1024", "--seed", "11")["seed"] == "11"
+    assert report("-t", "prose", "--seed", "0")["seed"] == "0"
+    assert report("-p", "1024", "--seed", "0")["seed"] == "0"
     assert "seed" not in report("-t", "prose")
     # Missing references give an error report without running a model.
     with tempfile.TemporaryDirectory() as tmp:

@@ -35,7 +35,8 @@ struct Options {
     bool quality_max_context_set = false;
     int quality_boot = 2000;
     bool quality_mod_set = false;
-    unsigned long long seed = 0;         // --seed N: the sampling seed of every decode request (0: the engine seeds from the clock)
+    unsigned long long seed = 0;         // --seed N: the sampling seed of every decode request
+    bool seed_set = false;               // --seed on the command line (including 0)
 };
 
 void usage(const std::string& engine);

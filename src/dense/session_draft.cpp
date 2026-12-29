@@ -8,6 +8,8 @@ namespace basalt::dense {
 // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
 Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     n_draft_ = 0;
+    if (!block_ && !drafter_ && !(m_.o.cpu_mtp && m_.cpu_mtp))
+        return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
     if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
         return b.status == Status::Refused ? Result{} : b;
@@ -43,7 +45,6 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         n_draft_ = d->draft_chain(anchor, pos, want, cpu_draft_ids_, cpu_draft_conf_);
         return {};
     }
-    if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (Result s = settle(pos); !s.ok()) return s;
     if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
     // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
@@ -170,6 +171,8 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
 Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                    int count) {
     if (count <= 0) return {};
+    if (!block_ && !drafter_ && !(m_.o.cpu_mtp && m_.cpu_mtp))
+        return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     if (m_.o.cpu_mtp && m_.cpu_mtp) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);

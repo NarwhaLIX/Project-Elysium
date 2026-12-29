@@ -836,6 +836,8 @@ private:
     bool direct_vram_ssd_ = false;
     uint8_t* stage_buf_ = nullptr;
     const uint8_t* stage_dev_ = nullptr;
+    uint8_t* direct_overflow_buf_ = nullptr;
+    int direct_overflow_slots_ = 0;
     bool stage_aligned_alloc_ = false, stage_direct_registered_ = false, stage_cuda_registered_ = false;
     uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
     uint64_t stage_bytes_ = 0;              ///< total ring bytes
@@ -845,6 +847,7 @@ private:
     std::vector<DirectPending> direct_pending_;
     bool open_direct_staging(uint64_t max_blob);
     bool bind_direct_staging();
+    bool ensure_direct_overflow(int need_slots);
     void close_direct_staging();
     FileReads::Blob make_read_blob(int layer, int e, uint8_t* dst, FileReads::ReadState* st = nullptr, bool prefill = false) const;
     void wait_stage_all();

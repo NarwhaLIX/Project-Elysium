@@ -31,13 +31,15 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override {
+        return moe_ ? program::GpuModes{0, 0, 0} : program::GpuModes{2, 8, 0};
+    }   // qwen35moe: one card only; qwen35: peer prompt stage or up to 8-card split
 
 
-    // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
+    // the pack's drafter (or prompt-lookup suffix drafter) runs in windows of up to default_spec unless --spec says otherwise
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? default_spec() : 0;
+        return has_drafter(o.model) || o.suffix_draft > 0 ? default_spec() : 0;
     }
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
@@ -67,8 +69,9 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
-        if (o.spec >= 2 && !has_drafter(o.model)) {
+        const bool drafter = has_drafter(o.model);
+        if (!o.spec_given) o.spec = drafter || o.suffix_draft > 0 ? default_spec() : 0;
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
         }

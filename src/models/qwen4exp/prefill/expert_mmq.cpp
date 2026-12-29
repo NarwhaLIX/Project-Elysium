@@ -44,9 +44,7 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
         }
         if (fp4_l) {   // the activations as FP4, once per token: the gate/up product reads a row's token
             const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
-            const bool ozaki_ok = !m.lossy_fp4_prefill && m.tp_sync == nullptr && ((N | FF) & 127) == 0 &&
-                                  (((size_t) FF / 64u) * 36u) % 8u == 0u;
-            if (ozaki_ok) fp4::ozaki_quantize_type40_f32(m.mixed32(T, m.cs), nullptr, T, N, N, fp.a4x, m.cs);
+            if (experts.ozaki_ok) fp4::ozaki_quantize_type40_f32(m.mixed32(T, m.cs), nullptr, T, N, N, fp.a4x, m.cs);
             else if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
             else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
         }

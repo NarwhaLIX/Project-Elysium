@@ -11,6 +11,7 @@ namespace basalt::prefill::fp4::oz {
 
 struct OzakiKernelArgs {
     const uint8_t *w_codes = nullptr, *w_scales = nullptr, *base = nullptr;
+    const float* w_ws2_dev = nullptr;  // optional device scalar tensor scale (overrides w_ws2 when non-null)
     float w_ws2 = 1.0f;
     size_t stride = 0, w_off = 0, tail_off = 0;
     const unsigned long long* blobs = nullptr;
@@ -23,6 +24,7 @@ struct OzakiKernelArgs {
     int64_t M = 0, N = 0, K = 0, ld_dst = 0;
     float gate_softcap = 0.0f, up_softcap = 0.0f, swiglu_limit = 0.0f;
     int gelu = 0;
+    int add_bf16 = 0;                  // !SWIGLU && dst_bf16 != nullptr: fuse residual += acc in FP32
     int64_t y_offset = 0;
 };
 
@@ -178,16 +180,18 @@ __device__ __forceinline__ void oz_epilogue_subtile(const OzakiKernelArgs& a, fl
             const int gcol = nb_blk * ROWS_N + warp_n * WARP_COLS + l;
             const bool valid = (l < WARP_COLS) && (gcol < N_out);
             for (int t = 0; t < tok_cnt; ++t) {
+                const int64_t r = row_base + t;
+                const int64_t orow = (FLAT && a.dst_ids) ? (int64_t) a.dst_ids[r] : r;
                 float sum = 0.0f;
                 if (valid) {
                     const int gs_base = (t_off + t) * kSlices;
 #pragma unroll
                     for (int sl = 0; sl < kSlices; ++sl)
                         sum = fmaf(w_ep[(t * kSlices + sl) * kEpStride + l], a_gs_s[gs_base + sl] * ws2_0, sum);
+                    if (a.add_bf16 && a.dst_bf16)
+                        sum += __uint_as_float((uint32_t) a.dst_bf16[orow * a.ld_dst + gcol] << 16);
+                    if (a.dst_f32) a.dst_f32[orow * a.ld_dst + gcol] = sum;
                 }
-                const int64_t r = row_base + t;
-                const int64_t orow = (FLAT && a.dst_ids) ? (int64_t) a.dst_ids[r] : r;
-                if (a.dst_f32 && valid) a.dst_f32[orow * a.ld_dst + gcol] = sum;
                 store_bf16(orow, gcol, valid, sum);
             }
         }
@@ -209,6 +213,57 @@ struct SplitType47Loader {
     }
     __device__ __forceinline__ void load_stage(uint8_t* bs, int nb_blk, int N_out, int kt, bool half_k) const {
         load_b_stage<SWIGLU, ROWS_N>(bs, bs + kBCodeB, w0_c, w0_s, w1_c, w1_s, nb_blk, N_out, kt, half_k, c_stride, s_stride);
+    }
+    __device__ __forceinline__ void load_frag(const uint8_t* bs, int /*nb_blk*/, int /*N_out*/, int sr, int s, int /*kt*/,
+                                              int tig, uint32_t& b0, uint32_t& b1, uint32_t& sb) const {
+        load_b_frag(bs, bs + kBCodeB, sr, s, tig, b0, b1, sb);
+    }
+};
+
+// Dense NVFP4_PLANES (Type-45) B-loader: adjacent-nibble codes [N][K/2] + 512B-tiled scales at N*K/2.
+template <bool SWIGLU, bool FLAT, int ROWS_N>
+struct PlanesType45Loader {
+    static_assert(!SWIGLU && !FLAT && (ROWS_N == 128 || ROWS_N == 256), "PlanesType45Loader: dense 128/256 only");
+    static constexpr size_t kBStage = (size_t) ROWS_N * 72u;
+    static constexpr size_t kBCodeB = (size_t) ROWS_N * 64u;
+    const uint8_t *w0_c = nullptr, *w0_s = nullptr;
+    size_t c_stride = 0;
+    int64_t k_tiles64 = 0;
+
+    __device__ __forceinline__ void init(const OzakiKernelArgs& a, int /*j*/, int /*N_out*/, float& ws2_0, float& ws2_1) {
+        w0_c = a.w_codes;
+        w0_s = a.w_scales;
+        ws2_0 = a.w_ws2_dev ? *a.w_ws2_dev : a.w_ws2;
+        ws2_1 = 0.0f;
+        c_stride = (size_t) (a.K >> 1);
+        k_tiles64 = (int64_t) (a.K >> 6);
+    }
+    __device__ __forceinline__ void load_stage(uint8_t* bs, int nb_blk, int N_out, int kt, bool half_k) const {
+        constexpr int PASSES = ROWS_N / 64;
+        const int tid = threadIdx.x, c = tid & 3, base_r = tid >> 2;
+#pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int sr = p * 64 + base_r;
+            const int gr = nb_blk * ROWS_N + sr;
+            uint8_t* dst = bs + sr * 64 + ((c ^ ((sr >> 1) & 3)) << 4);
+            if (gr < N_out && (!half_k || c < 2))
+                cp_async16(dst, w0_c + (size_t) gr * c_stride + (size_t) kt * 64 + (c << 4));
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < ROWS_N) {
+            uint8_t* bs_scale = bs + kBCodeB;
+            const int sr = tid;
+            const int gr = nb_blk * ROWS_N + sr;
+            if (gr < N_out) {
+                const int64_t lane_off = (int64_t) (((gr & 31) << 4) + (((gr & 127) >> 5) << 2));
+                const uint8_t* src0 = w0_s + (((int64_t) (gr >> 7) * k_tiles64 + (int64_t) (kt << 1)) << 9) + lane_off;
+                cp_async4(bs_scale + sr * 8, src0);
+                if (!half_k) cp_async4(bs_scale + sr * 8 + 4, src0 + 512);
+                else *reinterpret_cast<uint32_t*>(bs_scale + sr * 8 + 4) = 0u;
+            } else {
+                *reinterpret_cast<uint2*>(bs_scale + sr * 8) = make_uint2(0u, 0u);
+            }
+        }
     }
     __device__ __forceinline__ void load_frag(const uint8_t* bs, int /*nb_blk*/, int /*N_out*/, int sr, int s, int /*kt*/,
                                               int tig, uint32_t& b0, uint32_t& b1, uint32_t& sb) const {

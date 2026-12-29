@@ -43,7 +43,6 @@ env_platform_dyn 1 src/platform/dynlib.cpp
 
 # ---- Upstream CUDA __expf sites (comment-stripped counts, frozen at 8799025) ----
 expf 10 include/basalt/kernels/head_proxy.cuh
-expf 2 src/kernels/cuda/dense_ops_rows.cuh
 expf 4 src/kernels/cuda/gdn_prompt.cu
 expf 1 src/kernels/cuda/gu2.cuh
 expf 1 src/kernels/cuda/iq_kernels_down.cuh
@@ -52,7 +51,6 @@ expf 2 src/kernels/cuda/moe_ffn.cu
 expf 1 src/kernels/cuda/native_mmvq_planes.cuh
 expf 2 src/kernels/cuda/native_mmvq_q6k.cuh
 expf 1 src/kernels/cuda/native_mmvq_single.cuh
-expf 1 src/kernels/cuda/sampler_greedy.cuh
 expf 1 src/models/deepseek41/dspark_kernels.cu
 expf 1 src/models/deepseek41/dspark_moe.cu
 expf 2 src/models/deepseek41/kernels/attn_mqa.cu
