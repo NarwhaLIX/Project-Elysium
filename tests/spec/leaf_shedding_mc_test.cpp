@@ -462,6 +462,83 @@ void test_non_uniform_surv_order_and_quarantine_260_wrap() {
     check(ok1 && ok2 && ids1 == ids2, "SpecQuarantineRing 260-wrap cyclic eviction + commit() determinism");
 }
 
+void test_shed_late_layer_sunk_cost_guard() {
+    // 1. Late-layer sunk-cost guard: with budget_misses > 0, layers l >= (L + 1) / 2 NEVER shed.
+    {
+        constexpr int T = 3, K = 4, L = 48;
+        const float surv[T] = {1.0f, 0.40f, 0.40f};
+        std::vector<int32_t> ex((size_t) T * K);
+        std::vector<uint8_t> tr((size_t) T * K, kTierSsd);
+        for (int t = 0; t < T; ++t) for (int k = 0; k < K; ++k) ex[(size_t) t * K + k] = t * 10 + k;
+
+        LeafShedState st{};
+        st.init_chain(T, surv, 0u);
+        const LeafShedConfig cfg{L, (double) K * 2.0, 0.5};   // budget = 8.0 -> thresh = 3.2 < dm = 4 (non-vacuous)
+        const uint32_t m24 = shed_ssd_leaves(st, cfg, 24, ex.data(), tr.data(), K);
+        const uint32_t m47 = shed_ssd_leaves(st, cfg, 47, ex.data(), tr.data(), K);
+        check(m24 == 0b111u && m47 == 0b111u && st.shed_count == 0,
+              "Sunk-cost guard: budget>0 never sheds at l=24 or l=47 of L=48 (dm=4, surv=0.40, thresh=3.2)");
+
+        // Same config at l=23 (< (L+1)/2) DOES shed, proving l=24/47 protection is non-vacuous.
+        LeafShedState st_pre{};
+        st_pre.init_chain(T, surv, 0u);
+        const uint32_t m23 = shed_ssd_leaves(st_pre, cfg, 23, ex.data(), tr.data(), K);
+        check(m23 == 0b001u && st_pre.shed_count == 2,
+              "Sunk-cost guard boundary: L=48 sheds at l=23 with dm=4, surv=0.40, budget=8.0");
+
+        // Odd L=47 -> (L+1)/2 == 24: l=24 never sheds, while l=23 sheds.
+        LeafShedState st_odd{};
+        st_odd.init_chain(T, surv, 0u);
+        const LeafShedConfig cfg_odd{47, (double) K * 2.0, 0.5};
+        const uint32_t mo24 = shed_ssd_leaves(st_odd, cfg_odd, 24, ex.data(), tr.data(), K);
+        const uint32_t mo23 = shed_ssd_leaves(st_odd, cfg_odd, 23, ex.data(), tr.data(), K);
+        check(mo24 == 0b111u && mo23 == 0b001u && st_odd.shed_count == 2,
+              "Sunk-cost guard odd L=47: l=24 preserves, l=23 sheds (dm=4, surv=0.40, budget=8.0)");
+
+        // budget_misses == 0.0 still bypasses sunk-cost guard for immediate-shed tests.
+        LeafShedState st_zero{};
+        st_zero.init_chain(T, surv, 0u);
+        const uint32_t mz47 = shed_ssd_leaves(st_zero, {L, 0.0, 0.5}, 47, ex.data(), tr.data(), K);
+        check(mz47 == 0b001u && st_zero.shed_count == 2,
+              "budget_misses==0.0 still sheds at l=47 (immediate-shed semantics preserved)");
+    }
+
+    // 2. surv == 1.0 with dm = K = 8 and budget_misses = 2 * K = 16.0 NEVER sheds at any layer l = 0..47.
+    {
+        constexpr int T = 4, K = 8, L = 48;
+        const float surv1[T] = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::vector<int32_t> ex((size_t) T * K);
+        std::vector<uint8_t> tr((size_t) T * K, kTierSsd);
+        for (int t = 0; t < T; ++t) for (int k = 0; k < K; ++k) ex[(size_t) t * K + k] = t * 16 + k;
+
+        LeafShedState st{};
+        st.init_chain(T, surv1, 0u);
+        const LeafShedConfig cfg{L, 16.0, 0.5};
+        for (int l = 0; l < L; ++l)
+            (void) shed_ssd_leaves(st, cfg, l, ex.data(), tr.data(), K);
+        check(st.active_mask == 0b1111u && st.shed_count == 0,
+              "surv==1.0 with dm=K=8, budget=16.0 never sheds across all 48 layers (0.0% kills)");
+    }
+
+    // 3. est_future = min(avg_rate * rem_layers, dm * rem_frac) genuinely shrinks with layer depth l.
+    {
+        constexpr int T = 2, K = 4, L = 48;
+        const float surv[T] = {1.0f, 0.45f};   // thresh = 0.45 * 16.0 = 7.2
+        const int32_t ex[T * K] = {0, 1, 2, 3, 10, 11, 12, 13};
+        const uint8_t tr[T * K] = {kTierVram, kTierVram, kTierVram, kTierVram, kTierSsd, kTierSsd, kTierSsd, kTierSsd};
+        LeafShedState st0{}, st23{};
+        st0.init_chain(T, surv, 0u);
+        st23.init_chain(T, surv, 0u);
+        const LeafShedConfig cfg{L, 16.0, 0.5};
+        // At l=0: rem_frac=1.0, avg_rate*47=47 > 4 -> est_future=4 -> exp_cost=8.0 > 7.2 -> sheds.
+        // At l=23: rem_frac=25/48, dm*rem_frac=2.083 -> exp_cost <= 6.083 <= 7.2 -> preserves!
+        const uint32_t m0 = shed_ssd_leaves(st0, cfg, 0, ex, tr, K);
+        const uint32_t m23 = shed_ssd_leaves(st23, cfg, 23, ex, tr, K);
+        check(m0 == 0b01u && m23 == 0b11u,
+              "est_future shrinks with l: dm=4, surv=0.45 sheds at l=0 (8.0>7.2) but preserves at l=23 (<=6.08<=7.2)");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +548,7 @@ int main() {
     test_m1_m4_m8_trajectory_lockstep();
     test_w6_02a_helpers();
     test_non_uniform_surv_order_and_quarantine_260_wrap();
+    test_shed_late_layer_sunk_cost_guard();
     std::printf(g_fail ? "leaf_shedding_mc_test: %d FAILED\n" : "leaf_shedding_mc_test: ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

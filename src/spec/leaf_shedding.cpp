@@ -158,9 +158,9 @@ uint32_t shed_ssd_leaves(LeafShedState& st, const LeafShedConfig& cfg, int layer
     if (st.n_nodes <= 1 || cfg.n_layers <= 0 || !tok_experts || !tok_tier || top_k <= 0) return st.active_mask;
     const int L = cfg.n_layers;
     const int l = std::clamp(layer, 0, L - 1);
+    if (cfg.budget_misses > 0.0 && l >= (L + 1) / 2) return st.active_mask;
     const double rem_layers = (double) std::max(0, L - 1 - l);
     const double rem_frac = std::max(0.0, (double) (L - l) / (double) L);
-    const double decay = std::pow(rem_frac, cfg.gamma);
 
     // Filtration-safe (F_{<=v}) subtree-closed shedding top-down (root 0 & protected ancestors never shed):
     // evaluate each node v strictly on v's own unique SSD misses against active non-descendants (on chains,
@@ -179,11 +179,11 @@ uint32_t shed_ssd_leaves(LeafShedState& st, const LeafShedConfig& cfg, int layer
         const double dm = (double) delta_miss;
         const double cum_new = st.cum_misses[v] + dm;
         const double avg_rate = cum_new / ((double) l + 4.0);
-        const double est_future = std::min(avg_rate * rem_layers, 2.0 * dm);
+        const double est_future = std::min(avg_rate * rem_layers, dm * rem_frac);
         const double exp_cost = dm + est_future;
-        const double thresh = (double) st.surv_probs[v] * decay * cfg.budget_misses;
+        const double thresh = (double) st.surv_probs[v] * cfg.budget_misses;
 
-        if (cfg.budget_misses <= 0.0 || exp_cost > thresh || cum_new > cfg.budget_misses) {
+        if (cfg.budget_misses <= 0.0 || exp_cost > thresh) {
             st.active_mask &= ~sub_mask;
             st.shed_count += std::popcount(sub_mask);
         } else {

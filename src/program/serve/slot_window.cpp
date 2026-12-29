@@ -123,12 +123,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     w.shed_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
-    if (T > 1) {
+    const bool allow_shed = T > 1 && !w.from_sfx && !is_tree && !(sl.guard != nullptr && sl.guard->on()) &&
+                            w.n_neural > 0 && sl.n_dr > 0;
+    if (allow_shed) {
         w.d.shed_accepted = &w.shed_acc;
-        if (!w.from_sfx && !is_tree && w.n_neural > 0 && sl.n_dr > 0) {
-            w.d.draft_probs = w.chance;
-            w.d.n_draft_probs = std::min({w.n_neural, sl.n_dr, T - 1, (int) std::size(w.chance)});
-        }
+        w.d.draft_probs = w.chance;
+        w.d.n_draft_probs = std::min({w.n_neural, sl.n_dr, T - 1, (int) std::size(w.chance)});
     }
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
@@ -467,7 +467,15 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
-        if (w.solo || !w.drafting) {
+        if (w.shed_acc >= 0) {
+            const int nc = std::min({w.n_neural, T - 1, (int) std::size(w.chance)});
+            if (!w.from_sfx && nc > 0 && a >= 0) {
+                const bool shed_match_stop = a < T - 1 && w.win[(size_t) a + 1] == w.out[(size_t) a];
+                const int obs_acc = std::min(shed_match_stop ? a + 1 : a, nc);
+                const int obs_t = std::min(nc + 1, obs_acc + (shed_match_stop ? 1 : 2));
+                bpolicy->observe_chances(w.chance, obs_t, obs_acc);
+            }
+        } else if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);

@@ -146,12 +146,12 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     tree_acc_ = -1;
     shed_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
-    if (T > 1 && e0 == 0 && ppl == nullptr) {
+    const bool allow_shed = T > 1 && e0 == 0 && ppl == nullptr && own_drafts_ && !is_tree_draft() &&
+                            !(gguard != nullptr && gguard->on()) && !window_conf_.empty();
+    if (allow_shed) {
         d.shed_accepted = &shed_acc_;
-        if (!is_tree_draft() && !window_conf_.empty()) {
-            d.draft_probs = window_conf_.data();
-            d.n_draft_probs = std::min((int) window_conf_.size(), T - 1);
-        }
+        d.draft_probs = window_conf_.data();
+        d.n_draft_probs = std::min((int) window_conf_.size(), T - 1);
     }
     if (T > 1 && e0 == 0 && req_logprobs < 0 && ppl == nullptr && !script_guard.on && !req_bias_present && grammar_forced_mask_ != 0u) {
         d.slot_type = slot_type_;
@@ -219,6 +219,16 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
+    if (shed_acc_ >= 0) {
+        const int nc = std::min({n_neural, T - 1, (int) window_conf_.size()});
+        if (!from_sfx && nc > 0 && a >= 0) {
+            const bool shed_match_stop = a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a];
+            const int obs_acc = std::min(shed_match_stop ? a + 1 : a, nc);
+            const int obs_t = std::min(nc + 1, obs_acc + (shed_match_stop ? 1 : 2));
+            rt_.policy->observe_chances(window_conf_.data(), obs_t, obs_acc);
+        }
+        return;
+    }
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
