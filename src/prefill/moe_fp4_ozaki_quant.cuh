@@ -59,8 +59,12 @@ __device__ __forceinline__ float dyadic_ceil_scale(float amax) {
     return __uint_as_float((uint32_t) exp_u << 23);
 }
 __device__ __forceinline__ uint32_t vcmpeq4_u32(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__)
+    return __vcmpeq4(a, b);
+#else
     const uint32_t d = a ^ b, z = ((d & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | d | 0x7F7F7F7Fu;
     return (((~z) & 0x80808080u) >> 7) * 0xFFu;
+#endif
 }
 __device__ __forceinline__ void mma_fp4_m16n8k64(float* c, const uint32_t* a, uint32_t b0, uint32_t b1,
                                                  uint32_t sfa, uint32_t sfb) {
@@ -91,6 +95,38 @@ __device__ __forceinline__ void load_x16(const float* p, float (&v)[16]) {
 __device__ __forceinline__ float safe_rcp(float v) {
     const float r = v > 0.0f ? 1.0f / v : 0.0f;
     return isfinite(r) ? r : 0.0f;
+}
+// Exact 0-ULP reciprocal for g in {0, <=0, +Inf, NaN} or normal powers of 2 (exp_u in [1..253]).
+__device__ __forceinline__ float dyadic_rcp(float g) {
+    const uint32_t bits = __float_as_uint(g);
+    return (g > 0.0f && bits < 0x7F800000u) ? __uint_as_float(0x7F000000u - bits) : 0.0f;
+}
+__device__ __forceinline__ bool dyadic_fast_rcp_ok(float g) {
+    const uint32_t bits = __float_as_uint(g);
+    const uint32_t exp_u = bits >> 23;
+    return ((bits & 0x7FFFFFu) == 0u) && (exp_u >= 10u) && (exp_u <= 244u);
+}
+[[maybe_unused]] static __device__ const float kInvUe4m3[128] = {
+    0x0p0f, 0x1p9f, 0x1p8f, 0x1.555556p7f, 0x1p7f, 0x1.99999ap6f, 0x1.555556p6f, 0x1.24924ap6f,
+    0x1p6f, 0x1.c71c72p5f, 0x1.99999ap5f, 0x1.745d18p5f, 0x1.555556p5f, 0x1.3b13b2p5f, 0x1.24924ap5f, 0x1.111112p5f,
+    0x1p5f, 0x1.c71c72p4f, 0x1.99999ap4f, 0x1.745d18p4f, 0x1.555556p4f, 0x1.3b13b2p4f, 0x1.24924ap4f, 0x1.111112p4f,
+    0x1p4f, 0x1.c71c72p3f, 0x1.99999ap3f, 0x1.745d18p3f, 0x1.555556p3f, 0x1.3b13b2p3f, 0x1.24924ap3f, 0x1.111112p3f,
+    0x1p3f, 0x1.c71c72p2f, 0x1.99999ap2f, 0x1.745d18p2f, 0x1.555556p2f, 0x1.3b13b2p2f, 0x1.24924ap2f, 0x1.111112p2f,
+    0x1p2f, 0x1.c71c72p1f, 0x1.99999ap1f, 0x1.745d18p1f, 0x1.555556p1f, 0x1.3b13b2p1f, 0x1.24924ap1f, 0x1.111112p1f,
+    0x1p1f, 0x1.c71c72p0f, 0x1.99999ap0f, 0x1.745d18p0f, 0x1.555556p0f, 0x1.3b13b2p0f, 0x1.24924ap0f, 0x1.111112p0f,
+    0x1p0f, 0x1.c71c72p-1f, 0x1.99999ap-1f, 0x1.745d18p-1f, 0x1.555556p-1f, 0x1.3b13b2p-1f, 0x1.24924ap-1f, 0x1.111112p-1f,
+    0x1p-1f, 0x1.c71c72p-2f, 0x1.99999ap-2f, 0x1.745d18p-2f, 0x1.555556p-2f, 0x1.3b13b2p-2f, 0x1.24924ap-2f, 0x1.111112p-2f,
+    0x1p-2f, 0x1.c71c72p-3f, 0x1.99999ap-3f, 0x1.745d18p-3f, 0x1.555556p-3f, 0x1.3b13b2p-3f, 0x1.24924ap-3f, 0x1.111112p-3f,
+    0x1p-3f, 0x1.c71c72p-4f, 0x1.99999ap-4f, 0x1.745d18p-4f, 0x1.555556p-4f, 0x1.3b13b2p-4f, 0x1.24924ap-4f, 0x1.111112p-4f,
+    0x1p-4f, 0x1.c71c72p-5f, 0x1.99999ap-5f, 0x1.745d18p-5f, 0x1.555556p-5f, 0x1.3b13b2p-5f, 0x1.24924ap-5f, 0x1.111112p-5f,
+    0x1p-5f, 0x1.c71c72p-6f, 0x1.99999ap-6f, 0x1.745d18p-6f, 0x1.555556p-6f, 0x1.3b13b2p-6f, 0x1.24924ap-6f, 0x1.111112p-6f,
+    0x1p-6f, 0x1.c71c72p-7f, 0x1.99999ap-7f, 0x1.745d18p-7f, 0x1.555556p-7f, 0x1.3b13b2p-7f, 0x1.24924ap-7f, 0x1.111112p-7f,
+    0x1p-7f, 0x1.c71c72p-8f, 0x1.99999ap-8f, 0x1.745d18p-8f, 0x1.555556p-8f, 0x1.3b13b2p-8f, 0x1.24924ap-8f, 0x1.111112p-8f,
+    0x1p-8f, 0x1.c71c72p-9f, 0x1.99999ap-9f, 0x1.745d18p-9f, 0x1.555556p-9f, 0x1.3b13b2p-9f, 0x1.24924ap-9f, 0x0p0f
+};
+__device__ __forceinline__ float inv_ue4m3_g(uint8_t sb, float sd_g, float inv_g, bool fast_ok) {
+    if (fast_ok) return __ldg(&kInvUe4m3[sb & 0x7Fu]) * inv_g;
+    return safe_rcp(sd_g);
 }
 
 // E2M1 block packing: adjacent (2j, 2j+1) when SPLIT_HALF=false (Type-47), split-half (j, j+8) when SPLIT_HALF=true (Type-40).
@@ -133,14 +169,16 @@ __device__ __forceinline__ float e2m1_residual(float* x, const uint32_t* w, floa
     return m;
 }
 template <bool SPLIT_HALF = false>
-__device__ __forceinline__ float e2m1_block_lse(const float* x, uint8_t sb0, float g, uint8_t& best_sb, uint32_t (&best_w)[2]) {
+__device__ __forceinline__ float e2m1_block_lse(const float* x, uint8_t sb0, float g, float inv_g, bool fast_ok,
+                                                uint8_t& best_sb, uint32_t (&best_w)[2]) {
     constexpr int kOffs[4] = {-1, 0, 2, 4};
     float best_e = 0.0f; bool have = false; best_sb = sb0; best_w[0] = best_w[1] = 0u;
 #pragma unroll
     for (int ci = 0; ci < 4; ++ci) {
         const int cand = (int) sb0 + kOffs[ci];
         if (cand < 0 || cand > 126) continue;
-        const float sd_g = ue4m3_to_f32((uint8_t) cand) * g, inv_s = safe_rcp(sd_g);
+        const float sd_g = ue4m3_to_f32((uint8_t) cand) * g;
+        const float inv_s = inv_ue4m3_g((uint8_t) cand, sd_g, inv_g, fast_ok);
         uint32_t w[2]; e2m1_block<SPLIT_HALF>(x, inv_s, w);
         float e = 0.0f;
 #pragma unroll
@@ -159,7 +197,8 @@ __device__ __forceinline__ float e2m1_block_lse(const float* x, uint8_t sb0, flo
 __device__ __forceinline__ void e2m1_block_adj(const float* x, float inv, uint32_t* w) { e2m1_block<false>(x, inv, w); }
 __device__ __forceinline__ float e2m1_residual_adj(float* x, const uint32_t* w, float sd_g) { return e2m1_residual<false>(x, w, sd_g); }
 __device__ __forceinline__ float e2m1_block_lse_adj(const float* x, uint8_t sb0, float g, uint8_t& best_sb, uint32_t (&best_w)[2]) {
-    return e2m1_block_lse<false>(x, sb0, g, best_sb, best_w);
+    const bool ok = dyadic_fast_rcp_ok(g);
+    return e2m1_block_lse<false>(x, sb0, g, ok ? dyadic_rcp(g) : 0.0f, ok, best_sb, best_w);
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
@@ -176,7 +215,42 @@ inline size_t a4_total_bytes(int64_t rows, int64_t cols) {
     return a4_gs_offset(rows, cols) + (size_t) rows * kSlices * sizeof(float);
 }
 
-// Zero-SMEM, runtime-K, adaptive 2-pass dyadic S=3 EFT quantizer (1 warp/row, 8 warps/block).
+template <typename XT>
+__device__ __forceinline__ float quant_s3_load_blk(const XT* xr, int64_t b, float (&xv)[16]) {
+    load_x16(xr + (b << 4), xv);
+    float bm = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) bm = fmaxf(bm, fabsf(xv[j]));
+    return bm;
+}
+template <bool SPLIT_HALF>
+__device__ __forceinline__ float quant_s3_slice_step(int64_t b, float (&xv)[16], float bm, float amax, float g,
+                                                     float inv_g, bool fast_ok, uint8_t* dst_c, uint8_t* dst_s,
+                                                     int& subnorm_hit) {
+    const uint8_t sb = f32_to_ue4m3_rn(bm * inv_g * (1.0f / 6.0f));
+    if (bm > 0.0f && bm >= 1e-4f * amax && sb == 0u) subnorm_hit = 1;
+    const float sd_g = ue4m3_to_f32(sb) * g;
+    const float inv_s = inv_ue4m3_g(sb, sd_g, inv_g, fast_ok);
+    uint32_t w[2];
+    e2m1_block<SPLIT_HALF>(xv, inv_s, w);
+    *reinterpret_cast<uint2*>(dst_c + b * 8) = make_uint2(w[0], w[1]);
+    dst_s[b] = sb;
+    return e2m1_residual<SPLIT_HALF>(xv, w, sd_g);
+}
+template <bool SPLIT_HALF>
+__device__ __forceinline__ void quant_s3_slice_lse(int64_t b, const float (&xv)[16], float bm, float amax, float g,
+                                                   float inv_g, bool fast_ok, uint8_t* dst_c, uint8_t* dst_s,
+                                                   int& subnorm_hit) {
+    const uint8_t sb0 = f32_to_ue4m3_rn(bm * inv_g * (1.0f / 6.0f));
+    if (bm > 0.0f && bm >= 1e-4f * amax && sb0 == 0u) subnorm_hit = 1;
+    uint8_t sb = sb0;
+    uint32_t w2[2];
+    (void) e2m1_block_lse<SPLIT_HALF>(xv, sb0, g, inv_g, fast_ok, sb, w2);
+    *reinterpret_cast<uint2*>(dst_c + b * 8) = make_uint2(w2[0], w2[1]);
+    dst_s[b] = sb;
+}
+
+// Zero-SMEM, runtime-K, 1-pass (K<=1024) + streaming dyadic S=3 EFT quantizer (1 warp/row, 8 warps/block).
 template <typename XT, bool SPLIT_HALF = false>
 __global__ void __launch_bounds__(256)
 k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uint8_t* __restrict__ a_codes,
@@ -195,36 +269,61 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
     const int64_t nb = cols >> 4;
     const size_t row_c = (size_t) (cols >> 1), row_s = (size_t) (cols >> 4);
     const XT* xr = x + (ids ? (int64_t) ids[tok] : tok) * ld;
-
-    float amax0 = 0.0f;
-    for (int64_t b = lane; b < nb; b += 32) {
-        float v[16]; load_x16(xr + (b << 4), v);
-#pragma unroll
-        for (int j = 0; j < 16; ++j) amax0 = fmaxf(amax0, fabsf(v[j]));
-    }
-    amax0 = warp_max(amax0);
-    const float g0 = dyadic_ceil_scale(amax0), inv_g0 = safe_rcp(g0);
-    if (lane == 0) a_gs[tok * kSlices] = g0;
-
     uint8_t *c0 = a_codes + (size_t) (tok * kSlices) * row_c, *s0 = a_scales + (size_t) (tok * kSlices) * row_s;
     uint8_t *c1 = c0 + row_c, *s1 = s0 + row_s, *c2 = c1 + row_c, *s2 = s1 + row_s;
     int subnorm_hit = 0;
 
+    if (nb <= 64) {
+        float xv0[16], xv1[16];
+        const int64_t b0 = lane, b1 = lane + 32;
+        const bool has0 = b0 < nb, has1 = b1 < nb;
+        float bm0 = has0 ? quant_s3_load_blk(xr, b0, xv0) : 0.0f;
+        float bm1 = has1 ? quant_s3_load_blk(xr, b1, xv1) : 0.0f;
+        const float amax0 = warp_max(fmaxf(bm0, bm1));
+        const float g0 = dyadic_ceil_scale(amax0), inv_g0 = dyadic_rcp(g0);
+        const bool fast0 = dyadic_fast_rcp_ok(g0);
+        if (lane == 0) a_gs[tok * kSlices] = g0;
+
+        if (has0) bm0 = quant_s3_slice_step<SPLIT_HALF>(b0, xv0, bm0, amax0, g0, inv_g0, fast0, c0, s0, subnorm_hit);
+        if (has1) bm1 = quant_s3_slice_step<SPLIT_HALF>(b1, xv1, bm1, amax0, g0, inv_g0, fast0, c0, s0, subnorm_hit);
+        const float amax1 = warp_max(fmaxf(bm0, bm1));
+        const float g1 = dyadic_ceil_scale(amax1), inv_g1 = dyadic_rcp(g1);
+        const bool fast1 = dyadic_fast_rcp_ok(g1);
+        if (lane == 0) a_gs[tok * kSlices + 1] = g1;
+
+        if (has0) bm0 = quant_s3_slice_step<SPLIT_HALF>(b0, xv0, bm0, amax1, g1, inv_g1, fast1, c1, s1, subnorm_hit);
+        if (has1) bm1 = quant_s3_slice_step<SPLIT_HALF>(b1, xv1, bm1, amax1, g1, inv_g1, fast1, c1, s1, subnorm_hit);
+        const float amax2 = warp_max(fmaxf(bm0, bm1));
+        const float g2 = dyadic_ceil_scale(amax2), inv_g2 = dyadic_rcp(g2);
+        const bool fast2 = dyadic_fast_rcp_ok(g2);
+        if (lane == 0) a_gs[tok * kSlices + 2] = g2;
+
+        if (has0) quant_s3_slice_lse<SPLIT_HALF>(b0, xv0, bm0, amax2, g2, inv_g2, fast2, c2, s2, subnorm_hit);
+        if (has1) quant_s3_slice_lse<SPLIT_HALF>(b1, xv1, bm1, amax2, g2, inv_g2, fast2, c2, s2, subnorm_hit);
+        const uint32_t uf_mask = __ballot_sync(0xFFFFFFFFu, subnorm_hit);
+        if (underflow_flags && lane == 0) underflow_flags[tok] = uf_mask ? 1u : 0u;
+        return;
+    }
+
+    float amax0 = 0.0f;
+    for (int64_t b = lane; b < nb; b += 32) {
+        float v[16];
+        amax0 = fmaxf(amax0, quant_s3_load_blk(xr, b, v));
+    }
+    amax0 = warp_max(amax0);
+    const float g0 = dyadic_ceil_scale(amax0), inv_g0 = dyadic_rcp(g0);
+    const bool fast0 = dyadic_fast_rcp_ok(g0);
+    if (lane == 0) a_gs[tok * kSlices] = g0;
+
     float amax1 = 0.0f;
     for (int64_t b = lane; b < nb; b += 32) {
-        float xv[16]; load_x16(xr + (b << 4), xv);
-        float bm = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) bm = fmaxf(bm, fabsf(xv[j]));
-        const uint8_t sb0 = f32_to_ue4m3_rn(bm * inv_g0 * (1.0f / 6.0f));
-        if (bm > 0.0f && bm >= 1e-4f * amax0 && sb0 == 0u) subnorm_hit = 1;
-        const float sd_g = ue4m3_to_f32(sb0) * g0, inv_s = safe_rcp(sd_g);
-        uint32_t w[2]; e2m1_block<SPLIT_HALF>(xv, inv_s, w);
-        *reinterpret_cast<uint2*>(c0 + b * 8) = make_uint2(w[0], w[1]); s0[b] = sb0;
-        amax1 = fmaxf(amax1, e2m1_residual<SPLIT_HALF>(xv, w, sd_g));
+        float xv[16];
+        const float bm = quant_s3_load_blk(xr, b, xv);
+        amax1 = fmaxf(amax1, quant_s3_slice_step<SPLIT_HALF>(b, xv, bm, amax0, g0, inv_g0, fast0, c0, s0, subnorm_hit));
     }
     amax1 = warp_max(amax1);
-    const float g1 = dyadic_ceil_scale(amax1), inv_g1 = safe_rcp(g1);
+    const float g1 = dyadic_ceil_scale(amax1), inv_g1 = dyadic_rcp(g1);
+    const bool fast1 = dyadic_fast_rcp_ok(g1);
     if (lane == 0) a_gs[tok * kSlices + 1] = g1;
 
     float amax2 = 0.0f;
@@ -233,16 +332,11 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
         const uint2 u0 = *reinterpret_cast<const uint2*>(c0 + b * 8);
         const uint32_t w0[2] = {u0.x, u0.y};
         const float bm = e2m1_residual<SPLIT_HALF>(xv, w0, ue4m3_to_f32(s0[b]) * g0);
-        const float raw_sb = bm * inv_g1 * (1.0f / 6.0f);
-        const uint8_t sb0 = f32_to_ue4m3_rn(raw_sb);
-        if (bm > 0.0f && bm >= 1e-4f * amax1 && sb0 == 0u) subnorm_hit = 1;
-        const float sd_g = ue4m3_to_f32(sb0) * g1, inv_s = safe_rcp(sd_g);
-        uint32_t w1[2]; e2m1_block<SPLIT_HALF>(xv, inv_s, w1);
-        *reinterpret_cast<uint2*>(c1 + b * 8) = make_uint2(w1[0], w1[1]); s1[b] = sb0;
-        amax2 = fmaxf(amax2, e2m1_residual<SPLIT_HALF>(xv, w1, sd_g));
+        amax2 = fmaxf(amax2, quant_s3_slice_step<SPLIT_HALF>(b, xv, bm, amax1, g1, inv_g1, fast1, c1, s1, subnorm_hit));
     }
     amax2 = warp_max(amax2);
-    const float g2 = dyadic_ceil_scale(amax2), inv_g2 = safe_rcp(g2);
+    const float g2 = dyadic_ceil_scale(amax2), inv_g2 = dyadic_rcp(g2);
+    const bool fast2 = dyadic_fast_rcp_ok(g2);
     if (lane == 0) a_gs[tok * kSlices + 2] = g2;
 
     for (int64_t b = lane; b < nb; b += 32) {
@@ -251,12 +345,7 @@ k_quant_s3_dyadic(const XT* __restrict__ x, const int32_t* __restrict__ ids, uin
         const uint32_t w0[2] = {u0.x, u0.y}, w1[2] = {u1.x, u1.y};
         (void) e2m1_residual<SPLIT_HALF>(xv, w0, ue4m3_to_f32(s0[b]) * g0);
         const float bm = e2m1_residual<SPLIT_HALF>(xv, w1, ue4m3_to_f32(s1[b]) * g1);
-        const float raw_sb = bm * inv_g2 * (1.0f / 6.0f);
-        const uint8_t sb0 = f32_to_ue4m3_rn(raw_sb);
-        if (bm > 0.0f && bm >= 1e-4f * amax2 && sb0 == 0u) subnorm_hit = 1;
-        uint8_t sb = sb0; uint32_t w2[2];
-        (void) e2m1_block_lse<SPLIT_HALF>(xv, sb0, g2, sb, w2);
-        *reinterpret_cast<uint2*>(c2 + b * 8) = make_uint2(w2[0], w2[1]); s2[b] = sb;
+        quant_s3_slice_lse<SPLIT_HALF>(b, xv, bm, amax2, g2, inv_g2, fast2, c2, s2, subnorm_hit);
     }
     const uint32_t uf_mask = __ballot_sync(0xFFFFFFFFu, subnorm_hit);
     if (underflow_flags && lane == 0) underflow_flags[tok] = uf_mask ? 1u : 0u;

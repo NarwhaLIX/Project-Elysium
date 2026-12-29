@@ -472,7 +472,8 @@ void test_real_flagship_layer_sqnr_kld_and_abba(const std::string& label, const 
     const double sqnr_w4 = compute_sqnr_db(ref_g, y_w4);
     std::printf("info %s (%dx%d) layer-0 SQNR: Ozaki-S3=%.2f dB vs W4A16-BF16=%.2f dB (delta=+%.2f dB)\n",
                 label.c_str(), H, F, sqnr_oz, sqnr_w4, sqnr_oz - sqnr_w4);
-    check(sqnr_oz >= sqnr_w4 + 10.0, (label + ": single-layer Ozaki-S3 SQNR >= W4A16 BF16 + 10 dB").c_str());
+    check(sqnr_oz >= 62.0 && sqnr_oz >= sqnr_w4 + 9.0,
+          (label + ": single-layer Ozaki-S3 SQNR >= 62 dB and >= W4A16 BF16 + 9 dB").c_str());
 
     // 2. B-03 TMA split-plane (`gate_up_tile` + `down_tile` with BF=true) FP64 parity at M=4
     if (!ozaki_only) {
@@ -611,6 +612,201 @@ void test_real_flagship_layer_sqnr_kld_and_abba(const std::string& label, const 
     cudaFree(d_router); cudaFree(d_logits);
 }
 
+template <typename T> bool eq_bits(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+template <typename T> struct DevBuf {
+    T* p = nullptr;
+    explicit DevBuf(size_t n = 0) { if (n) cudaMalloc(&p, n * sizeof(T)); }
+    explicit DevBuf(const std::vector<T>& v) : DevBuf(v.size()) { if (!v.empty()) h2d(v.data(), v.size()); }
+    ~DevBuf() { if (p) cudaFree(p); }
+    DevBuf(const DevBuf&) = delete; DevBuf& operator=(const DevBuf&) = delete;
+    void h2d(const T* s, size_t n) { cudaMemcpy(p, s, n * sizeof(T), cudaMemcpyHostToDevice); }
+    void zero(size_t n) { cudaMemset(p, 0, n * sizeof(T)); }
+    std::vector<T> d2h(size_t n) const { std::vector<T> v(n); cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost); return v; }
+};
+__global__ void test_inv_ue4m3_dyadic_rcp_kernel(uint32_t* errs) {
+    const uint8_t sb = (uint8_t) threadIdx.x;
+    for (int e = 1; e <= 250; ++e) {
+        const float g = __uint_as_float((uint32_t) e << 23), r = oz::dyadic_rcp(g), sd = oz::ue4m3_to_f32(sb) * g;
+        const bool ok = oz::dyadic_fast_rcp_ok(g);
+        if (ok != (e >= 10 && e <= 244) || __float_as_uint(r) != __float_as_uint(oz::safe_rcp(g)) ||
+            __float_as_uint(oz::inv_ue4m3_g(sb, sd, r, ok)) != __float_as_uint(oz::safe_rcp(sd))) atomicAdd(errs, 1u);
+    }
+    const float edges[6] = {0.0f, -0.0f, -1.0f, __uint_as_float(0x7F800000u), 1.5f, __uint_as_float(0x7FC00000u)};
+    for (int i = 0; i < 6; ++i) {
+        const float g = edges[i], sd = oz::ue4m3_to_f32(sb) * g; const bool ok = oz::dyadic_fast_rcp_ok(g);
+        if (ok || (i != 4 && __float_as_uint(oz::dyadic_rcp(g)) != __float_as_uint(oz::safe_rcp(g))) ||
+            __float_as_uint(oz::inv_ue4m3_g(sb, sd, 0.0f, ok)) != __float_as_uint(oz::safe_rcp(sd))) atomicAdd(errs, 1u);
+    }
+    if (sb == 0u) {
+        float x[16]; for (int i = 0; i < 16; ++i) x[i] = (float) (i - 7) * 0.37f;
+        uint8_t sa = 0, sb2 = 0; uint32_t wa[2], wb[2];
+        const float ea = oz::e2m1_block_lse_adj(x, 0x38u, 1.5f, sa, wa), eb = oz::e2m1_block_lse<false>(x, 0x38u, 1.5f, 0.0f, false, sb2, wb);
+        if (sa != sb2 || wa[0] != wb[0] || wa[1] != wb[1] || __float_as_uint(ea) != __float_as_uint(eb)) atomicAdd(errs, 1u);
+    }
+}
+template <bool SH>
+__device__ float ref_q_pass(float* xv, float bm, float amax, float g, float ig, uint8_t* dc, uint8_t* ds, int64_t b, int& hit) {
+    const uint8_t sb = oz::f32_to_ue4m3_rn(bm * ig * (1.0f / 6.0f)); if (bm > 0.0f && bm >= 1e-4f * amax && sb == 0u) hit = 1;
+    const float sd = oz::ue4m3_to_f32(sb) * g; uint32_t w[2]; oz::e2m1_block<SH>(xv, oz::safe_rcp(sd), w);
+    *reinterpret_cast<uint2*>(dc + b * 8) = make_uint2(w[0], w[1]); ds[b] = sb; return oz::e2m1_residual<SH>(xv, w, sd);
+}
+template <typename XT, bool SH>
+__global__ void ref_quant_s3_streaming_kernel(const XT* __restrict__ x, uint8_t* __restrict__ ac, uint8_t* __restrict__ as,
+                                              float* __restrict__ ags, uint8_t* __restrict__ uf, int64_t rows, int64_t cols) {
+    const int lane = threadIdx.x & 31; const int64_t tok = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5), nb = cols >> 4;
+    if (tok >= rows) return;
+    const size_t rc = (size_t) (cols >> 1), rs = (size_t) (cols >> 4); const XT* xr = x + tok * cols;
+    uint8_t *c0 = ac + (size_t) (tok * 3) * rc, *s0 = as + (size_t) (tok * 3) * rs, *c1 = c0 + rc, *s1 = s0 + rs, *c2 = c1 + rc, *s2 = s1 + rs;
+    int hit = 0; float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (int64_t b = lane; b < nb; b += 32) { float v[16]; oz::load_x16(xr + (b << 4), v); for (int j = 0; j < 16; ++j) a0 = fmaxf(a0, fabsf(v[j])); }
+    a0 = oz::warp_max(a0); const float g0 = oz::dyadic_ceil_scale(a0), ig0 = oz::safe_rcp(g0); if (lane == 0) ags[tok * 3] = g0;
+    for (int64_t b = lane; b < nb; b += 32) {
+        float xv[16], bm = 0.0f; oz::load_x16(xr + (b << 4), xv); for (int j = 0; j < 16; ++j) bm = fmaxf(bm, fabsf(xv[j]));
+        a1 = fmaxf(a1, ref_q_pass<SH>(xv, bm, a0, g0, ig0, c0, s0, b, hit));
+    }
+    a1 = oz::warp_max(a1); const float g1 = oz::dyadic_ceil_scale(a1), ig1 = oz::safe_rcp(g1); if (lane == 0) ags[tok * 3 + 1] = g1;
+    for (int64_t b = lane; b < nb; b += 32) {
+        float xv[16]; oz::load_x16(xr + (b << 4), xv); const uint2 u0 = *reinterpret_cast<const uint2*>(c0 + b * 8); const uint32_t w0[2] = {u0.x, u0.y};
+        a2 = fmaxf(a2, ref_q_pass<SH>(xv, oz::e2m1_residual<SH>(xv, w0, oz::ue4m3_to_f32(s0[b]) * g0), a1, g1, ig1, c1, s1, b, hit));
+    }
+    a2 = oz::warp_max(a2); const float g2 = oz::dyadic_ceil_scale(a2), ig2 = oz::safe_rcp(g2); if (lane == 0) ags[tok * 3 + 2] = g2;
+    for (int64_t b = lane; b < nb; b += 32) {
+        float xv[16]; oz::load_x16(xr + (b << 4), xv);
+        const uint2 u0 = *reinterpret_cast<const uint2*>(c0 + b * 8), u1 = *reinterpret_cast<const uint2*>(c1 + b * 8);
+        const uint32_t w0[2] = {u0.x, u0.y}, w1[2] = {u1.x, u1.y}; (void) oz::e2m1_residual<SH>(xv, w0, oz::ue4m3_to_f32(s0[b]) * g0);
+        const float bm = oz::e2m1_residual<SH>(xv, w1, oz::ue4m3_to_f32(s1[b]) * g1);
+        const uint8_t sb0 = oz::f32_to_ue4m3_rn(bm * ig2 * (1.0f / 6.0f)); if (bm > 0.0f && bm >= 1e-4f * a2 && sb0 == 0u) hit = 1;
+        uint8_t sb = sb0; uint32_t w2[2]; (void) oz::e2m1_block_lse<SH>(xv, sb0, g2, 0.0f, false, sb, w2);
+        *reinterpret_cast<uint2*>(c2 + b * 8) = make_uint2(w2[0], w2[1]); s2[b] = sb;
+    }
+    if (uf && lane == 0) uf[tok] = __ballot_sync(0xFFFFFFFFu, hit) ? 1u : 0u;
+}
+void test_g4c_quant_and_lut() {
+    DevBuf<uint32_t> d_err(1); d_err.zero(1); test_inv_ue4m3_dyadic_rcp_kernel<<<1, 128>>>(d_err.p);
+    check(d_err.d2h(1)[0] == 0u && cudaGetLastError() == cudaSuccess,
+          "G4c-A: kInvUe4m3 + dyadic_rcp exhaustive 0-ULP (sb=0..127 x exp_u=1..250 + edges + non-dyadic)");
+    std::mt19937 rng(4109); std::uniform_real_distribution<float> ud(-1.0f, 1.0f); bool q_ok = true, saw_uf = false;
+    for (int K : {64, 512, 640, 1024}) {
+        const int R = 8; const size_t a4b = ozaki_a4_bytes(R, K); std::vector<float> hxf((size_t) R * K, 0.0f);
+        for (int k = 0; k < K; ++k) {
+            hxf[k] = ud(rng); hxf[2 * K + k] = ud(rng) * 0.1f; hxf[3 * K + k] = ud(rng) * 1e-37f; hxf[4 * K + k] = ud(rng) * 1e-34f;
+            hxf[5 * K + k] = ud(rng) * 1e36f; hxf[6 * K + k] = ud(rng) * 50.0f; hxf[7 * K + k] = (k & 15) == 0 ? 1e-41f : 0.0f;
+        }
+        hxf[2 * K] = 500.0f; hxf[3 * K] = 1e-37f;
+        std::vector<uint16_t> hxb(hxf.size()); for (size_t i = 0; i < hxf.size(); ++i) hxb[i] = f32_to_bf16_rn(hxf[i]);
+        DevBuf<float> dxf(hxf); DevBuf<uint16_t> dxb(hxb); DevBuf<uint8_t> da(a4b), dr(a4b), dufa(R), dufr(R);
+        for (bool sh : {false, true}) for (bool bf : {false, true}) {
+            da.zero(a4b); dr.zero(a4b); dufa.zero(R); dufr.zero(R);
+            uint8_t* rsc = dr.p + oz::a4_codes_bytes(R, K); float* rgs = reinterpret_cast<float*>(dr.p + oz::a4_gs_offset(R, K));
+            if (!sh && !bf) { ozaki_quantize_f32(dxf.p, nullptr, R, K, K, da.p, nullptr, dufa.p); ref_quant_s3_streaming_kernel<float, false><<<1, 256>>>(dxf.p, dr.p, rsc, rgs, dufr.p, R, K); }
+            else if (!sh && bf) { ozaki_quantize_bf16(dxb.p, nullptr, R, K, K, da.p, nullptr, dufa.p); ref_quant_s3_streaming_kernel<uint16_t, false><<<1, 256>>>(dxb.p, dr.p, rsc, rgs, dufr.p, R, K); }
+            else if (sh && !bf) { ozaki_quantize_type40_f32(dxf.p, nullptr, R, K, K, da.p, nullptr, dufa.p); ref_quant_s3_streaming_kernel<float, true><<<1, 256>>>(dxf.p, dr.p, rsc, rgs, dufr.p, R, K); }
+            else { ozaki_quantize_type40_bf16(dxb.p, nullptr, R, K, K, da.p, nullptr, dufa.p); ref_quant_s3_streaming_kernel<uint16_t, true><<<1, 256>>>(dxb.p, dr.p, rsc, rgs, dufr.p, R, K); }
+            const auto hufa = dufa.d2h(R); if (!eq_bits(da.d2h(a4b), dr.d2h(a4b)) || !eq_bits(hufa, dufr.d2h(R))) q_ok = false;
+            for (uint8_t f : hufa) if (f) saw_uf = true;
+        }
+    }
+    check(cudaGetLastError() == cudaSuccess && q_ok && saw_uf, "G4c-B: 1-pass (K={64..1024}) vs streaming 0-ULP (FP32/BF16 x T47/T40 + uf)");
+}
+void fill_split_w(std::vector<uint8_t>& c, std::vector<uint8_t>& s, int N, int K, bool smix, std::mt19937& rng) {
+    c.resize((size_t) N * (K / 2)); s.resize((size_t) N * (K / 16)); std::uniform_int_distribution<int> bd(0, 255);
+    for (auto& b : c) b = (uint8_t) bd(rng);
+    for (size_t i = 0; i < s.size(); ++i) {
+        uint8_t sc = (uint8_t) (0x24 + (i % 0x30));
+        if (smix) { if (((i >> 2) % 16u) & (1u << (i & 3u))) sc |= 0x80u; if (i % 67 == 0) sc = (i & 1) ? 0xFFu : 0x7Fu; }
+        s[i] = sc;
+    }
+}
+void fill_split_blob(std::vector<uint8_t>& hb, int H, int F, bool smix, std::mt19937& rng, const float tl[4]) {
+    const size_t pc = (size_t) H * F / 2, ps = (size_t) H * F / 16; hb.assign(3 * pc + 3 * ps + 16, 0);
+    std::vector<uint8_t> c, s; fill_split_w(c, s, 3 * F, H, smix, rng);
+    std::memcpy(hb.data(), c.data(), 3 * pc); std::memcpy(hb.data() + 3 * pc, s.data(), 3 * ps); std::memcpy(hb.data() + 3 * pc + 3 * ps, tl, 16);
+}
+void test_g4c_signed_deadwarp_and_odd_epilogue() {
+    std::mt19937 rng(4211); std::uniform_real_distribution<float> ud(-0.5f, 0.5f); const float tl[4] = {0.02f, 0.025f, 0.03f, 0.0f};
+    auto make_ma = [](uint8_t* db, size_t sb, int32_t* bnd, int H, int F, int M, uint8_t* a4) {
+        OzakiMoeArgs a{}; a.base = db; a.stride = sb; a.bounds = bnd; a.n_experts = 1; a.hidden = H; a.ff = F;
+        a.w_rows = 2 * F; a.w_cols = H; a.a4 = a4; a.a4_rows = M; a.ld_dst = F; a.swiglu = true; return a;
+    };
+    bool c_ok = true, d_ok = true, e_ok = true;
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool smix = (mode == 1); const int K = 256, Nn = 256, Nw = 1280, Msm = 8, Mpf = 24, F = 1024;
+        std::vector<float> hx((size_t) Mpf * K); for (float& v : hx) v = ud(rng);
+        std::vector<uint8_t> hwc, hws, hb; fill_split_w(hwc, hws, Nw, K, smix, rng); fill_split_blob(hb, K, F, smix, rng, tl);
+        DevBuf<float> dx(hx), dys((size_t) Msm * Nn), dy1((size_t) Mpf * Nn), dy2((size_t) Mpf * Nw), dms((size_t) Mpf * F), dm1((size_t) Mpf * F), dm2((size_t) Mpf * F);
+        DevBuf<uint8_t> dwc(hwc), dws(hws), da4(ozaki_a4_bytes(Mpf, K)), db(hb); DevBuf<int32_t> dbnd({0, Mpf}), dblks(2), dblkp(2);
+        ozaki_quantize_f32(dx.p, nullptr, Msm, K, K, da4.p, nullptr); ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4.p, Msm, Nn, K, dys.p, nullptr, Nn, nullptr);
+        ozaki_quantize_f32(dx.p, nullptr, Mpf, K, K, da4.p, nullptr); ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4.p, Mpf, Nn, K, dy1.p, nullptr, Nn, nullptr);
+        ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4.p, Mpf, Nw, K, dy2.p, nullptr, Nw, nullptr);
+        const auto ysm = dys.d2h((size_t) Msm * Nn), y128 = dy1.d2h((size_t) Mpf * Nn), y256 = dy2.d2h((size_t) Mpf * Nw);
+        std::vector<double> ref, rg, ru, rsw((size_t) Mpf * F); fp64_split_gemm(hx, hwc, hws, 0.02f, Mpf, Nn, K, ref);
+        if (compute_sqnr_db(ref, y128) <= 60.0 || std::memcmp(ysm.data(), y128.data(), ysm.size() * 4) != 0) c_ok = false;
+        for (int m = 0; m < Mpf; ++m) if (std::memcmp(y128.data() + (size_t) m * Nn, y256.data() + (size_t) m * Nw, (size_t) Nn * 4) != 0) c_ok = false;
+        ozaki_plan_blocks(dbnd.p, 1, dblks.p, true, nullptr); ozaki_plan_blocks(dbnd.p, 1, dblkp.p, false, nullptr);
+        auto ma = make_ma(db.p, hb.size(), dbnd.p, K, F, Mpf, da4.p);
+        ma.small_m = true; ma.blk_off = dblks.p; ma.blocks = 5; ma.dst_f32 = dms.p; ozaki_moe_split(ma, nullptr);
+        ma.small_m = false; ma.blk_off = dblkp.p; ma.blocks = 1; ma.dst_f32 = dm1.p; ozaki_moe_split(ma, nullptr);
+        ma.blocks = 24; ma.dst_f32 = dm2.p; ozaki_moe_split(ma, nullptr);   // n256=8 -> blocks>=22 hits prefill<true,true,256>
+        const auto msm = dms.d2h((size_t) Mpf * F), m128 = dm1.d2h((size_t) Mpf * F), m256 = dm2.d2h((size_t) Mpf * F);
+        const size_t pc = (size_t) K * F / 2, ps = (size_t) K * F / 16;
+        fp64_split_gemm(hx, {hb.begin() + pc, hb.begin() + 2 * pc}, {hb.begin() + 3 * pc + ps, hb.begin() + 3 * pc + 2 * ps}, tl[0], Mpf, F, K, rg);
+        fp64_split_gemm(hx, {hb.begin() + 2 * pc, hb.begin() + 3 * pc}, {hb.begin() + 3 * pc + 2 * ps, hb.begin() + 3 * pc + 3 * ps}, tl[1], Mpf, F, K, ru);
+        for (size_t i = 0; i < rsw.size(); ++i) rsw[i] = (rg[i] / (1.0 + std::exp(-rg[i]))) * ru[i];
+        if (compute_sqnr_db(rsw, m256) <= 58.0 || !eq_bits(msm, m128) || !eq_bits(msm, m256)) c_ok = false;
+    }
+    check(cudaGetLastError() == cudaSuccess && c_ok, "G4c-C: unsigned fast-skip & mixed signed-E4M3FN SQNR>60/58dB + 0-ULP (dense+MoE 128/256)");
+    const int kMs[10] = {1, 5, 10, 15, 16, 20, 21, 35, 40, 41}, K = 256, Mmax = 41, F = 128;
+    std::vector<float> hx((size_t) Mmax * K); for (float& v : hx) v = ud(rng);
+    DevBuf<float> dx(hx); DevBuf<uint8_t> da4(ozaki_a4_bytes(Mmax, K));
+    for (int N : {256, 2048}) {
+        std::vector<uint8_t> hwc, hws; fill_split_w(hwc, hws, N, K, false, rng);
+        DevBuf<uint8_t> dwc(hwc), dws(hws); DevBuf<float> dy((size_t) Mmax * N); std::vector<float> ref((size_t) Mmax * N);
+        for (int r0 = 0; r0 < Mmax; r0 += 5) {
+            const int rc = std::min(5, Mmax - r0); ozaki_quantize_f32(dx.p + (size_t) r0 * K, nullptr, rc, K, K, da4.p, nullptr);
+            ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4.p, rc, N, K, dy.p, nullptr, N, nullptr);
+            const auto sl = dy.d2h((size_t) rc * N); std::memcpy(ref.data() + (size_t) r0 * N, sl.data(), sl.size() * 4);
+        }
+        for (int m : kMs) {
+            dy.zero((size_t) m * N); ozaki_quantize_f32(dx.p, nullptr, m, K, K, da4.p, nullptr); ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4.p, m, N, K, dy.p, nullptr, N, nullptr);
+            if (std::memcmp(dy.d2h((size_t) m * N).data(), ref.data(), (size_t) m * N * 4) != 0) d_ok = false;
+        }
+    }
+    std::vector<uint8_t> hb; fill_split_blob(hb, K, F, false, rng, tl);
+    DevBuf<uint8_t> db(hb); DevBuf<int32_t> dbnd(2), dblks(2), dblkp(2);
+    DevBuf<float> dfs((size_t) Mmax * F), df1((size_t) Mmax * F), df2((size_t) Mmax * F);
+    DevBuf<uint16_t> dbs((size_t) Mmax * F), db1((size_t) Mmax * F), db2((size_t) Mmax * F);
+    for (int m : kMs) {
+        const int32_t bnd[2] = {0, m}; dbnd.h2d(bnd, 2);
+        ozaki_plan_blocks(dbnd.p, 1, dblks.p, true, nullptr); ozaki_plan_blocks(dbnd.p, 1, dblkp.p, false, nullptr);
+        const size_t n = (size_t) m * F; dfs.zero(n); df1.zero(n); df2.zero(n); dbs.zero(n); db1.zero(n); db2.zero(n);
+        ozaki_quantize_f32(dx.p, nullptr, m, K, K, da4.p, nullptr); auto ma = make_ma(db.p, hb.size(), dbnd.p, K, F, m, da4.p);
+        ma.small_m = true; ma.blk_off = dblks.p; ma.blocks = (m + 4) / 5; ma.dst_f32 = dfs.p; ma.dst_bf16 = dbs.p; ozaki_moe_split(ma, nullptr);
+        ma.small_m = false; ma.blk_off = dblkp.p; ma.blocks = (m + 39) / 40; ma.dst_f32 = df1.p; ma.dst_bf16 = db1.p; ozaki_moe_split(ma, nullptr);
+        ma.blocks = 170; ma.dst_f32 = df2.p; ma.dst_bf16 = db2.p; ozaki_moe_split(ma, nullptr);
+        if (!eq_bits(dfs.d2h(n), df1.d2h(n)) || !eq_bits(dfs.d2h(n), df2.d2h(n)) || !eq_bits(dbs.d2h(n), db1.d2h(n)) || !eq_bits(dbs.d2h(n), db2.d2h(n))) d_ok = false;
+    }
+    check(cudaGetLastError() == cudaSuccess && d_ok, "G4c-D: dead-warp_m/subtile & small_m M={1..41} 0-ULP (dense+SwiGLU 128/256)");
+    for (int M : {5, 21}) {
+        const int Ke = 128, N = 129; std::vector<float> hxe((size_t) M * Ke); for (float& v : hxe) v = ud(rng);
+        std::vector<uint8_t> hwc, hws; fill_split_w(hwc, hws, N, Ke, false, rng);
+        DevBuf<float> dxe(hxe); DevBuf<uint8_t> dwc(hwc), dws(hws), da4e(ozaki_a4_bytes(M, Ke));
+        ozaki_quantize_f32(dxe.p, nullptr, M, Ke, Ke, da4e.p, nullptr);
+        for (int ld : {129, 130}) {
+            DevBuf<float> df(std::vector<float>((size_t) M * ld, -999.0f));
+            DevBuf<uint16_t> dbf(std::vector<uint16_t>((size_t) M * ld, 0xBEEFu));
+            ozaki_dense_gemm(dwc.p, dws.p, 0.02f, da4e.p, M, N, Ke, df.p, dbf.p, ld, nullptr);
+            const auto hf = df.d2h((size_t) M * ld); const auto hbf = dbf.d2h((size_t) M * ld);
+            for (int r = 0; r < M; ++r) {
+                for (int c = 0; c < N; ++c) if (hbf[(size_t) r * ld + c] != f32_to_bf16_rn(hf[(size_t) r * ld + c])) e_ok = false;
+                if (ld == 130 && (hbf[(size_t) r * ld + 129] != 0xBEEFu || hf[(size_t) r * ld + 129] != -999.0f)) e_ok = false;
+            }
+        }
+    }
+    check(cudaGetLastError() == cudaSuccess && e_ok, "G4c-E: odd N=129 (ld=129 odd & ld=130 trailing col) BF16 epilogue 0-ULP & sentinel safe");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -626,6 +822,8 @@ int main(int argc, char** argv) {
     test_crest_and_ozaki_parity();
     test_ozaki_grid_y_chunking();
     test_bf16_and_f8_w8a16_prefill_decode();
+    test_g4c_quant_and_lut();
+    test_g4c_signed_deadwarp_and_odd_epilogue();
 
     std::string home;
     if (const char* up = std::getenv("USERPROFILE")) home = up;

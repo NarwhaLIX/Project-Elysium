@@ -193,13 +193,21 @@ void ozaki_moe_type40(const OzakiMoeArgs& m, void* stream) {
     a.gate_softcap = m.gate_softcap; a.up_softcap = m.up_softcap; a.swiglu_limit = m.swiglu_limit;
     a.gelu = m.gelu ? 1 : 0;
     const auto s = (cudaStream_t) stream;
-    const bool narrow_n = (m.swiglu ? (m.w_rows / 2) : m.w_rows) <= 1024;
+    // Use wide ROWS_N=256 tile only when the 256-col grid still saturates the GPU (>= 170 CTAs);
+    // otherwise keep ROWS_N=128 for 2x grid parallelism and 2 CTAs/SM occupancy.
+    const int64_t n256 = a.N / 256;
+    const bool use_256 = (n256 > 0) && !m.small_m && (m.blocks >= (170 + n256 - 1) / n256);
     if (m.small_m) {
-        if (m.swiglu) { if (narrow_n) launch_ozaki_type40<false, true, 128>(a, m.blocks, s); else launch_ozaki_type40<false, true, 256>(a, m.blocks, s); }
-        else          { if (narrow_n) launch_ozaki_type40<false, false, 128>(a, m.blocks, s); else launch_ozaki_type40<false, false, 256>(a, m.blocks, s); }
+        if (m.swiglu) launch_ozaki_type40<false, true, 128>(a, m.blocks, s);
+        else launch_ozaki_type40<false, false, 128>(a, m.blocks, s);
     } else {
-        if (m.swiglu) { if (narrow_n) launch_ozaki_type40<true, true, 128>(a, m.blocks, s); else launch_ozaki_type40<true, true, 256>(a, m.blocks, s); }
-        else          { if (narrow_n) launch_ozaki_type40<true, false, 128>(a, m.blocks, s); else launch_ozaki_type40<true, false, 256>(a, m.blocks, s); }
+        if (m.swiglu) {
+            if (use_256) launch_ozaki_type40<true, true, 256>(a, m.blocks, s);
+            else launch_ozaki_type40<true, true, 128>(a, m.blocks, s);
+        } else {
+            if (use_256) launch_ozaki_type40<true, false, 256>(a, m.blocks, s);
+            else launch_ozaki_type40<true, false, 128>(a, m.blocks, s);
+        }
     }
 }
 

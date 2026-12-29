@@ -289,7 +289,7 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
                 std::abort();
             }
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            const bool small_m = n <= 8;
+            const bool small_m = (int64_t) pairs <= (int64_t) E * 12;
             fp4::ozaki_plan_blocks(ms.bounds, E, ms.blk_off, small_m, s);
             if (type40_ozaki) fp4::ozaki_quantize_type40_f32(x, nullptr, n, H, H, ms.a4x, s);
             else fp4::ozaki_quantize_f32(x, nullptr, n, H, H, ms.a4x, s);

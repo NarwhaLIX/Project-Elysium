@@ -91,7 +91,7 @@ void run_ozaki_range(const Model& m, const MoeScratch& ms, const MoeTierScratch&
     const int r_lo = full ? 0 : ts.h_bounds[e0], range_rows = full ? pairs : (ts.h_bounds[e1] - r_lo);
     if (range_rows <= 0) return;
 
-    const bool small_m = n <= 8;
+    const bool small_m = (int64_t) range_rows <= (int64_t) m_exp * 12;
     fp4::ozaki_plan_blocks(ms.bounds + e0, m_exp, ms.blk_off, small_m, s);
     auto* h_bf16 = reinterpret_cast<uint16_t*>(ms.gu);
 
@@ -240,11 +240,29 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
                          const LayerOuterOpts* opts) {
     if (!m.tier || m.g.moe_experts <= 0) { err = "prefill_layer_outer requires an offloaded routed-expert model"; return false; }
     const LayerOuterOpts opt = opts ? *opts : m.lo_opts;
-    const int tau = std::clamp(opt.tau, 64, kMoeTile);
-    if (!m.ensure_chunk_sized(tau, err) || !m.ensure_moe_chunk(tau, err)) return false;
-
     const Geometry& g = m.g;
     const int H = g.n_embd, E = g.moe_experts, F = g.moe_ff;
+    const int base_tau = std::clamp(opt.tau, 64, kMoeTile);
+    const int sat_tau = (opt.stage_cap_bytes == 0 && opt.tau == core::kLayerOuterTau && g.moe_used > 0)
+        ? std::clamp(((E * 32 / g.moe_used + 63) / 64) * 64, base_tau, std::min(1024, kMoeTile))
+        : base_tau;
+    auto clear_dead_moe = [&]() { if (m.moe_arena.size() == 0) { m.moe = {}; m.moe_tile_rows = 0; } };
+    auto ensure_chunk_lo = [&](int rows) {
+        clear_dead_moe();
+        if ((m.chunk_ready && m.chunk >= rows) || m.ensure_chunk_sized(rows, err)) return true;
+        clear_dead_moe(); return false;
+    };
+    auto ensure_moe = [&](int rows) {
+        clear_dead_moe();
+        if ((m.moe_tile_rows >= rows && m.moe.n_groups != nullptr) || m.ensure_moe_chunk(rows, err)) return true;
+        clear_dead_moe(); return false;
+    };
+    if (!ensure_chunk_lo(base_tau)) return false;
+    if (m.chunk < 64) { err = m.o.arch + ": out of device memory for 64-token layer-outer chunk"; return false; }
+    const int init_moe = std::min(base_tau, m.chunk);
+    if (!ensure_moe(init_moe)) return false;
+    if (m.moe_tile_rows < 64) { err = m.o.arch + ": out of device memory for 64-token layer-outer expert scratch"; return false; }
+
     const int ety = m.w.layers.empty() ? kernels::moe::kTypeNvfp4 : m.w.layers[0].experts_type;
     const uint64_t blob_b = kernels::moe::blob_bytes(ety, H, F), blob_aligned = align256(blob_b);
     if (!ensure_prefill_tier_scratch(m, blob_b, err)) return false;
@@ -255,7 +273,7 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
     const size_t row_bytes = (size_t) H * sizeof(uint16_t);
     const uint64_t full_tape = 2ull * (uint64_t) r.n_tokens * (uint64_t) row_bytes;
     const uint64_t tape_need = align256(full_tape <= opt.tape_cap_bytes
-                                            ? full_tape : 2ull * (uint64_t) std::min(r.n_tokens, tau) * (uint64_t) row_bytes);
+                                            ? full_tape : 2ull * (uint64_t) std::min(r.n_tokens, sat_tau) * (uint64_t) row_bytes);
     int max_off = max_offloaded(*m.tier, g.n_layers, E);
     uint64_t stage_want = (uint64_t) max_off * blob_aligned;
     if (opt.stage_cap_bytes > 0 && stage_want > 0) stage_want = std::max(blob_aligned, std::min(stage_want, opt.stage_cap_bytes));
@@ -305,6 +323,37 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
         MoeTierScratch& ts; uint8_t*& owned; cudaStream_t s;
         ~StageGuard() { ts.active_stage = nullptr; if (owned) { (void) cudaStreamSynchronize(s); cudaFree(owned); owned = nullptr; } }
     } stage_guard{ts, owned_stage, st.stream};
+
+    int eff_tau = std::min(base_tau, m.chunk);
+    const bool can_full_stage = (max_off == 0) || (stg.stage_slots >= max_off);
+    const uint64_t cur_pre = m.pre_arena.size(), cur_moe = m.moe_arena.size();
+    if (m.chunk >= base_tau && sat_tau > base_tau && can_full_stage && cur_pre > 0 && cur_moe > 0) {
+        size_t free_b = 0, tot_b = 0;
+        const bool have_mem = core::gpu_mem_info(&free_b, &tot_b) == cudaSuccess;
+        const uint64_t own_tape = (vram_loan == nullptr) ? tape_need : 0ull;
+        const int cur_chunk = std::max(1, m.chunk), cur_moe_r = std::max(1, m.moe_tile_rows);
+        const int cands[2] = {sat_tau, sat_tau > 512 ? 512 : 0};
+        for (int cand : cands) {
+            if (cand <= base_tau || cand > sat_tau) continue;
+            const uint64_t mode_b_need = 2ull * (uint64_t) std::min(r.n_tokens, cand) * (uint64_t) row_bytes;
+            if (vram_loan != nullptr && full_tape > opt.tape_cap_bytes && vram_loan_bytes < mode_b_need) continue;
+            const uint64_t need_pre = cur_chunk >= cand ? cur_pre
+                : ((cur_pre * (uint64_t) cand + (uint64_t) cur_chunk - 1) / (uint64_t) cur_chunk + (64ull << 10));
+            const uint64_t need_moe = cur_moe_r >= cand ? cur_moe
+                : ((cur_moe * (uint64_t) cand + (uint64_t) cur_moe_r - 1) / (uint64_t) cur_moe_r + (64ull << 10));
+            const bool already_sized = (cur_chunk >= cand) && (cur_moe_r >= cand);
+            if (already_sized || (have_mem && (uint64_t) free_b + cur_pre + cur_moe >= need_pre + need_moe + own_tape + (256ull << 20))) {
+                eff_tau = cand;
+                break;
+            }
+        }
+    }
+    if (!ensure_chunk_lo(eff_tau)) return false;
+    if (m.chunk < 64) { err = m.o.arch + ": out of device memory for 64-token layer-outer chunk"; return false; }
+    eff_tau = (std::min(eff_tau, m.chunk) / 64) * 64;
+    if (!ensure_moe(eff_tau)) return false;
+    if (m.moe_tile_rows < 64) { err = m.o.arch + ": out of device memory for 64-token layer-outer expert scratch"; return false; }
+    eff_tau = (std::min(eff_tau, std::min(m.chunk, m.moe_tile_rows)) / 64) * 64;
     ts.active_stage = &stg;
 
     const cudaStream_t s = st.stream;
@@ -316,7 +365,7 @@ bool prefill_layer_outer(Model& m, SessionState& st, const model::PrefillRequest
         for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st.rope_delta);
     };
 
-    core::LayerOuterConfig cfg{g.n_layers, r.n_tokens, r.pos, tau, row_bytes, vram_loan, vram_loan_bytes, opt.tape_cap_bytes, s};
+    core::LayerOuterConfig cfg{g.n_layers, r.n_tokens, r.pos, eff_tau, row_bytes, vram_loan, vram_loan_bytes, opt.tape_cap_bytes, s};
     core::LayerOuterCallbacks cb;
     cb.embed_chunk = [&](int c0, int n, uint8_t* dst_dev, std::string& e) -> bool {
         if (!ck_cu(cudaMemcpyAsync(m.cs.tok, r.tokens + c0, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s),

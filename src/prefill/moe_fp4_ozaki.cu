@@ -145,7 +145,7 @@ void ozaki_dense_gemm(const uint8_t* w_codes, const uint8_t* w_scales, float w_w
     a.K = K;
     a.ld_dst = ld_dst;
     const auto s = (cudaStream_t) stream;
-    const bool small_m = M <= 2 * oz::kTSub;
+    const bool small_m = M <= 3 * oz::kTSub;
     const bool narrow_n = N <= 1024;
     if (small_m) {
         const int64_t yb = (M + oz::kTSub - 1) / oz::kTSub;
@@ -186,24 +186,20 @@ void ozaki_moe_split(const OzakiMoeArgs& m, void* stream) {
     a.swiglu_limit = m.swiglu_limit;
     a.gelu = m.gelu ? 1 : 0;
     const auto s = (cudaStream_t) stream;
-    // Guardrail #2: keep kRowsN = 128 whenever output width <= 1024 (e.g. 35B I=512 -> 2*I=1024, 122B I=1024).
-    const int64_t out_n = m.swiglu ? (m.w_rows / 2) : m.w_rows;
-    const bool narrow_n = out_n <= 1024;
+    // Use wide ROWS_N=256 tile only when the 256-col grid still saturates the GPU (>= 170 CTAs);
+    // otherwise keep ROWS_N=128 for 2x grid parallelism and 2 CTAs/SM occupancy.
+    const int64_t n256 = a.N / 256;
+    const bool use_256 = (n256 > 0) && !m.small_m && (m.blocks >= (170 + n256 - 1) / n256);
     if (m.small_m) {
-        if (m.swiglu) {
-            if (narrow_n) launch_ozaki<false, true, true, 128>(a, m.blocks, s);
-            else launch_ozaki<false, true, true, 256>(a, m.blocks, s);
-        } else {
-            if (narrow_n) launch_ozaki<false, false, true, 128>(a, m.blocks, s);
-            else launch_ozaki<false, false, true, 256>(a, m.blocks, s);
-        }
+        if (m.swiglu) launch_ozaki<false, true, true, 128>(a, m.blocks, s);
+        else launch_ozaki<false, false, true, 128>(a, m.blocks, s);
     } else {
         if (m.swiglu) {
-            if (narrow_n) launch_ozaki<true, true, true, 128>(a, m.blocks, s);
-            else launch_ozaki<true, true, true, 256>(a, m.blocks, s);
+            if (use_256) launch_ozaki<true, true, true, 256>(a, m.blocks, s);
+            else launch_ozaki<true, true, true, 128>(a, m.blocks, s);
         } else {
-            if (narrow_n) launch_ozaki<true, false, true, 128>(a, m.blocks, s);
-            else launch_ozaki<true, false, true, 256>(a, m.blocks, s);
+            if (use_256) launch_ozaki<true, false, true, 256>(a, m.blocks, s);
+            else launch_ozaki<true, false, true, 128>(a, m.blocks, s);
         }
     }
 }
