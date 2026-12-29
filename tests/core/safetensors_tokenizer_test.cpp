@@ -1,10 +1,15 @@
 // tests/core/safetensors_tokenizer_test.cpp - pure-host CPU tests for lazy ModelFile::Section::held
 // HF safetensors tokenizer synthesis, unique-key collision handling, grammar PackVocab, and BPE round-trip.
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/safetensors_provider.hpp"
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/program/tokenizer.hpp"
+
+#ifdef BASALT_HAS_QWEN35
+#include "models/qwen35/safetensors_layout.hpp"
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -20,7 +25,7 @@ namespace {
 namespace fs = std::filesystem;
 using namespace basalt::core;
 
-fs::path to_path(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
+[[maybe_unused]] fs::path to_path(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
 std::string from_path(const fs::path& p) { const auto u = p.u8string(); return std::string(reinterpret_cast<const char*>(u.data()), u.size()); }
 
 int g_fail = 0;
@@ -135,11 +140,40 @@ std::string make_mock_tokenizer_json(bool ignore_merges = false, const char* mod
     return js;
 }
 
-const std::string kMockConfig =
-    "{\"model_type\":\"qwen3_5_moe\",\"text_config\":{\"model_type\":\"qwen3_5_moe_text\","
-    "\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":360,\"num_attention_heads\":2,"
-    "\"num_key_value_heads\":1,\"head_dim\":32,\"num_experts\":2,\"num_experts_per_tok\":1,"
-    "\"moe_intermediate_size\":64,\"shared_expert_intermediate_size\":64}}";
+void test_mock_provider_tokenizer_options() {
+    class MockTokProvider final : public SafetensorsLayoutProvider {
+    public:
+        const char* arch() const override { return "mock_tok_arch"; }
+        Match match_config(const Json& cfg, const SafetensorsDir&, std::string&) const override {
+            const Json* mt = cfg.get("model_type"); return (mt && mt->is_string() && mt->s == "mock_tok_arch") ? Match::Yes : Match::No;
+        }
+        bool populate_dir(const SafetensorsDir&, const Json&, DirSummary& out, std::string&) const override { out.arch = "mock_tok_arch"; out.n_vocab = 360; return true; }
+        bool build_pack_meta(const SafetensorsDir&, const Json&, Json& m, std::vector<ModelFile::Section>&, std::string&) const override { m = Json{}; m.type = Json::Type::Object; return true; }
+        bool build_virtual_gguf(const SafetensorsDir&, const Json&, basalt::VirtualGguf& v, std::string&) const override { v.no_mmap = true; return true; }
+        TokenizerLayoutOptions tokenizer_options(const SafetensorsDir&, const Json&) const override {
+            TokenizerLayoutOptions o; o.pre = "mockpre"; o.allow_ignore_merges = true; o.angle_pipe_specials = false; o.expected_split_regex = "\\s+|\\S+"; return o;
+        }
+    };
+    register_safetensors_provider(std::make_unique<MockTokProvider>());
+    const std::string cfg = "{\"model_type\":\"mock_tok_arch\",\"vocab_size\":360}", tok = make_mock_tokenizer_json(true, "BPE");
+    {
+        TempDir td("mock_opts_ok"); std::string good_tok = tok;
+        good_tok.insert(good_tok.size() - 1, ",\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\s+|\\\\S+\"}}]}");
+        check(write_text(td.dir / "config.json", cfg) && write_text(td.dir / "tokenizer.json", good_tok) && write_dummy_shard(td.dir / "m.safetensors"), "mock_opts: write fixture");
+        ModelFile mf; std::string err; std::vector<uint8_t> cj, tj; Json jt;
+        check(mf.open(from_path(td.dir), err, true) && read_range(mf.range("tokenizer/tokenizer.json"), cj, err) && read_range(mf.range("tokenizer/token_type.json"), tj, err) &&
+              std::string_view((const char*) cj.data(), cj.size()) == "{\"pre\": \"mockpre\"}" &&
+              parse_json((const char*) tj.data(), tj.size(), jt, err, true) && jt.items[352].i64() == 3 && jt.items[354].i64() == 4,
+              "mock_opts: pre='mockpre', ignore_merges=true, angle_pipe_specials=false");
+    }
+    {
+        TempDir td("mock_opts_bad"); std::string bad_tok = tok;
+        bad_tok.insert(bad_tok.size() - 1, ",\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"wrong\"}}");
+        check(write_text(td.dir / "config.json", cfg) && write_text(td.dir / "tokenizer.json", bad_tok) && write_dummy_shard(td.dir / "m.safetensors"), "mock_opts: bad split");
+        ModelFile mf; std::string err;
+        check(mf.open(from_path(td.dir), err, true) && mf.find("tokenizer/vocab.json") == nullptr, "mock_opts: split mismatch rejected");
+    }
+}
 
 void test_filerange_held_empty() {
     FileRange empty_r;
@@ -154,6 +188,13 @@ void test_filerange_held_empty() {
     check(read_range(held_r, out, err) && out.size() == 2 && out[0] == 'o' && out[1] == 'k',
           "read_range returns held bytes");
 }
+
+#ifdef BASALT_HAS_QWEN35
+const std::string kMockConfig =
+    "{\"model_type\":\"qwen3_5_moe\",\"text_config\":{\"model_type\":\"qwen3_5_moe_text\","
+    "\"num_hidden_layers\":1,\"hidden_size\":64,\"vocab_size\":360,\"num_attention_heads\":2,"
+    "\"num_key_value_heads\":1,\"head_dim\":32,\"num_experts\":2,\"num_experts_per_tok\":1,"
+    "\"moe_intermediate_size\":64,\"shared_expert_intermediate_size\":64}}";
 
 void test_mock_hf_tokenizer_synthesis() {
     TempDir td("mock");
@@ -383,15 +424,20 @@ void test_live_cached_snapshot() {
     for (int32_t id : ids) rebuilt += tok.token_bytes(id);
     check(rebuilt == s && ids.size() < s.size(), "live35b: BPE round-trip exact");
 }
+#endif
 
 }  // namespace
 
 int main() {
     test_filerange_held_empty();
+    test_mock_provider_tokenizer_options();
+#ifdef BASALT_HAS_QWEN35
+    basalt::models::qwen35::register_safetensors_provider();
     test_mock_hf_tokenizer_synthesis();
     test_compat_and_single_shard();
     test_graceful_degradation();
     test_live_cached_snapshot();
+#endif
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

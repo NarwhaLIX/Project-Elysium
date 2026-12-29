@@ -1,9 +1,10 @@
 // include/basalt/core/safetensors_reader.hpp - direct multi-shard Hugging Face .safetensors reader,
-// ModelOpt manifest parser, exact HF->Basalt host transforms, and VirtualGguf synthesis.
+// ModelOpt manifest parser, exact host transforms, and layout-provider dispatch.
 #pragma once
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/safetensors_provider.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,9 +23,11 @@ enum class StDtype : uint8_t {
     F16,
     BF16,
     F8_E4M3,
+    F8_E8M0,
     U8,
     I8,
     I32,
+    U32,
     I64,
 };
 
@@ -40,7 +43,8 @@ enum class StTransform : uint8_t {
 };
 
 struct SmallShape {
-    uint64_t d[4]{}; uint8_t n = 0;
+    uint64_t d[4]{};
+    uint8_t n = 0;
     bool empty() const { return n == 0; }
     size_t size() const { return n; }
     uint64_t operator[](size_t i) const { return d[i]; }
@@ -122,7 +126,7 @@ struct MappedTensor {
     bool unpack_fp8_to_bf16 = false;   ///< per-channel or 2D blockwise FP8 unpacked to BF16 (0-ULP vs FP64)
 };
 
-// ---- Exact host conversion primitives (used by SafetensorsDir, loader.cpp, and FP64 parity tests)
+// ---- Exact host conversion primitives (used by SafetensorsDir, layout providers, and FP64 parity tests)
 float f8_e4m3_to_f32(uint8_t code);
 float bf16_bits_to_f32(uint16_t bits);
 uint16_t f32_to_bf16_rn(float v);
@@ -135,17 +139,17 @@ void unpack_f8_e4m3_to_bf16(const uint8_t* codes, uint64_t rows, uint64_t cols, 
 /// Exact 0-centered BF16 norm -> F32: out[i] = 1.0f + bf16_to_f32(in[i]).
 void apply_norm_one_plus_bf16_to_f32(const uint16_t* in, uint64_t n, float* out);
 
-/// Exact HF A_log -> Basalt ssm_a: out[i] = float(-exp(double(bf16_to_f32(in[i])))).
+/// Exact HF A_log -> ssm_a: out[i] = float(-exp(double(bf16_to_f32(in[i])))).
 void apply_neg_exp_alog_bf16_to_f32(const uint16_t* in, uint64_t n, float* out);
 
-/// HF value-head index for each Basalt strided value head `j`: `(j % k_heads) * (v_heads / k_heads) + (j / k_heads)`.
+/// HF value-head index for each strided value head `j`: `(j % k_heads) * (v_heads / k_heads) + (j / k_heads)`.
 std::vector<int> gdn_vhead_source_map(int v_heads, int k_heads);
 
-/// Permute rows `[first_row, rows)` in blocks of `head_dim` rows from HF value-head order to Basalt order.
+/// Permute rows `[first_row, rows)` in blocks of `head_dim` rows from HF value-head order to runtime order.
 void permute_gdn_rows(const uint8_t* in, uint8_t* out, int64_t rows, size_t row_bytes, int64_t first_row,
                       int v_heads, int k_heads, int head_dim);
 
-/// Permute columns of every row in blocks of `head_col_bytes` from HF value-head order to Basalt order.
+/// Permute columns of every row in blocks of `head_col_bytes` from HF value-head order to runtime order.
 void permute_gdn_cols(const uint8_t* in, uint8_t* out, int64_t rows, size_t row_bytes, size_t head_col_bytes,
                       int v_heads, int k_heads);
 
@@ -168,6 +172,7 @@ public:
     const Json& config() const { return config_; }
     const Json& text_config() const { const Json* tc = config_.get("text_config"); return (tc && tc->is_object()) ? *tc : config_; }
     const QuantManifest& quant() const { return quant_; }
+    const SafetensorsLayoutProvider* provider() const { return provider_; }
     bool metadata_only() const { return metadata_only_; }
 
     int n_layers() const { return n_layers_; }
@@ -193,23 +198,24 @@ public:
     /// Read a scalar FP32 (or BF16/F16) value from a raw HF tensor (e.g. `weight_scale_2` / `weight_global_scale`).
     bool read_raw_scalar_f32(const std::string& hf_name, float& out, std::string& err) const;
 
-    /// Read a mapped GGUF-named tensor with all exact HF->Basalt conversions & GDN permutations applied.
+    /// Generic reader for a MappedTensor entry applying exact float/FP8/NVFP4/GDN host transforms.
+    bool read_mapped_tensor(const MappedTensor& mt, std::vector<uint8_t>& out, std::string& err) const;
+
+    /// Read a canonical-named tensor via the matched layout provider.
     bool read_tensor_bytes(const std::string& gguf_name, std::vector<uint8_t>& out, std::string& err) const;
 
-    /// Build `ModelFile::meta()`-compatible JSON (`gguf_kv` + `tensors` + `quantization`).
-    void build_model_meta(Json& out) const;
+    /// Build `ModelFile::meta()`-compatible JSON plus optional eager held sections via the matched provider.
+    bool build_model_meta(Json& out_meta, std::vector<ModelFile::Section>& out_sections, std::string& err) const;
 
     /// Build a `VirtualGguf` view (`no_mmap = true`) for `gguf_register_virtual`.
     std::shared_ptr<VirtualGguf> build_virtual_gguf(std::string& err) const;
 
+    /// Tokenizer layout options provided by the matched layout provider.
+    TokenizerLayoutOptions tokenizer_options() const;
+
 private:
     bool parse_config_and_quant(std::string& err);
     bool scan_shards(std::string& err);
-    bool build_mapping(std::string& err);
-    void map_projection(const std::string& gguf_base, const std::string& hf_base, StTransform tr,
-                        uint64_t fallback_rows, uint64_t fallback_cols);
-    void map_norm_or_vec(const std::string& gguf_name, const std::string& hf_name, uint32_t ggml_type,
-                         StTransform tr, std::vector<uint64_t> fallback_shape);
 
     std::string root_;
     std::string arch_;
@@ -217,17 +223,13 @@ private:
     std::vector<std::string> shard_paths_;
     Json config_;
     QuantManifest quant_;
+    const SafetensorsLayoutProvider* provider_ = nullptr;
     bool metadata_only_ = false;
 
     int n_layers_ = 0, n_embd_ = 0, n_vocab_ = 0;
-    int n_head_ = 0, n_kv_ = 0, head_dim_ = 0;
-    int n_experts_ = 0, n_experts_used_ = 0, moe_ff_ = 0, shared_ff_ = 0, dense_ff_ = 0;
+    int n_experts_ = 0, n_experts_used_ = 0, moe_ff_ = 0;
     int gdn_k_heads_ = 0, gdn_v_heads_ = 0, gdn_head_dim_ = 0, gdn_conv_ = 4;
-    int full_attn_interval_ = 4, context_length_ = 262144;
-    float rms_eps_ = 1e-6f, rope_theta_ = 1e7f, partial_rotary_ = 0.25f;
-    int mrope_section_[3] = {0, 0, 0};
     bool has_mtp_ = false;
-    std::vector<std::string> layer_types_;
 
     std::vector<std::unique_ptr<std::string>> header_bufs_;
     RawTensorIndex raw_tensors_;

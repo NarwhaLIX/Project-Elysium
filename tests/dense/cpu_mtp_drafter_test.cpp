@@ -916,7 +916,10 @@ void test_top1_conf_extreme_logits(kc::ExpertPool& pool) {
 
 }  // namespace
 
+namespace basalt::models::qwen35 { void register_safetensors_provider(); }
+
 int main(int argc, char** argv) {
+    basalt::models::qwen35::register_safetensors_provider();
     if (!kc::cpu_avx2_ok()) {
         std::printf("SKIP cpu_mtp_drafter_test: host CPU lacks AVX2/FMA/F16C\n");
         return 77;

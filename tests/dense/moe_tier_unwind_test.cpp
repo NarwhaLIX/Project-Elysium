@@ -150,7 +150,10 @@ void test_plan_memory_cpu_mtp_pageable_ram() {
 }
 }  // namespace
 
+namespace basalt::models::qwen35 { void register_safetensors_provider(); }
+
 int main() {
+    basalt::models::qwen35::register_safetensors_provider();
     int nd = 0; if (cudaGetDeviceCount(&nd) != cudaSuccess || nd <= 0) return 77;
     std::printf("moe_tier_unwind_test\n");
     test_tier_decode_reads_guard_unwind();

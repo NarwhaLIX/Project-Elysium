@@ -351,7 +351,18 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             if (platform::file_size(sp, sb)) pack_bytes_ += sb;
         }
         file_bytes_ = pack_bytes_;
-        safetensors_->build_model_meta(meta_);
+        std::vector<Section> held_sections;
+        if (!safetensors_->build_model_meta(meta_, held_sections, err)) {
+            source_kind_ = ModelSourceKind::Basalt;
+            safetensors_.reset();
+            part_paths_.clear();
+            pack_bytes_ = file_bytes_ = 0;
+            return false;
+        }
+        for (auto& s : held_sections) {
+            if (s.path.empty()) s.path = path_;
+            sections_.push_back(std::move(s));
+        }
         meta_loaded_ = true;
         return true;
     }

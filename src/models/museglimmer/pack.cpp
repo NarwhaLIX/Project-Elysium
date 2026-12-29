@@ -135,6 +135,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    const bool is_st = p.file.source_kind() == core::ModelSourceKind::Safetensors;
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
@@ -145,14 +146,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         r.section = section;
-        const core::ModelFile::Section* sec = p.file.find(section);
-        if (!sec) {
+        const core::ModelFile::Section* sec = is_st ? nullptr : p.file.find(section);
+        if (!is_st && !sec) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
         int n = 0;
         if (stq_pair_type(r.type, n)) {
-            if (section != "stq") {
+            if (is_st || section != "stq") {
                 err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
                 return false;
             }
@@ -187,7 +188,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             r.rate_n = n;
             p.has_stq = true;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        r.offset = is_st ? 0 : (sec->offset + t.get("offset")->u64());
         p.tensors.emplace(name, std::move(r));
     }
     if (!text_table(p, err)) {

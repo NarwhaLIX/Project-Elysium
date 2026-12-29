@@ -266,6 +266,26 @@ jobs:
           cmake --build build-tsan -j "$(nproc)" --target "${TARGETS[@]}"
           TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
             setarch "$(uname -m)" -R ctest --test-dir build-tsan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
+      - name: Host ASan+UBSan and TSan (model safetensors pure-host tests)
+        run: |
+          MODEL_ST_TESTS=(
+            safetensors_museglimmer_test
+          )
+          REGEX="^($(IFS='|'; echo "${MODEL_ST_TESTS[*]}"))$"
+          ASAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake -S . -B build-st-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer" -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DCMAKE_C_FLAGS="$ASAN_FLAGS" -DCMAKE_CXX_FLAGS="$ASAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$ASAN_FLAGS"
+          cmake --build build-st-asan -j "$(nproc)" --target "${MODEL_ST_TESTS[@]}"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-st-asan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
+          TSAN_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          cmake -S . -B build-st-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+            -DBASALT_PYTHON_ENV=OFF -DBASALT_NVTX=OFF -DBASALT_MODELS="qwen35moe;museglimmer" -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DCMAKE_C_FLAGS="$TSAN_FLAGS" -DCMAKE_CXX_FLAGS="$TSAN_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$TSAN_FLAGS"
+          cmake --build build-st-tsan -j "$(nproc)" --target "${MODEL_ST_TESTS[@]}"
+          TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            setarch "$(uname -m)" -R ctest --test-dir build-st-tsan -L cpu -R "$REGEX" --no-tests=error -j 4 --output-on-failure --timeout 300
 
   # the one required check of the main ruleset: the plan, the quick checks and the Python tests passed, no build was held
   # back for a draft, and every build the plan asked for passed (a skipped build counts only when the plan asked for none)

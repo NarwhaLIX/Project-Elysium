@@ -1,4 +1,4 @@
-// src/core/safetensors_tokenizer.cpp - lazy .basalt tokenizer/* section synthesis from HF tokenizer.json.
+// src/core/safetensors_tokenizer.cpp - options-driven lazy .basalt tokenizer/* synthesis from HF tokenizer.json.
 #include "basalt/core/safetensors_tokenizer.hpp"
 
 #include "basalt/core/safetensors_reader.hpp"
@@ -68,14 +68,44 @@ void push_held(std::vector<ModelFile::Section>& sections, const std::string& mod
     sections.push_back(ModelFile::Section{name, 0, buf->size(), model_path, std::move(buf)});
 }
 
+bool matches_split_regex(const Json& tj, const std::string& expected) {
+    if (expected.empty()) return true;
+    const Json* pre = tj.get("pre_tokenizer");
+    if (!pre || !pre->is_object()) return false;
+    std::vector<std::string> splits;
+    auto collect = [&](const Json& node) {
+        if (!node.is_object()) return;
+        const Json* t = node.get("type");
+        if (!t || !t->is_string() || t->s != "Split") return;
+        const Json* pat = node.get("pattern");
+        const Json* rx = (pat && pat->is_object()) ? pat->get("Regex") : nullptr;
+        splits.push_back((rx && rx->is_string()) ? rx->s : std::string());
+    };
+    const Json* pt = pre->get("type");
+    if (pt && pt->is_string() && pt->s == "Sequence") {
+        const Json* arr = pre->get("pretokenizers");
+        if (arr && arr->is_array()) {
+            for (const Json& item : arr->items) collect(item);
+        }
+    } else {
+        collect(*pre);
+    }
+    return splits.size() == 1 && splits[0] == expected;
+}
+
 }  // namespace
 
 void populate_safetensors_tokenizer(const std::string& model_path, const SafetensorsDir& dir,
                                     std::vector<ModelFile::Section>& sections) {
+    const TokenizerLayoutOptions opts = dir.tokenizer_options();
     const std::string root = root_dir_of(model_path);
     std::string tok_path = join_path(root, "tokenizer.json");
     uint64_t fsize = 0;
     if (!platform::file_size(tok_path, fsize)) {
+        if (!opts.compat_subdir_fallback) {
+            basalt::log::warn("basalt", "safetensors tokenizer: no tokenizer.json under %s", root.c_str());
+            return;
+        }
         tok_path = join_path(root, "tokenizer-compat/tokenizer.json");
         if (!platform::file_size(tok_path, fsize)) {
             basalt::log::warn("basalt", "safetensors tokenizer: no tokenizer.json under %s", root.c_str());
@@ -113,11 +143,16 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
         return;
     }
     if (const Json* ign = model->get("ignore_merges"); ign && ign->type != Json::Type::Null) {
-        if (ign->type != Json::Type::Bool || ign->b) {
-            basalt::log::warn("basalt", "safetensors tokenizer: ignore_merges=true unsupported on qwen35 (%s)",
-                              tok_path.c_str());
+        if (ign->type != Json::Type::Bool || (ign->b && !opts.allow_ignore_merges)) {
+            basalt::log::warn("basalt", "safetensors tokenizer: ignore_merges=true unsupported for pre='%s' (%s)",
+                              opts.pre.c_str(), tok_path.c_str());
             return;
         }
+    }
+    if (!matches_split_regex(tj, opts.expected_split_regex)) {
+        basalt::log::warn("basalt", "safetensors tokenizer: pre_tokenizer split regex mismatch for pre='%s' (%s)",
+                          opts.pre.c_str(), tok_path.c_str());
+        return;
     }
     const Json *vocab_j = model->get("vocab"), *merges_j = model->get("merges"), *added_j = tj.get("added_tokens");
     if (!vocab_j || !vocab_j->is_object() || !merges_j || !merges_j->is_array() ||
@@ -151,7 +186,8 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
             added.push_back({id, content->s, sp && sp->type == Json::Type::Bool && sp->b});
         }
     }
-    const int64_t n_vocab = dir.n_vocab() > 0 ? (int64_t) dir.n_vocab() : (max_id + 1);
+    const int64_t cfg_vocab = opts.unpadded_vocab_size > 0 ? opts.unpadded_vocab_size : (int64_t) dir.n_vocab();
+    const int64_t n_vocab = cfg_vocab > 0 ? cfg_vocab : (max_id + 1);
     if (n_vocab <= 0 || n_vocab > kMaxVocabSize || max_id >= n_vocab) {
         basalt::log::warn("basalt", "safetensors tokenizer: max id %lld outside n_vocab=%lld",
                           (long long) max_id, (long long) n_vocab);
@@ -168,7 +204,8 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     }
     for (auto& a : added) {
         const size_t id = (size_t) a.id;
-        const bool ctrl = a.special || (a.content.starts_with("<|") && a.content.ends_with("|>"));
+        const bool angle = opts.angle_pipe_specials && a.content.starts_with("<|") && a.content.ends_with("|>");
+        const bool ctrl = a.special || angle;
         tokens[id] = std::move(a.content);
         present[id] = 1;
         is_added[id] = 1;
@@ -226,10 +263,15 @@ void populate_safetensors_tokenizer(const std::string& model_path, const Safeten
     }
     vocab_json += '}';
     type_json += ']';
+
+    std::string pre_json = "{\"pre\": ";
+    append_json_str(pre_json, opts.pre.empty() ? std::string_view("default") : std::string_view(opts.pre));
+    pre_json += '}';
+
     push_held(sections, model_path, "tokenizer/vocab.json", vocab_json);
     push_held(sections, model_path, "tokenizer/token_type.json", type_json);
     push_held(sections, model_path, "tokenizer/merges.txt", mj);
-    push_held(sections, model_path, "tokenizer/tokenizer.json", "{\"pre\": \"qwen35\"}");
+    push_held(sections, model_path, "tokenizer/tokenizer.json", pre_json);
 }
 
 }  // namespace basalt::core

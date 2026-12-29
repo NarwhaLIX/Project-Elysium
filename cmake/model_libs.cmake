@@ -467,9 +467,12 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/cpu_mtp_drafter.cpp src/dense/cpu_mtp_kv.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core spec expert_tier tiers kernels window_gemm mmq prefill_fp4 prefill_fp8 core cublas_library warnings ${_gpu_runtime_target})
+add_library(model_qwen35_st STATIC src/models/qwen35/safetensors_layout.cpp)
+target_include_directories(model_qwen35_st PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(model_qwen35_st PUBLIC model_file warnings)
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_qwen35 PUBLIC model tokenizer dense tiers core ${_gpu_runtime_target})
+target_link_libraries(model_qwen35 PUBLIC model_qwen35_st model tokenizer dense tiers core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)

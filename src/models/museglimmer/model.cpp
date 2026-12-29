@@ -5,6 +5,8 @@
 
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/safetensors_layout.hpp"
+#include "models/museglimmer/safetensors_load.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -176,15 +178,19 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
-    const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
-        err = name + (t ? " is not BF16 [n_embd]" : " is missing");
-        return nullptr;
-    }
     std::vector<uint16_t> raw((size_t) E);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
-        err = "cannot read " + name;
-        return nullptr;
+    if (pack_.file.source_kind() == core::ModelSourceKind::Safetensors && pack_.file.safetensors()) {
+        if (!read_st_norm_bf16(*pack_.file.safetensors(), name, E, raw, err)) return nullptr;
+    } else {
+        const TensorRef* t = pack_.find(name);
+        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
+            err = name + (t ? " is not BF16 [n_embd]" : " is missing");
+            return nullptr;
+        }
+        if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
     }
     std::vector<float> f((size_t) E);
     for (int64_t i = 0; i < E; ++i) {
@@ -346,15 +352,25 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     desc_.n_embd = g.n_embd;
     desc_.n_vocab = g.n_vocab;
     desc_.context_length = g.context_length;
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
-    const int file = reads.file_fd(fd_);
+    const bool is_st = pack_.file.source_kind() == core::ModelSourceKind::Safetensors && pack_.file.safetensors() != nullptr;
+    int file = -1;
+    if (!is_st) {
+        fd_ = platform::open_fd_utf8(path);
+        if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
+        file = reads.file_fd(fd_);
+    }
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
+    if (is_st && req.vision)
+        return fail("--vision: direct HF safetensors loading is text-only; drop --vision or use a .basalt pack");
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    auto dev_alloc = [&](uint64_t bytes) -> void* { return device_buf(bytes); };
 
-    if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
-                  : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+    if (is_st) {
+        if (!plan_st_globals(*pack_.file.safetensors(), g, load_dev_, reads, dev_alloc, embd_, head_, weight_bytes_, err))
+            return fail(err);
+    } else if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
+                         : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
         return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -425,7 +441,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const size_t dev_mark = dev_.size();
     const uint64_t weight_mark = weight_bytes_;
     auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
-        const int layer_file = layer_reads.file_fd(fd_);
+        const int layer_file = is_st ? -1 : layer_reads.file_fd(fd_);
+        core::SafetensorsLoadBatch st_layer_batch("museglimmer-layers");
         layers_.assign((size_t) g.n_layers, LayerWeights{});
         layer_bytes_.clear();
         weight_bytes_ = weight_mark;
@@ -436,7 +453,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             load_dev_ = device_of(card_of(l));
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
-            if (pack_.mx8) {
+            if (is_st) {
+                if (!plan_st_layer(*pack_.file.safetensors(), g, l, load_dev_, layer_reads, st_layer_batch,
+                                   dev_alloc, w, weight_bytes_, err))
+                    return false;
+            } else if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
                     !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
@@ -462,7 +483,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
                 !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
                 return false;
-            if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
+            if (is_st || pack_.mx8) continue;   // safetensors queued input_scale in plan_st_layer; MXFP8 uses dynamic scales
             const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
             const bool need_down_scale = !w.stq_down.blob;
             if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
@@ -472,6 +493,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 if (!(w.in_down = small_f32(b + "ffn_down.input_scale", layer_reads, layer_file, err))) return false;
             }
         }
+        if (is_st) st_layer_batch.attach(layer_reads);
         load_dev_ = device_;
         return true;
     };

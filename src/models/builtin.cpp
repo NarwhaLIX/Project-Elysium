@@ -12,12 +12,25 @@ namespace basalt::models {
 #include "builtin_models.inc"
 #undef BASALT_BUILT_MODEL
 
+#if defined(BASALT_MODEL_QWEN35) || defined(BASALT_MODEL_QWEN35MOE)
+namespace qwen35 { void register_safetensors_provider(); }
+#endif
+#ifdef BASALT_MODEL_MUSEGLIMMER
+namespace museglimmer { void register_safetensors_provider(); }
+#endif
+
 void register_builtin_models() {
     register_model_table();
 #define BASALT_BUILT_MODEL(arch) \
     if (model::find_adapter(#arch) == nullptr) model::register_adapter(arch::make_adapter());
 #include "builtin_models.inc"
 #undef BASALT_BUILT_MODEL
+#if defined(BASALT_MODEL_QWEN35) || defined(BASALT_MODEL_QWEN35MOE)
+    qwen35::register_safetensors_provider();
+#endif
+#ifdef BASALT_MODEL_MUSEGLIMMER
+    museglimmer::register_safetensors_provider();
+#endif
 }
 
 }  // namespace basalt::models

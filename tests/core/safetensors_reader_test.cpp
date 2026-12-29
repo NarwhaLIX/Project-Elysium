@@ -14,6 +14,7 @@
 #ifdef BASALT_HAS_QWEN35
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/meta.hpp"
+#include "models/qwen35/safetensors_layout.hpp"
 #endif
 
 #include <chrono>
@@ -134,6 +135,7 @@ void test_fp64_conversions() {
           conv_out_bytes(Conv::Bf16NegExpALog, 16) == 32, "Loader Conv output sizes exact");
 }
 
+#ifdef BASALT_HAS_QWEN35
 void test_snapshot(const std::string& label, const std::string& path, size_t expect_min_excl_or_ql,
                    bool expect_mixed, bool check_experts, const std::string& dump_dir) {
     if (!fs::exists(to_path(path))) {
@@ -245,6 +247,7 @@ void test_snapshot(const std::string& label, const std::string& path, size_t exp
         }
     }
 }
+#endif
 
 struct SyntheticTensor {
     std::string name;
@@ -301,6 +304,7 @@ bool write_shard(const fs::path& p, const std::vector<SyntheticTensor>& tensors)
     return (bool) f;
 }
 
+#ifdef BASALT_HAS_QWEN35
 std::vector<uint8_t> f32_bytes(const std::vector<float>& vals) {
     std::vector<uint8_t> out(vals.size() * 4);
     std::memcpy(out.data(), vals.data(), out.size());
@@ -759,6 +763,48 @@ void test_d11_header_and_slice_bounds() {
               "d11: metadata_only Bf16Fused2 passes with nbytes==0");
     }
 }
+#endif
+
+class TestLayoutProvider final : public SafetensorsLayoutProvider {
+public:
+    const char* arch() const override { return "mock_st_arch"; }
+    Match match_config(const Json& cfg, const SafetensorsDir&, std::string& err) const override {
+        const Json* mt = cfg.get("model_type"); if (!mt || !mt->is_string()) return Match::No;
+        if (mt->s == "mock_st_reject") { err = "mock_st_arch: explicit reject"; return Match::Reject; }
+        return mt->s == "mock_st_arch" ? Match::Yes : Match::No;
+    }
+    bool populate_dir(const SafetensorsDir&, const Json& cfg, DirSummary& out, std::string&) const override {
+        out.arch = "mock_st_arch"; out.n_layers = 1; out.n_embd = 16; out.n_vocab = cfg.get("vocab_size") ? cfg.get("vocab_size")->i64() : 32; return true;
+    }
+    bool build_pack_meta(const SafetensorsDir& dir, const Json&, Json& m, std::vector<ModelFile::Section>& secs, std::string&) const override {
+        m = Json{}; m.type = Json::Type::Object; Json a; a.type = Json::Type::String; a.s = "mock_st_arch"; m.members["arch"] = std::move(a);
+        auto held = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{'H', 'E', 'L', 'D'});
+        secs.push_back(ModelFile::Section{"mock.held", 0, held->size(), dir.root(), std::move(held)}); return true;
+    }
+    bool build_virtual_gguf(const SafetensorsDir&, const Json&, basalt::VirtualGguf& v, std::string&) const override { v.no_mmap = true; return true; }
+    TokenizerLayoutOptions tokenizer_options(const SafetensorsDir&, const Json&) const override { TokenizerLayoutOptions o; o.pre = "mock_st_arch"; return o; }
+};
+void test_provider_registry_and_mock() {
+    register_safetensors_provider(std::make_unique<TestLayoutProvider>()); register_safetensors_provider(std::make_unique<TestLayoutProvider>());
+    { TempDirGuard td("mock_pos");
+      const std::vector<SyntheticTensor> ts = {{"scale_e8m0", "F8_E8M0", {4}, {127, 128, 129, 130}}, {"exc_u32", "U32", {2}, {1, 0, 0, 0, 2, 0, 0, 0}}};
+      check(write_text(td.dir / "config.json", "{\"model_type\":\"mock_st_arch\",\"vocab_size\":32}") && write_shard(td.dir / "model.safetensors", ts) &&
+            write_shard(td.dir / "mtp.safetensors", {{"mtp.sidecar", "BF16", {2}, {0, 0, 0, 0}}}), "mock: write fixture");
+      ModelFile mf; std::string err; std::vector<uint8_t> sec_bytes;
+      check(mf.open(from_path(td.dir), err, true) && mf.safetensors() != nullptr, "mock: open succeeds");
+      const SafetensorsDir& st = *mf.safetensors(); const ShardTensor *se = st.find_raw("scale_e8m0"), *su = st.find_raw("exc_u32");
+      check(st.arch() == "mock_st_arch" && st.shard_paths().size() == 1 && st.find_raw("mtp.sidecar") == nullptr &&
+            se && se->dtype == StDtype::F8_E8M0 && su && su->dtype == StDtype::U32 &&
+            mf.read("mock.held", sec_bytes, err) && sec_bytes.size() == 4 && sec_bytes[0] == 'H', "mock: sidecar skip + F8_E8M0/U32 + Section::held"); }
+    { TempDirGuard td("mock_neg"); SafetensorsDir st; std::string err;
+      check(write_text(td.dir / "config.json", "{\"model_type\":\"mock_st_reject\"}") && write_shard(td.dir / "m.safetensors", {{"w", "U8", {4}, {0, 0, 0, 0}}}), "mock: neg");
+      check(!st.open(from_path(td.dir), err) && err.find("explicit reject") != std::string::npos, "mock: Match::Reject");
+      check(write_text(td.dir / "config.json", "{\"model_type\":\"unknown_arch_xyz\"}"), "mock: unknown");
+      err.clear(); check(!st.open(from_path(td.dir), err) && err.find("unsupported") != std::string::npos, "mock: unknown arch rejected");
+      check(write_text(td.dir / "config.json", "{\"model_type\":\"mock_st_arch\"}") &&
+            write_text(td.dir / "model.safetensors.index.json", "{\"weight_map\":{\"a\":\"m.safetensors\",\"b\":\"missing.safetensors\"}}"), "mock: partial idx");
+      err.clear(); check(!st.open(from_path(td.dir), err) && err.find("missing.safetensors") != std::string::npos, "mock: partial-missing index rejected"); }
+}
 
 void test_conversation_store_hash_dir() {
     TempDirGuard td_a("conv_hash_a"), td_b("conv_hash_b"), td_c("conv_hash_c"), td_empty("conv_hash_empty");
@@ -803,16 +849,19 @@ void test_conversation_store_hash_dir() {
 int main(int argc, char** argv) {
     test_json_unbounded();
     test_fp64_conversions();
+    test_provider_registry_and_mock();
+    test_conversation_store_hash_dir();
+
+#ifdef BASALT_HAS_QWEN35
+    basalt::models::qwen35::register_safetensors_provider();
     test_fix1b_fp8_hardening();
     test_fix1a_expert_source();
     test_d11_header_and_slice_bounds();
-    test_conversation_store_hash_dir();
 
     std::string dump_root;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--dump") == 0) dump_root = argv[i + 1];
 
-    // Check explicit --model <label> <path> args or default local HF cache paths if present.
     const char* env_home = std::getenv("USERPROFILE");
     if (!env_home || !env_home[0]) env_home = std::getenv("HOME");
     if (env_home && env_home[0]) {
@@ -824,9 +873,16 @@ int main(int argc, char** argv) {
                       148, false, true, dump_root.empty() ? "" : from_path(to_path(dump_root) / "nv122"));
         test_snapshot("nv35_meta", from_path(hub / "models--nvidia--Qwen3.6-35B-A3B-NVFP4" / "snapshots" / "1355db6a052410cfd62085d94b58866fd0f2c3c5"),
                       291, true, true, "");
-        test_snapshot("nv235", from_path(hub / "models--NVFP4--Qwen3-235B-A22B-Instruct-2507-FP4" / "snapshots" / "0dae47bfe7b9519f5a81e2bb8439853ebaa58049"),
-                      95, false, false, "");
+        const fs::path nv235 = hub / "models--NVFP4--Qwen3-235B-A22B-Instruct-2507-FP4" / "snapshots" / "0dae47bfe7b9519f5a81e2bb8439853ebaa58049";
+        if (fs::exists(nv235)) {
+            ModelFile mf_u; std::string uerr;
+            check(!mf_u.open(from_path(nv235), uerr) && uerr.find("unsupported") != std::string::npos,
+                  "nv235: unregistered qwen3_moe rejected cleanly");
+        }
     }
+#else
+    (void) argc; (void) argv;
+#endif
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

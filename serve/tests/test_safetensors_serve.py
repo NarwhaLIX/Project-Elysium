@@ -12,6 +12,8 @@ from unittest import mock
 
 from serve.engine import modelfile
 from serve.models import dialect_for
+from serve.models.hf_layouts import MUSEGLIMMER_SPLIT
+from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.server import tokenizer_of
 from serve.start_checks import model_file_problems
@@ -255,6 +257,69 @@ class SafetensorsServeTests(unittest.TestCase):
         with mock.patch.object(Path, "mkdir", side_effect=exc), self.assertRaises(PermissionError) as err:
             modelfile.model_config(modelfile.ModelSpec(str(good)), str(self.engine_bin))
         self.assertIn("engine.log", str(err.exception))
+
+    def test_museglimmer_nvfp4_positive_and_bf16_vision_rejections(self):
+        import struct
+        prefix = "model.language_model."
+        l0_bases = [
+            f"{prefix}embed_tokens", "lm_head",
+            f"{prefix}layers.0.self_attn.q_proj", f"{prefix}layers.0.self_attn.gate_proj",
+            f"{prefix}layers.0.self_attn.k_proj", f"{prefix}layers.0.self_attn.v_proj",
+            f"{prefix}layers.0.self_attn.o_proj",
+            f"{prefix}layers.0.mlp.gate_proj", f"{prefix}layers.0.mlp.up_proj", f"{prefix}layers.0.mlp.down_proj",
+        ]
+        nvfp4_hdr = {}
+        for b in l0_bases:
+            nvfp4_hdr[f"{b}.weight"] = {"dtype": "U8", "shape": [2, 2], "data_offsets": [0, 4]}
+            nvfp4_hdr[f"{b}.weight_scale"] = {"dtype": "F8_E4M3", "shape": [2, 1], "data_offsets": [0, 2]}
+            nvfp4_hdr[f"{b}.weight_scale_2"] = {"dtype": "F32", "shape": [], "data_offsets": [0, 4]}
+        nvfp4_hb = json.dumps(nvfp4_hdr, separators=(",", ":")).encode("utf-8")
+        nvfp4_shard = struct.pack("<Q", len(nvfp4_hb)) + nvfp4_hb + b"\x00" * 4
+
+        mg_tok = _make_tokenizer_json(ignore_merges=True)
+        mg_tok["pre_tokenizer"] = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": MUSEGLIMMER_SPLIT}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        }
+        mg_cfg = {
+            "model_type": "muse_glimmer",
+            "image_token_id": 285,
+            "text_config": {"model_type": "muse_glimmer_text", "vocab_size": 290},
+            "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"},
+        }
+        mg_ok = _write_hf_dir(self.dir / "mg_ok", config=mg_cfg, tokenizer=mg_tok, shard=False,
+                              chat_template_file="{{ messages }}")
+        (mg_ok / "model-00001-of-00001.safetensors").write_bytes(nvfp4_shard)
+        self.assertEqual(model_file_problems([self._setting(mg_ok)]), [])
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(mg_ok)), str(self.engine_bin))
+        self.assertEqual(cfg["arch"], "museglimmer")
+        self.assertEqual(cfg["tokenizer"]["tokenizer.json"], b'{"pre": "museglimmer"}')
+        self.assertIs(type(dialect_for(cfg["arch"], "{{ messages }}", cfg["chat_protocol"])), MuseGlimmer)
+        self.assertNotIn("vision", cfg)
+        for vmode in (True, "dynamic", "cpu"):
+            with self.subTest(vision=vmode), self.assertRaisesRegex(ValueError, "text-only"):
+                modelfile.model_config(modelfile.ModelSpec(str(mg_ok), vision=vmode), str(self.engine_bin))
+
+        # Raw BF16 muse_glimmer must be rejected both at preflight (start_checks) and model_config!
+        bf16_cfg = {"model_type": "muse_glimmer", "text_config": {"model_type": "muse_glimmer_text", "vocab_size": 290}}
+        mg_bf16 = _write_hf_dir(self.dir / "mg_bf16", config=bf16_cfg, tokenizer=mg_tok, shard=True)
+        probs = model_file_problems([self._setting(mg_bf16)])
+        self.assertEqual(len(probs), 1)
+        self.assertIn("convert.py", probs[0])
+        with self.assertRaisesRegex(ValueError, r"convert\.py"):
+            modelfile.model_config(modelfile.ModelSpec(str(mg_bf16)), str(self.engine_bin))
+
+        # ModelOpt config header but BF16 weights on disk -> also rejected by Option-C header check!
+        bf16_hdr = {f"{prefix}layers.0.self_attn.q_proj.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}
+        bf16_hb = json.dumps(bf16_hdr, separators=(",", ":")).encode("utf-8")
+        mg_fake = _write_hf_dir(self.dir / "mg_fake", config=mg_cfg, tokenizer=mg_tok, shard=False)
+        (mg_fake / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", len(bf16_hb)) + bf16_hb + b"\x00" * 8)
+        probs2 = model_file_problems([self._setting(mg_fake)])
+        self.assertEqual(len(probs2), 1)
+        self.assertIn("convert.py", probs2[0])
 
 
 if __name__ == "__main__":

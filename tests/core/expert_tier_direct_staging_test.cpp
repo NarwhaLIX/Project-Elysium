@@ -5,6 +5,7 @@
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/rls_cache_policy.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
+#include "basalt/core/safetensors_provider.hpp"
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
@@ -174,12 +175,39 @@ std::vector<uint8_t> f32_bytes(float v) {
 
 // Builds a synthetic 3-shard raw-HF NVFP4_SPLIT MoE directory:
 // shard 0 = gate_proj, shard 1 = up_proj, shard 2 = down_proj.
+class MockDirectStProvider final : public basalt::core::SafetensorsLayoutProvider {
+public:
+    const char* arch() const override { return "mock_direct_st"; }
+    Match match_config(const basalt::core::Json& cfg, const basalt::core::SafetensorsDir&, std::string&) const override {
+        const basalt::core::Json* mt = cfg.get("model_type");
+        return (mt && mt->is_string() && mt->s == "mock_direct_st") ? Match::Yes : Match::No;
+    }
+    bool populate_dir(const basalt::core::SafetensorsDir&, const basalt::core::Json& cfg,
+                      basalt::core::DirSummary& out, std::string&) const override {
+        const basalt::core::Json* tc_p = cfg.get("text_config");
+        const basalt::core::Json& tc = (tc_p && tc_p->is_object()) ? *tc_p : cfg;
+        auto ji = [&](const char* k) { const basalt::core::Json* v = tc.get(k); return v && v->is_number() ? v->i64() : 0; };
+        out.arch = "mock_direct_st"; out.layer_prefix = "model.";
+        out.n_layers = ji("num_hidden_layers"); out.n_embd = ji("hidden_size"); out.n_vocab = ji("vocab_size");
+        out.n_experts = ji("num_experts"); out.n_experts_used = ji("num_experts_per_tok"); out.moe_ff = ji("moe_intermediate_size");
+        return true;
+    }
+    bool build_pack_meta(const basalt::core::SafetensorsDir&, const basalt::core::Json&, basalt::core::Json& m,
+                         std::vector<basalt::core::ModelFile::Section>&, std::string&) const override {
+        m = basalt::core::Json{}; m.type = basalt::core::Json::Type::Object; return true;
+    }
+    bool build_virtual_gguf(const basalt::core::SafetensorsDir&, const basalt::core::Json&,
+                            basalt::VirtualGguf& v, std::string&) const override { v.no_mmap = true; return true; }
+    basalt::core::TokenizerLayoutOptions tokenizer_options(const basalt::core::SafetensorsDir&,
+                                                           const basalt::core::Json&) const override { return {}; }
+};
+
 bool build_3shard_nvfp4_dir(const fs::path& dir, int hidden, int ff, int n_experts) {
     const std::string cfg =
         "{"
-        "\"model_type\":\"qwen3_5_moe\","
+        "\"model_type\":\"mock_direct_st\","
         "\"text_config\":{"
-        "  \"model_type\":\"qwen3_5_moe_text\","
+        "  \"model_type\":\"mock_direct_st\","
         "  \"num_hidden_layers\":1,\"hidden_size\":" + std::to_string(hidden) +
         "  ,\"vocab_size\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,"
         "  \"num_experts\":" + std::to_string(n_experts) + ",\"num_experts_per_tok\":2,"
@@ -650,6 +678,7 @@ void test_direct_ssd_overflow_gt_16() {
 }  // namespace
 
 int main() {
+    basalt::core::register_safetensors_provider(std::make_unique<MockDirectStProvider>());
     TempDirGuard td("nvfp4_3shard");
     constexpr int kHidden = 256, kFf = 128, kExperts = 4;
     CHECK(build_3shard_nvfp4_dir(td.dir, kHidden, kFf, kExperts));

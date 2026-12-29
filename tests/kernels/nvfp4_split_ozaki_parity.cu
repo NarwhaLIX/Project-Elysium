@@ -29,8 +29,8 @@ namespace fs = std::filesystem;
 using namespace basalt::core;
 using namespace basalt::kernels;
 using namespace basalt::prefill::fp4;
-fs::path to_path(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
-std::string from_path(const fs::path& p) { const auto u = p.u8string(); return std::string(reinterpret_cast<const char*>(u.data()), u.size()); }
+[[maybe_unused]] fs::path to_path(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
+[[maybe_unused]] std::string from_path(const fs::path& p) { const auto u = p.u8string(); return std::string(reinterpret_cast<const char*>(u.data()), u.size()); }
 
 int g_fail = 0;
 void check(bool ok, const char* msg) {
@@ -102,7 +102,7 @@ double compute_sqnr_db(const std::vector<double>& ref, const std::vector<float>&
     return err <= 0.0 ? 200.0 : 10.0 * std::log10(sig / err);
 }
 
-double paired_kld(const std::vector<double>& ref, const std::vector<float>& est, int rows, int cols) {
+[[maybe_unused]] double paired_kld(const std::vector<double>& ref, const std::vector<float>& est, int rows, int cols) {
     double total = 0.0;
     for (int r = 0; r < rows; ++r) {
         double mr = -1e300, me = -1e300;
@@ -394,6 +394,7 @@ void test_bf16_and_f8_w8a16_prefill_decode() {
     cudaFree(dbf_ref); cudaFree(dbf_tmp); cudaFree(dx16); cudaFree(ws.partial); cudaFree(ws.tickets); cudaFree(xq);
 }
 
+#ifdef BASALT_HAS_QWEN35
 void test_real_flagship_layer_sqnr_kld_and_abba(const std::string& label, const std::string& path, bool run_abba, bool ozaki_only) {
     if (!fs::exists(to_path(path))) {
         std::printf("skip %s GPU shard gate (not present)\n", label.c_str());
@@ -611,6 +612,7 @@ void test_real_flagship_layer_sqnr_kld_and_abba(const std::string& label, const 
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_router); cudaFree(d_logits);
 }
+#endif
 
 template <typename T> bool eq_bits(const std::vector<T>& a, const std::vector<T>& b) {
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
@@ -809,32 +811,36 @@ void test_g4c_signed_deadwarp_and_odd_epilogue() {
 
 }  // namespace
 
+#ifdef BASALT_HAS_QWEN35
+namespace basalt::models::qwen35 { void register_safetensors_provider(); }
+#endif
+
 int main(int argc, char** argv) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
-    bool run_abba = false, ozaki_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--abba") == 0) run_abba = true;
-        if (std::strcmp(argv[i], "--ozaki-only") == 0) ozaki_only = true;
-    }
-
     test_prmt_lut();
     test_crest_and_ozaki_parity();
     test_ozaki_grid_y_chunking();
     test_bf16_and_f8_w8a16_prefill_decode();
     test_g4c_quant_and_lut();
     test_g4c_signed_deadwarp_and_odd_epilogue();
-
+#ifdef BASALT_HAS_QWEN35
+    bool run_abba = false, ozaki_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--abba") == 0) run_abba = true;
+        if (std::strcmp(argv[i], "--ozaki-only") == 0) ozaki_only = true;
+    }
+    basalt::models::qwen35::register_safetensors_provider();
     std::string home;
-    if (const char* up = std::getenv("USERPROFILE")) home = up;
-    else if (const char* hm = std::getenv("HOME")) home = hm;
+    if (const char* up = std::getenv("USERPROFILE")) home = up; else if (const char* hm = std::getenv("HOME")) home = hm;
     if (!home.empty()) {
         const fs::path hub = to_path(home) / ".cache" / "huggingface" / "hub";
-        test_real_flagship_layer_sqnr_kld_and_abba("cado35",
-            from_path(hub / "models--Cadododoom--Qwen3.6-35B-A3B-TextOnly-FP4" / "snapshots" / "d5a133031b08a21f59c8c57478c1ef1134e66e64"), run_abba, ozaki_only);
-        test_real_flagship_layer_sqnr_kld_and_abba("nv122",
-            from_path(hub / "models--nvidia--Qwen3.5-122B-A10B-NVFP4" / "snapshots" / "98915d837c4e7c87ac8296d02e89de19b3207e6d"), run_abba, ozaki_only);
+        test_real_flagship_layer_sqnr_kld_and_abba("cado35", from_path(hub / "models--Cadododoom--Qwen3.6-35B-A3B-TextOnly-FP4" / "snapshots" / "d5a133031b08a21f59c8c57478c1ef1134e66e64"), run_abba, ozaki_only);
+        test_real_flagship_layer_sqnr_kld_and_abba("nv122", from_path(hub / "models--nvidia--Qwen3.5-122B-A10B-NVFP4" / "snapshots" / "98915d837c4e7c87ac8296d02e89de19b3207e6d"), run_abba, ozaki_only);
     }
+#else
+    (void) argc; (void) argv;
+#endif
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

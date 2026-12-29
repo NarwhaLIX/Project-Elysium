@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/safetensors_expert_source.hpp"
+#include "basalt/core/safetensors_provider.hpp"
 #include "basalt/core/safetensors_reader.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -124,10 +125,32 @@ void test_prefill_balanced_irp(const fs::path& tmp_dir) {
     std::printf("win11_wddm_irp_ntfs_test: prefill 2 MiB balanced IRP ok\n");
 }
 
+class MockWddmProvider final : public core::SafetensorsLayoutProvider {
+public:
+    const char* arch() const override { return "mock_wddm_st"; }
+    Match match_config(const core::Json& cfg, const core::SafetensorsDir&, std::string&) const override {
+        const auto* mt = cfg.get("model_type");
+        return (mt && mt->is_string() && mt->s == "mock_wddm_st") ? Match::Yes : Match::No;
+    }
+    bool populate_dir(const core::SafetensorsDir& dir, const core::Json& cfg, core::DirSummary& out, std::string&) const override {
+        auto ji = [&](const char* k) { const auto* v = cfg.get(k); return v && v->is_number() ? v->i64() : 0; };
+        out.arch = "mock_wddm_st"; out.layer_prefix = "model.";
+        out.n_layers = ji("num_hidden_layers"); out.n_embd = ji("hidden_size"); out.n_vocab = ji("vocab_size");
+        out.n_experts = ji("num_experts"); out.n_experts_used = ji("num_experts_per_tok"); out.moe_ff = ji("moe_intermediate_size");
+        out.has_mtp = dir.find_raw("mtp.fc.weight") != nullptr;
+        return true;
+    }
+    bool build_pack_meta(const core::SafetensorsDir&, const core::Json&, core::Json& m, std::vector<core::ModelFile::Section>&, std::string&) const override {
+        m = core::Json{}; m.type = core::Json::Type::Object; return true;
+    }
+    bool build_virtual_gguf(const core::SafetensorsDir&, const core::Json&, VirtualGguf& v, std::string&) const override { v.no_mmap = true; return true; }
+    core::TokenizerLayoutOptions tokenizer_options(const core::SafetensorsDir&, const core::Json&) const override { return {}; }
+};
+
 void write_synthetic_st_dir(const fs::path& dir, bool with_mtp) {
     fs::create_directories(dir);
     const std::string cfg =
-        "{\"model_type\":\"qwen3_5_moe\",\"num_hidden_layers\":1,\"hidden_size\":32,\"vocab_size\":64,"
+        "{\"model_type\":\"mock_wddm_st\",\"num_hidden_layers\":1,\"hidden_size\":32,\"vocab_size\":64,"
         "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":16,\"num_experts\":2,"
         "\"num_experts_per_tok\":1,\"moe_intermediate_size\":32,\"intermediate_size\":32}";
     write_bytes(dir / "config.json", cfg.data(), cfg.size());
@@ -319,6 +342,7 @@ void test_gap2_prealloc_and_tier(const fs::path& tmp_dir) {
 }  // namespace
 
 int main() {
+    core::register_safetensors_provider(std::make_unique<MockWddmProvider>());
     const fs::path tmp_dir = fs::temp_directory_path() / "basalt_e3_1_wddm_irp_ntfs";
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
