@@ -289,7 +289,9 @@ def checked_changes(block: str, changes) -> dict:
 
 
 def entry_name(entry: dict) -> str:
-    return str(entry.get("alias") or re.split(r"[/\\]", str(entry.get("model", "")))[-1])
+    raw = str(entry.get("model", ""))
+    norm = raw.rstrip("/\\") or raw
+    return str(entry.get("alias") or re.split(r"[/\\]", norm)[-1])
 
 
 def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> str | int:
@@ -300,14 +302,16 @@ def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> st
     if not isinstance(target, str) or not target.strip():
         raise ValueError('target must be "engine", "server", "new" or a model\'s name')
     want = target.strip()
+    want_path = want.rstrip("/\\") or want
     place = re.fullmatch(r"models\[(\d{1,4})\]", want)
     if place and int(place[1]) < len(models):
         return int(place[1])
-    base = [re.split(r"[/\\]", str(m.get("model", "")))[-1] for m in models]
+    norm_models = [((s := str(m.get("model") or "")).rstrip("/\\") or s) for m in models]
+    base = [re.split(r"[/\\]", p)[-1] for p in norm_models]
     listed = [n if len(served) == len(models) and f == b else None for (n, f), b in zip(served, base)] or [None] * len(models)
-    for names in ([m.get("alias") for m in models], [m.get("model") for m in models], listed, base,
-                  [b.rsplit(".", 1)[0] for b in base]):
-        found = [i for i, n in enumerate(names) if isinstance(n, str) and n.lower() == want.lower()]
+    for names, key in (([m.get("alias") for m in models], want), (norm_models, want_path),
+                       (listed, want), (base, want_path), ([b.rsplit(".", 1)[0] for b in base], want_path)):
+        found = [i for i, n in enumerate(names) if isinstance(n, str) and n.lower() == key.lower()]
         if len(found) == 1:
             return found[0]
         if found:
@@ -386,18 +390,33 @@ class ConfigEditor:
         return out
 
     def packs(self, models) -> list[str]:
-        """The model files in the folders the config's entries name that no entry uses; of one in parts, its first."""
+        """The model files and direct-HF directories in the folders the config's entries name that no entry uses."""
+        from serve.engine.safetensors_dir import safetensors_dir_problem
+        from serve.models.hf_layouts import resolve_hf_layout
         here = config_dir(self.path)
-        used = [os.path.abspath(here / os.path.expanduser(m["model"])) for m in (models if isinstance(models, list) else [])
-                if isinstance(m, dict) and isinstance(m.get("model"), str)]
+        used = {os.path.abspath(here / os.path.expanduser(m["model"])).rstrip("/\\")
+                for m in (models if isinstance(models, list) else [])
+                if isinstance(m, dict) and isinstance(m.get("model"), str)}
         out = []
         for folder in sorted({os.path.dirname(u) for u in used}):
             try:
                 names = sorted(os.listdir(folder))
             except OSError:
                 continue
-            out += [os.path.join(folder, n) for n in names if n.endswith(".basalt") and os.path.join(folder, n) not in used
-                    and not re.search(r"-(?!01)\d\d\.basalt$", n)]
+            for n in names:
+                cand = os.path.join(folder, n)
+                if cand.rstrip("/\\") in used:
+                    continue
+                if n.endswith(".basalt") and not re.search(r"-(?!01)\d\d\.basalt$", n):
+                    out.append(cand)
+                elif os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "config.json")):
+                    try:
+                        if safetensors_dir_problem(cand) is None:
+                            cfg = json.loads((Path(cand) / "config.json").read_text(encoding="utf-8"))
+                            if isinstance(cfg, dict) and len(resolve_hf_layout(Path(cand), cfg).shards) > 0:
+                                out.append(cand)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
         return out[:MAX_PACKS]
 
     def writable(self) -> bool:
@@ -432,13 +451,17 @@ class ConfigEditor:
                 raise ValueError(f"{key}: this machine has no card {', '.join(map(str, missing))}. Its cards: {have}")
 
     def _pack_size(self, given: str) -> int | None:
-        """The bytes of a model's file, or of all its parts when it names the first of several."""
+        """The bytes of a model's file (or all parts), or of all .safetensors shards in a direct-HF directory."""
         path = config_dir(self.path) / os.path.expanduser(given)
         try:
+            if path.is_dir():
+                from serve.models.hf_layouts import _discover_shards
+                shards, _ = _discover_shards(path)
+                return sum(os.stat(p).st_size for p in shards) or None
             parts = [path] if not path.name.endswith("-01.basalt") else [
                 p for p in path.parent.iterdir() if re.fullmatch(re.escape(path.name[:-len("01.basalt")]) + r"\d\d\.basalt", p.name)]
             return sum(p.stat().st_size for p in parts) or None
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def _model_path(self, given: str, models: list) -> str:
@@ -476,7 +499,7 @@ class ConfigEditor:
         else:
             want = checked_changes(block, changes)
             if at == NEW and not want.get("model"):
-                raise ValueError('a new entry needs "model", the path of its .basalt file (live_state lists the packs on disk)')
+                raise ValueError('a new entry needs "model", the path of its .basalt file or Hugging Face .safetensors directory (live_state lists the packs on disk)')
             if files and isinstance(want.get("model"), str):
                 want["model"] = self._model_path(want["model"], models)
             want = {k: v for k, v in want.items() if (k in have if v is None else k not in have

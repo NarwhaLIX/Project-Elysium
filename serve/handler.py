@@ -31,7 +31,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONTROL_BODY_MAX, NOT_IMPLEMENTED_FAMILIES, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
@@ -42,16 +42,6 @@ POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
-# OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
-# as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
-# (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
-# stored chat completions, stay unknown URLs.
-NOT_IMPLEMENTED_FAMILIES = (
-    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
-    "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
-    "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
-    "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
-)
 
 
 def unimplemented_family(path: str) -> str | None:
@@ -86,6 +76,7 @@ OWN_PAGE_ROUTES = {
     "/api/config/check": "a config can be checked",
     "/api/config/merge": "a config edit can be merged",
     "/api/config/save": "the config can be changed",
+    "/api/models/load-discovered": "a local model can be loaded",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -111,7 +102,7 @@ WEB_PATHS = frozenset({
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
-    "/api/config/merge", "/api/config/save",
+    "/api/config/merge", "/api/config/save", "/api/discovered", "/api/models/load-discovered",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -458,7 +449,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
-                data = gather(router.services, rid)
+                data = gather(router.services_snapshot(), rid)
                 if rid is not None and data is None:
                     return self._json(404, {"error": {"message": "request not found"}})
                 return self._json(200, data)
@@ -476,7 +467,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 self._json(404, {"error": {"message": "model not found"}})
                                 return
                         else:
-                            svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
+                            svcs = router.services_snapshot() if hasattr(router, "services_snapshot") else (
+                                list(router.services) if hasattr(router, "services") else [router.shown()])
                         body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -493,6 +485,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
+            elif path == "/api/discovered":
+                if self._authorized():
+                    self._discovered()
             elif path == "/api/logs":
                 if self._authorized():
                     self._logs()
@@ -550,7 +545,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
+                    status = router.shown().v1_status() if router.services_snapshot() else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
                     build = router.build()
                     self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
@@ -583,7 +578,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
-                return self._json(200, clear_monitor(router.services))
+                return self._json(200, clear_monitor(router.services_snapshot()))
             if path == "/unload":                            # unload between requests
                 try:
                     r = router.unload(router.shown())
@@ -614,6 +609,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/api/models/load-discovered":
+                    return self._load_discovered(req)
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
                 if path.startswith("/api/config/"):

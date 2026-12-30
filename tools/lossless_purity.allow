@@ -26,6 +26,8 @@ env_std TMP
 env_std TMPDIR
 env_std LD_LIBRARY_PATH
 env_std HF_HOME
+env_std HF_HUB_CACHE
+env_std HUGGINGFACE_HUB_CACHE
 env_std VSLANG
 env_std COMPUTE_SANITIZER
 env_std COLORTERM
@@ -37,6 +39,7 @@ env_std LC_CTYPE
 # ---- Full-env child-process pass-throughs ----
 env_passthrough serve/engine/lifeline.py
 env_passthrough serve/engine/vision.py
+env_passthrough serve/connect.py
 
 # ---- Platform dynamic env lookup (ProgramFiles / ProgramFiles(x86) in dynlib.cpp) ----
 env_platform_dyn 1 src/platform/dynlib.cpp

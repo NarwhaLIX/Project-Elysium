@@ -129,8 +129,13 @@ Check = tuple[str, bool, str]               # (id, ok, text)
 def settings_checks(argv: list[str]) -> list[Check]:
     """The model files and listeners, read the way the server reads them, one check per line."""
     from serve.config import build_parser, model_settings
+    from serve.models.discovery import resolve_cli_argv
     from serve.server import check_listener, check_web_listener
     from serve.start_checks import model_file_problems
+    try:
+        argv = resolve_cli_argv(argv)
+    except ValueError as e:
+        return [("model", False, str(e))]
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
@@ -176,7 +181,9 @@ def settings_checks(argv: list[str]) -> list[Check]:
 def model_dirs(argv: list[str]) -> list[Path]:
     """The folders the settings' model files are in; empty when they name none or cannot be read."""
     from serve.config import build_parser, model_settings
+    from serve.models.discovery import resolve_cli_argv
     try:
+        argv = resolve_cli_argv(argv)
         ap = build_parser()
         return [Path(m.model).resolve().parent for m, *_rest in model_settings(ap, argv) if m.model]
     except (ValueError, SystemExit, OSError):

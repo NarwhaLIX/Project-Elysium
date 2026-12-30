@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -17,9 +18,11 @@
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace basalt::program::cli {
 
@@ -103,6 +106,39 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
 }
 
+int run_python_module(const char* tag, const char* module, int argc, char** argv) {
+    const std::string src_dir = basalt::platform::install_root();
+    if (src_dir.empty()) { basalt::log::error(tag, "cannot locate install root"); return 1; }
+    std::string python;
+    std::vector<std::string> forwarded;
+    bool after_sep = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (!after_sep && a == "--") { after_sep = true; forwarded.push_back(a); continue; }
+        if (!after_sep && a == "--python") {
+            if (i + 1 >= argc) { basalt::log::error(tag, "--python needs a value"); return 2; }
+            python = argv[++i];
+            continue;
+        }
+        if (!after_sep && a.compare(0, 9, "--python=") == 0) {
+            python = a.substr(9);
+            if (python.empty()) { basalt::log::error(tag, "--python needs a value"); return 2; }
+            continue;
+        }
+        forwarded.push_back(a);
+    }
+    if (python.empty()) python = basalt::platform::python_interpreter(src_dir);
+    std::vector<std::string> args = {
+        python, "-c",
+        "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)",
+        src_dir, module,
+    };
+    args.insert(args.end(), forwarded.begin(), forwarded.end());
+    basalt::platform::exec_replacing(args);
+    basalt::log::error(tag, "cannot run %s: %s", python.c_str(), std::strerror(errno));
+    return 1;
+}
+
 }  // namespace
 
 std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& out, const model::ModelAdapter*& adapter) {
@@ -123,6 +159,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "models") == 0) return run_python_module("basalt models", "serve.models.discovery", argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "connect") == 0) return run_python_module("basalt connect", "serve.connect", argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();

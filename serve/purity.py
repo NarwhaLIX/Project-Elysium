@@ -101,7 +101,8 @@ def aggregate_purity(router: Any, shown: Any, swap: Any) -> dict[str, Any]:
 
 def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, dict[str, Any], dict[str, str] | None]:
     """Build the /health and /api/health HTTP status code, JSON body, and optional headers."""
-    if router.registering and not router.services:
+    svcs = router.services_snapshot() if hasattr(router, "services_snapshot") else router.services
+    if router.registering and not svcs:
         body = {
             "status": "starting",
             "service": "basalt",
@@ -112,25 +113,36 @@ def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, d
             "active_lossy_flags": [],
         }
         return 503, body, {"Retry-After": str(retry_after_s)}
+    if not svcs:
+        return 200, {
+            "status": "idle", "max_context": 0, "model": None, "images": False,
+            "api_key": bool(shared.api_key), "loaded": False, "loading": False, "service": "basalt",
+            "percent": None, "swap": None, "purity": "unverified", "lossless_certified": False,
+            "active_lossy_flags": [], **router.extra_fields(),
+        }, None
     shown = router.shown()
     load = shown.load_progress()
     swap = router.swap_status()
     purity = aggregate_purity(router, shown, swap)
+    loaded = bool(shown.loaded())
+    loading = bool(shown.loading)
+    if (loading or not loaded) and purity["purity"] != "lossy":
+        purity = {**purity, "purity": "loading" if loading else "unverified", "lossless_certified": False}
     body = {
         "status": "ok",
         "max_context": shown.engine.max_context,
         "model": shown.model,
         "images": shown.vision is not None,
         "api_key": bool(shared.api_key),
-        "loaded": shown.loaded(),
-        "loading": shown.loading,
+        "loaded": loaded,
+        "loading": loading,
         "service": "basalt",
         "percent": load.get("percent") if load else None,
         "swap": swap,
         **purity,
         **router.extra_fields(),
     }
-    if shown.loading and getattr(shared, "health_loading_503", False):
+    if loading and getattr(shared, "health_loading_503", False):
         pct = body["percent"]
         message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
             (load or {}).get("kind"), "loading the model's weights"

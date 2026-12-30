@@ -316,6 +316,27 @@ class Settings(unittest.TestCase):
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertTrue(lines[0].startswith("basalt doctor: error: --config: not valid JSON"), lines)
 
+    def test_unknown_and_ambiguous_short_model_names_return_problems(self):
+        empty_hub = self.here / "empty_hub"
+        empty_hub.mkdir()
+        with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(empty_hub)}, clear=False):
+            code, lines = run(self.args("--quiet", "--model", "org/nonexistent-short-xyz", "--port", str(free_port())))
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertTrue(any("unknown model" in ln for ln in lines), lines)
+        # Ambiguous tail across two orgs returns PROBLEMS with check id "model"
+        for org in ("orgA", "orgB"):
+            snap = empty_hub / f"models--{org}--SharedRepo" / "snapshots" / "deadbeef"
+            snap.mkdir(parents=True)
+            (snap / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "vocab_size": 32}))
+            (snap / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}))
+            (snap / "model.safetensors").write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+        with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(empty_hub)}, clear=False):
+            checks = doctor.settings_checks(["--model", "SharedRepo", "--engine-bin", str(self.engine),
+                                             "--port", str(free_port())])
+        self.assertEqual(len(checks), 1)
+        self.assertEqual((checks[0][0], checks[0][1]), ("model", False))
+        self.assertIn("ambiguous", checks[0][2])
+
 
 class JsonReport(Settings):
     MACHINE = {"driver": {"name": "610.57.04", "cuda": "13.3"}, "gpus": [], "cuda": {"cublas": None},

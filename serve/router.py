@@ -38,6 +38,7 @@ from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
+from serve.router_ux import RouterUx
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
@@ -94,7 +95,7 @@ def load_failure(name: str, e: Exception) -> Exception:
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
 
 
-class Router(RouterStatus):
+class Router(RouterUx, RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
@@ -217,10 +218,6 @@ class Router(RouterStatus):
     def registering(self) -> bool:
         return self.registry is not None and not self.registry.done
 
-    def starting_text(self) -> str:
-        status = self.registry.status() if self.registry else {"checked": 0, "total": 0}
-        return f"the server is starting: {status['checked']} of {status['total']} models checked; try again shortly"
-
     def add_service(self, svc, index: int, replicas=()) -> None:
         """Register the model of slot `index`: from now on requests are served by it."""
         with self.cv:
@@ -228,9 +225,9 @@ class Router(RouterStatus):
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
             self.engines.extend(self.replicas_for(svc))
-            self.services.append(svc)
             if self._front is None:
                 self._front = svc
+            self.services.append(svc)
             if not self.multi and svc not in self.pools:
                 self.current = svc
         self.registry.ready(index, svc)
@@ -257,7 +254,7 @@ class Router(RouterStatus):
         if name is None:
             return None if self.multi else self.front
         if isinstance(name, str):
-            for svc in self.services:
+            for svc in self.services_snapshot():
                 if name in svc.served_names():
                     return svc
         return None
@@ -266,15 +263,17 @@ class Router(RouterStatus):
         """The status routes show a swap target, an externally held model, the current model, or the first."""
         with self.cv:
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
-        return target or self.front
+            front = self._front
+        return target or (front if front is not None else self.front)
 
     def models(self) -> list[dict]:
         """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
         not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
+            slots = self.registry.slots_snapshot() if hasattr(self.registry, "slots_snapshot") else list(self.registry.slots)
             return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+                    for slot in slots]
+        return [self._row(svc) for svc in self.services_snapshot()]
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()
@@ -294,11 +293,6 @@ class Router(RouterStatus):
                 model["running"] = self.busy[svc]
                 model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
         return model
-
-    def starting_frame(self) -> dict:
-        """What the page shows before any model is registered: the configured models and how far their checks are."""
-        return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
-                "models": self.models(), "swap": None, "startup": self.registry.status(), "build": self.build()}
 
     def build(self) -> dict | None:
         """The engine binary's {"version", "commit"}, known before any model loads; None when it could not be read."""
@@ -419,11 +413,11 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
-        for svc in self.engines:
+        for svc in self.engines_snapshot():
             svc.stop()
         with self.cv:
             self.cv.wait_for(lambda: not self._sleep_control)
-        for svc in self.engines:
+        for svc in self.engines_snapshot():
             if svc.external_sleep:
                 with svc.fifo:
                     if getattr(svc.engine, "asleep", False) is True:
@@ -540,7 +534,7 @@ class Router(RouterStatus):
         primary = self.primary.get(svc, svc)
         if primary in self.pools:
             return self._unload_pool(primary, svc, idle_for)
-        if not self.multi:
+        if not self.multi and getattr(self.shared, "dynamic_loader", None) is None:
             return svc.unload(idle_for=idle_for)
         if not hasattr(svc.engine, "unload"):
             return "unsupported"
@@ -618,7 +612,7 @@ class Router(RouterStatus):
         with self.cv:
             others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
         replicas = [r for s in (active, *others) for r in self.replicas_for(s)]
-        for svc in self.engines:
+        for svc in self.engines_snapshot():
             if svc not in replicas:
                 svc.vram_reserve = reserve_mib
         result = self._vram_of(active, reserve_mib)
@@ -668,14 +662,22 @@ class Router(RouterStatus):
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
-            from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
+            from serve.util.telemetry import Telemetry, machine_cards
+            engs = self.engines_snapshot()
+            cards = list(dict.fromkeys(i for svc in engs for i in (getattr(svc, "gpu_indices", None) or [0])))
+            if not cards:
+                try:
+                    cards = [c["index"] for c in (machine_cards() or [])] or [0]
+                except Exception:  # noqa: BLE001
+                    cards = [0]
             sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
-            for svc in [*self.engines, self.shared]:
+            for svc in [*engs, self.shared]:
                 svc.telemetry = sampler
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""
+        if not self.services_snapshot():
+            return {}
         shown = self.shown()
         with self.cv:
             others = [s for s in self.active if s is not shown] if len(self.active) > 1 else []

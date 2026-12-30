@@ -580,10 +580,16 @@ def configured_max_context(cli: list[str], file: list[str]) -> int:
 
 def main() -> int:
     _use_utf8_streams()
+    from serve.models.discovery import DiscoveryRegistry, resolve_cli_argv
+    from serve.router_ux import make_dynamic_loader
+    try:
+        argv = resolve_cli_argv(sys.argv[1:])
+    except ValueError as e:
+        fail(str(e))
     ap = build_parser()
-    engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
+    engine_bin = ap.parse_known_args(argv)[0].engine_bin
     try:                                                # the engine's say on each flag comes with the registration below
-        settings = model_settings(ap, sys.argv[1:])
+        settings = model_settings(ap, argv)
     except ValueError as e:
         fail(f"--config: {e}")
     if "--gpu-plan" in settings[0][3]:
@@ -617,7 +623,7 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
-    shared.settings_view = settings_view(a.config, sys.argv[1:])
+    shared.settings_view = settings_view(a.config, argv)
     shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
@@ -679,15 +685,51 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine))
-                         for m, _, file_engine, cli_engine in settings])
-    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
+    idle_picker = not a.config and not a.model and not a.mock_engine and bool(a.engine_bin)
+    registry = Registry([] if idle_picker else [
+        (m.alias or (Path(m.model).name if m.model else "basalt"),
+         Path(m.model).name if m.model else "basalt",
+         configured_max_context(cli_engine, file_engine))
+        for m, _, file_engine, cli_engine in settings])
+    shared.config_editor = ConfigEditor(a.config, argv, engine_bin, lambda: [(s.name, s.file) for s in registry.slots_snapshot()],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+
+    def announcer(s: Service, m):
+        first_load, said_video = [True], [False]
+
+        def announce():
+            """After every weights load: the slot table once, then the weights line (no URL)."""
+            engine = s.engine
+            if first_load[0]:
+                first_load[0] = False
+                if not a.mock_engine:
+                    warn_tight_ram(engine.info.get("arena_mib"))
+                if getattr(engine, "batch", 0):
+                    requested = None if m.max_running_cards else m.max_running
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
+                          flush=True)
+            show_name = multi or len(router.services_snapshot()) > 1
+            print(tagged("weights", f"loaded{f' {s.model}' if show_name else ''}, ctx={engine.max_context} "
+                                    f"images={'on' if s.vision else 'off'}"), flush=True)
+            # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once
+            video = s.vision.video_state() if s.vision is not None and hasattr(s.vision, "video_state") else None
+            if video and not said_video[0]:
+                said_video[0] = True
+                state, _, why = video.partition(" ")
+                print(tagged("video", f"{state}, {why}" if s.dialect.video_pad else "off, this model reads no video"),
+                      flush=True)
+        return announce
+
+    extra_dirs = sorted({str(Path(m.model).resolve().parent) for m, *_rest in settings if m.model})
+    shared.discovery = DiscoveryRegistry(extra_dirs=extra_dirs)
+    if engine_bin and not a.mock_engine:
+        shared.dynamic_loader = make_dynamic_loader(ap, a, engine_bin, logs, router, announcer)
+    if idle_picker:
+        registry.finish()
+        router.start_telemetry()
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -705,31 +747,6 @@ def main() -> int:
     if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):
         print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
 
-    def announcer(s: Service, m):
-        first_load, said_video = [True], [False]
-
-        def announce():
-            """After every weights load: the slot table once, then the weights line (no URL)."""
-            engine = s.engine
-            if first_load[0]:
-                first_load[0] = False
-                if not a.mock_engine:
-                    warn_tight_ram(engine.info.get("arena_mib"))
-                if getattr(engine, "batch", 0):
-                    requested = None if m.max_running_cards else m.max_running
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
-                          flush=True)
-            print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
-                                    f"images={'on' if s.vision else 'off'}"), flush=True)
-            # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once
-            video = s.vision.video_state() if s.vision is not None and hasattr(s.vision, "video_state") else None
-            if video and not said_video[0]:
-                said_video[0] = True
-                state, _, why = video.partition(" ")
-                print(tagged("video", f"{state}, {why}" if s.dialect.video_pad else "off, this model reads no video"),
-                      flush=True)
-        return announce
-
     stopped = threading.Event()
 
     def register() -> None:
@@ -737,7 +754,7 @@ def main() -> int:
         is named and left out; the others serve."""
         refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
         try:
-            checked = model_settings(ap, sys.argv[1:], refused)
+            checked = model_settings(ap, argv, refused)
         except ValueError as e:
             return give_up(f"--config: {e}")
         try:
@@ -859,7 +876,13 @@ def main() -> int:
             traceback.print_exc()
             give_up("the model checks crashed")
 
-    threading.Thread(target=register_guarded, daemon=True, name="register").start()
+    if idle_picker:
+        ready_n = sum(1 for m in shared.discovery.snapshot() if m.status == "ready")
+        print(tagged("models", f"discovered {ready_n} ready local models; open the web console to pick and load one"), flush=True)
+        if a.open:
+            open_when_ready(None, page, now=True)
+    else:
+        threading.Thread(target=register_guarded, daemon=True, name="register").start()
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
@@ -875,7 +898,8 @@ def main() -> int:
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
-            first = registry.slots[0].svc
+            slots = registry.slots_snapshot()
+            first = slots[0].svc if slots else None
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
                 raise KeyboardInterrupt
@@ -887,15 +911,14 @@ def main() -> int:
         stopped.set()
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
-        services = list(router.services)
         closers = [router.stop, httpd.shutdown]
-        for s in router.engines:
+        for s in router.engines_snapshot():
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in router.engines:
+                for s in router.engines_snapshot():
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
             except Exception as exc:                    # an engine that would not end (EngineStuck): the rest still close

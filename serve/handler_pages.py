@@ -1,6 +1,8 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
+import os
+import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
@@ -15,6 +17,17 @@ from serve.security import may_save, on_this_machine, own_page
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
+# OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
+# as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
+# (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
+# stored chat completions, stay unknown URLs.
+NOT_IMPLEMENTED_FAMILIES = (
+    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
+    "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
+    "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
+    "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
+)
+_OPAQUE_ID_RE = re.compile(r"[0-9a-f]{16}")
 
 
 def page_routes(router, shared):
@@ -250,6 +263,70 @@ def page_routes(router, shared):
             print(f"[server] {done['file']}: edited in the console, the file before is {done['backup']} (used at the next start)",
                   flush=True)
             self._json(200, done)
+
+        def _discovered(self) -> None:
+            """GET /api/discovered[?refresh=1]: list discovered local HF/.basalt models without exposing raw paths."""
+            q = parse_qs(urlsplit(self.path).query)
+            force = (q.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
+            disc = getattr(shared, "discovery", None)
+            items = disc.snapshot(force=force) if disc is not None else []
+            svcs = router.services_snapshot() if hasattr(router, "services_snapshot") else list(getattr(router, "services", ()))
+            by_real = {}
+            for s in svcs:
+                mp = getattr(getattr(s, "engine", None), "model_path", "") or ""
+                if mp:
+                    by_real[os.path.realpath(mp)] = s
+            rows = []
+            for item in items:
+                pub = item.to_public_dict()
+                svc = by_real.get(os.path.realpath(item.path))
+                pub["configured"] = svc is not None
+                pub["loaded"] = bool(svc.loaded()) if svc is not None else False
+                if svc is not None:
+                    pub["served_model"] = svc.model
+                rows.append(pub)
+            self._json(200, {"models": rows, "can_load": bool(getattr(shared, "dynamic_loader", None))})
+
+        def _load_discovered(self, req: dict) -> None:
+            """POST /api/models/load-discovered {"id": "<16-hex>"}: dynamically register & preload a discovered model."""
+            if not own_page(self.headers):
+                return self._json(403, {"error": {"message": "a local model can be loaded only from the server's own page"}})
+            if not may_save(self.client_address, self.headers, shared.api_key, shared.host_names):
+                return self._json(403, {"error": {"message": "without an API key a local model can be loaded only from this machine"}})
+            if not shared.api_key and not on_this_machine(self.client_address, self.headers):
+                return self._json(403, {"error": {"message": "without an API key a local model can be loaded only from a browser on this machine"}})
+            if router.registering:
+                return self._json(503, {"error": {"message": "the server is still starting: try again in a moment"}})
+            disc = getattr(shared, "discovery", None)
+            loader = getattr(shared, "dynamic_loader", None)
+            if disc is None or loader is None:
+                return self._json(501, {"error": {"message": "dynamic model loading requires an engine binary"}})
+            if set(req) != {"id"} or not isinstance(req.get("id"), str) or not _OPAQUE_ID_RE.fullmatch(req["id"]):
+                return self._json(400, {"error": {"message": 'send {"id": "<16-hex-id>"} from /api/discovered'}})
+            item = disc.lookup(req["id"])
+            if item is None:
+                return self._json(404, {"error": {"message": "discovered model not found"}})
+            if item.status != "ready":
+                return self._json(400, {"error": {"message": f"model is not ready ({item.status}): {item.redact_text(item.reason)}"}})
+            try:
+                svc = loader(item)
+            except Exception as e:  # noqa: BLE001
+                code = 400 if isinstance(e, ValueError) or type(e).__name__ == "ModelError" else 500
+                return self._json(code, {"error": {"message": item.redact_text(str(e))}})
+            with router.cv:
+                if svc in router.active and svc.loaded() and getattr(svc.engine, "asleep", False) is not True:
+                    code, payload = 200, {"status": "loaded", "model": svc.model, "id": item.id}
+                elif (router.swap and router.swap["svc"] is svc) or any(t.svc is svc for t in router.queue) or svc.loading:
+                    code, payload = 200, {"status": "loading", "model": svc.model, "id": item.id}
+                elif router.paused or router.slept or router._sleep_control:
+                    code, payload = 503, {"error": {"message": "server is paused or GPU control is held"}}
+                elif router.busy[svc] > 0 or router._unloading is svc:
+                    code, payload = 409, {"error": {"message": "model is busy or unloading"}}
+                else:
+                    router.active.pop(svc, None)
+                    router.preload(svc)
+                    code, payload = 200, {"status": "loading", "model": svc.model, "id": item.id}
+            return self._json(code, payload)
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""

@@ -90,9 +90,32 @@ const BTBar = (function () {
   let open = null, copied = false, copiedModel = null, copiedBuild = false, copyTimer = 0, modelCopyTimer = 0, buildCopyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
-  let pending = null, failed = null;
+  let pending = null, failed = null, discovered = [], discFetched = false, discLoading = false;
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
+                       "api/models/load-discovered": [t("ui.loadingEllipsis"), t("ui.loadFailed")],
                        "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
+
+  function fetchDiscovered(force = false) {
+    if (typeof fetch !== "function" || discLoading || (discFetched && !force)) return;
+    discLoading = true;
+    const p = fetch(force ? "api/discovered?refresh=1" : "api/discovered", { cache: "no-store", headers: key() ? { Authorization: `Bearer ${key()}` } : {} });
+    if (!p || typeof p.then !== "function") { discLoading = false; return; }
+    p.then(r => r && r.ok ? r.json() : null)
+      .then(j => { if (j && Array.isArray(j.models)) { discovered = j.models; discFetched = true; render(); } })
+      .catch(() => {}).finally(() => { discLoading = false; });
+  }
+  function loadDiscovered(id) {
+    if (pending || typeof fetch !== "function") return;
+    const path = "api/models/load-discovered", p = pending = { path, id, ok: false };
+    render();
+    fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
+                  body: JSON.stringify({ id }) })
+      .then(async r => {
+        if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
+        p.ok = true; discFetched = false;
+      })
+      .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
+  }
 
   function control(path, id) {
     if (pending) return;
@@ -109,6 +132,7 @@ const BTBar = (function () {
   // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
   function settle(models) {
     if (!pending) return;
+    if (pending.path === "api/models/load-discovered") { if (pending.ok && models.length > 0) pending = null; return; }
     const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
     const took = pending.path === "v1/unload" ? v !== "loaded" : pending.path === "sleep" ? v === "loaded" && !!m.asleep
       : pending.path === "wake" ? v === "loaded" && !m.asleep : v === "loading" || (v === "loaded" && !m.asleep);
@@ -162,13 +186,13 @@ const BTBar = (function () {
     const live = M.live || {}, eng = M.engine || {}, models = M.models || [];
     const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
     const up = M.startup && M.startup.state === "starting" ? M.startup : null;
-    const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
+    const none = (models.length === 0 && !up) || (models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading"));
     const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
     const name = (models.find(m => m.status.value === "loading") || {}).id || eng.model || "";
     if (failed && Date.now() > failed.until) failed = null;
     let word = "", s = "", tip = "", icon = "";
     if (failed) { const f = ACT()[failed.path][1]; word = f; s = "offline"; tip = `${f}: ${failed.message}`; }
-    else if (pending && pending.path === "v1/load") { word = t("ui.loading"); s = "loading"; }
+    else if (pending && (pending.path === "v1/load" || pending.path === "api/models/load-discovered")) { word = t("ui.loading"); s = "loading"; }
     else if (up) { word = t("ui.checking"); s = "loading"; tip = t("ui.checkingModelsLine", { checked: up.checked, total: up.total }); }
     else if (weights) { word = isNum(ld.percent) ? `${ld.percent}%` : t("ui.loading"); s = "loading"; }
     else if (ld) { word = t("ui.wakingUp"); s = "loading"; }
@@ -213,7 +237,7 @@ const BTBar = (function () {
   const ib = (id, b, icon) => `<button type="button" class="ib${b.on ? " on" : ""}" data-k="${b.act}:${esc(id)}" data-act="${b.act}" data-id="${esc(id)}"`
     + `${b.off ? ' aria-disabled="true"' : ""} title="${esc(b.title)}" aria-label="${esc(b.title)}">${icon}</button>`;
   function modelPop(v) {
-    if (!v.models.length) return "";
+    if (!v.models.length && !discovered.length && open !== "model") return "";
     const rows = v.models.map(m => {
       const r = rowView(m, v), tip = m.status.error || rowWord(m);
       // the facts line, short: context, cards, then an icon for each input beyond text;
@@ -232,7 +256,22 @@ const BTBar = (function () {
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${esc(t("topbar.copyModelTitle"))}" aria-label="${esc(`${m.id}, ${t("topbar.copyModelTitle")}`)}">`
         + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
     }).join("");
-    return pp(" mdl r", rows, t("topbar.models"), "dialog");
+    const cfgIds = new Set(v.models.map(m => m.id));
+    const readyDisc = discovered.filter(d => d.status === "ready" && !d.configured && !cfgIds.has(d.short_name) && !cfgIds.has(d.name));
+    let disc = "";
+    if (readyDisc.length) {
+      const dRows = readyDisc.map(d => {
+        const meta = [d.size_gib ? `${d.size_gib} GiB` : "", d.fit || "", d.format || ""].filter(Boolean).join(" · ");
+        return `<div class="mi disc" role="group" title="${esc([d.short_name, meta, d.arch].filter(Boolean).join("\n"))}">`
+          + `<button type="button" class="tx" data-k="dload:${esc(d.id)}" data-act="dload" data-id="${esc(d.id)}"${v.busy ? ' aria-disabled="true"' : ""}>`
+          + `<span class="nm"><span>${esc(d.short_name)}</span></span>${meta ? `<span class="fxw"><span class="fx"><span>${esc(meta)}</span></span></span>` : ""}</button>`
+          + `${ib(d.id, { act: "dload", on: false, off: !!v.busy, title: t("ui.load") }, ICO.power)}</div>`;
+      }).join("");
+      disc = `${rows ? '<div class="hr"></div>' : ""}<div class="lab">Discovered on This PC</div>${dRows}`;
+    } else if (!rows) {
+      disc = `<div class="lab">Discovered on This PC</div><div class="mi disc"><span class="tx">${discLoading ? esc(t("ui.checking")) : "No local models found"}</span></div>`;
+    }
+    return pp(" mdl r", rows + disc, t("topbar.models"), "dialog");
   }
   function morePop(v) {
     const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
@@ -273,7 +312,7 @@ const BTBar = (function () {
     // the button's label, and a load's percentage has its word there
     const word = v.icon === "zzz" ? `<span class="stx ic" role="img" aria-label="${esc(v.word)}" title="${esc(v.word)}">${ICON.zzz}</span>`
       : v.word ? `<span class="${v.icon === "ready" ? "sr" : /%$/.test(v.word) ? "stx pct" : "stx"}">${esc(v.word)}</span>${/%$/.test(v.word) ? `<span class="sr">${esc(t("ui.loading"))}</span>` : ""}` : "";
-    const modelBtn = `<button type="button" class="t" data-s="${v.s || "idle"}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""} title="${esc(v.tip || nm)}">${name}${word}${v.off || !v.models.length ? "" : ICO.down}</button>`;
+    const modelBtn = `<button type="button" class="t" data-s="${v.s || "idle"}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off ? " disabled" : ""} title="${esc(v.tip || nm)}">${name}${word}${v.off ? "" : ICO.down}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
     // one of the bar's icons: `attrs` say what a press does, a menu of its own (`pop`) hangs under it
@@ -314,7 +353,7 @@ const BTBar = (function () {
     const el = e.target.closest("[data-dd],[data-lang],[data-act]");
     if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
-    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; if (open === "model") fetchDiscovered(true); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
     // a language pick closes the menu like any other pick; the switch then redraws the console in place
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act, id = el.dataset.id;
@@ -324,6 +363,7 @@ const BTBar = (function () {
       open = null; render();
       if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
     }
+    else if (a === "dload") { open = null; render(); loadDiscovered(id); }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
@@ -362,7 +402,7 @@ const BTBar = (function () {
   function update(state, isLocked) {
     M = state; locked = !!isLocked; seen = true;
     restart = M && M.config_restart ? restart || Date.now() : 0;
-    if (M) settle(M.models || []);
+    if (M) { settle(M.models || []); if (!(M.models || []).length && !discFetched) fetchDiscovered(false); }
     render();
   }
   // the page the bar marks as current (the shell calls it on every switch)

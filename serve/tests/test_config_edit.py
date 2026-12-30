@@ -325,6 +325,44 @@ class File(unittest.TestCase):
         self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], packs[0])
         self.assertEqual(e.propose("new", {"model": "other"}, False)["changes"][0]["to"], "other")
 
+    def test_ps5_07_direct_hf_dirs_trailing_slash_and_pack_size(self):
+        (self.dir / "a").mkdir()
+        (self.dir / "a" / "Big.basalt").write_bytes(b"0" * 16)
+        hf = self.dir / "a" / "MyHF"
+        hf.mkdir()
+        (hf / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "vocab_size": 32}))
+        (hf / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}))
+        (hf / "model.safetensors").write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}" + b"x" * 100)
+        # Metadata-only (0 shards on disk) must be excluded from packs()
+        meta_only = self.dir / "a" / "MetaOnlyHF"
+        meta_only.mkdir()
+        (meta_only / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "vocab_size": 32}))
+        (meta_only / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}))
+        (meta_only / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "missing.safetensors"}}))
+        # Trailing-slash normalization in entry_name() and find_target()
+        self.assertEqual(config_edit.entry_name({"model": "a/MyHF/"}), "MyHF")
+        self.assertEqual(config_edit.entry_name({"model": r"a\MyHF\\"}), "MyHF")
+        models = [{"model": "a/MyHF/"}]
+        self.assertEqual(config_edit.find_target("a/MyHF", models, []), 0)
+        self.assertEqual(config_edit.find_target("a/MyHF/", models, []), 0)
+        self.assertEqual(config_edit.find_target("MyHF/", models, []), 0)
+        # Sibling Direct-HF dir discovered (without leaking host HF cache), metadata-only excluded
+        e = self.editor()
+        found = e.packs([{"model": "a/Big.basalt"}])
+        self.assertEqual(found, [str(hf)])
+        # Already-used HF dir (even with trailing slash) excluded from packs()
+        self.assertEqual(e.packs([{"model": "a/MyHF/"}]), [str(self.dir / "a" / "Big.basalt")])
+        # _pack_size sums shards and tolerates corrupt index.json
+        self.assertEqual(e._pack_size("a/MyHF"), 110)
+        bad_hf = self.dir / "a" / "BadIdx"
+        bad_hf.mkdir()
+        (bad_hf / "model.safetensors.index.json").write_text("{corrupt")
+        self.assertIsNone(e._pack_size("a/BadIdx"))
+        with self.assertRaisesRegex(ValueError, r"Hugging Face \.safetensors directory"):
+            e.propose("new", {"alias": "x"}, True)
+        chat_js = (Path(__file__).resolve().parents[1] / "web" / "chat.js").read_text(encoding="utf-8")
+        self.assertIn("the path of its .basalt file or Hugging Face .safetensors directory", chat_js)
+
     def test_a_model_file_that_is_not_there(self):
         (self.dir / "a").mkdir()
         (self.dir / "b").mkdir()

@@ -5,6 +5,7 @@ A slot is one configured model: `starting` until its checks finish, then `ready`
 `failed` (the reason is kept). A request for a model that is not registered yet waits for its slot, bounded."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ class Shared:
         self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
+        self.discovery = None                         # DiscoveryRegistry of local HF/.basalt checkpoints
+        self.dynamic_loader = None                    # callable(DiscoveredModel) -> Service for 1-click UI load
 
 
 @dataclass
@@ -61,12 +64,30 @@ class Registry:
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
 
+    def slots_snapshot(self) -> list[Slot]:
+        with self.cv:
+            return list(self.slots)
+
     def slot_for(self, name) -> Slot | None:
         if isinstance(name, str):
-            for slot in self.slots:
-                if slot.answers_to(name):
-                    return slot
+            with self.cv:
+                for slot in self.slots:
+                    if slot.answers_to(name):
+                        return slot
         return None
+
+    def append_ready(self, svc) -> Slot:
+        with self.cv:
+            for slot in self.slots:
+                if slot.svc is svc:
+                    return slot
+            raw = getattr(getattr(svc, "engine", None), "model_path", "") or svc.model
+            norm = str(raw).rstrip("/\\") or svc.model
+            slot = Slot(svc.model, os.path.basename(norm) or svc.model, state=READY, svc=svc,
+                        names=svc.served_names(), max_context=getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
+            self.slots.append(slot)
+            self.cv.notify_all()
+            return slot
 
     def ready(self, index: int, svc) -> None:
         with self.cv:

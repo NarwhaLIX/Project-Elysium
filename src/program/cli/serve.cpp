@@ -7,22 +7,59 @@
 #include "basalt/platform/system.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace basalt::program::cli {
+
+namespace {
+bool ends_with_ci(const std::string& s, const char* suf) {
+    const size_t n = std::strlen(suf);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char a = s[s.size() - n + i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (a != suf[i]) return false;
+    }
+    return true;
+}
+bool looks_like_explicit_path(const std::string& p) {
+    if (p.empty()) return false;
+    const char c0 = p[0];
+    if (c0 == '.' || c0 == '/' || c0 == '\\' || c0 == '~') return true;
+    if (p.size() >= 2 && ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) && p[1] == ':') return true;
+    size_t slashes = 0;
+    for (char c : p) if (c == '\\' || (c == '/' && ++slashes > 1)) return true;
+    return ends_with_ci(p, ".basalt") || ends_with_ci(p, ".safetensors");
+}
+bool path_exists(const std::string& p) {
+    uint64_t sz = 0;
+    std::vector<basalt::platform::DirFile> entries;
+    return basalt::platform::file_size(p, sz) || basalt::platform::list_files(p, entries);
+}
+}  // namespace
 
 bool read_server_args(int argc, char** argv, ServerArgs& out) {
     bool have_model = false;
     const std::string tag = std::string("basalt ") + (argc >= 2 ? argv[1] : "serve");
     // the working directory changes before the server starts: the paths it reads must not depend on it
     auto path_arg = [&](const char* flag, const std::string& path) {
+        const bool model = std::strcmp(flag, "--model") == 0;
         std::string real;
         if (basalt::platform::absolute_path(path, real)) {
+            if (model && !path_exists(real) && !looks_like_explicit_path(path)) {
+                for (const std::string& cand : {std::string("models/") + path, std::string("models/") + path + ".basalt"}) {
+                    std::string abs_cand;
+                    if (basalt::platform::absolute_path(cand, abs_cand) && path_exists(abs_cand)) { out.args.insert(out.args.end(), {flag, abs_cand}); return; }
+                }
+                out.args.insert(out.args.end(), {flag, path});
+                return;
+            }
             out.args.insert(out.args.end(), {flag, real});
             return;
         }
-        const bool model = std::strcmp(flag, "--model") == 0;
         out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " +
                                (model ? "a .basalt model file or HF .safetensors directory" : "a basalt_config.json"));
     };
@@ -56,10 +93,6 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 /// a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run first, and a problem
 /// stops it with their lines. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
-    if (argc <= 2) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt|HF_DIR [--python PY] [server args...]");
-        return 2;
-    }
     ServerArgs sa;
     if (!read_server_args(argc, argv, sa)) return 2;
     const std::string exe = basalt::platform::module_path();

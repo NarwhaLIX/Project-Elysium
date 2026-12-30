@@ -53,7 +53,7 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
     pool = gpu_text(a.gpu_mode) == "pool"
     if pool and a.mock_engine:
         raise ValueError("gpu-mode pool needs the engine, not --mock-engine")
-    if not a.mock_engine and not (a.model and a.engine_bin):
+    if not a.mock_engine and (not a.engine_bin or (not a.model and bool(a.config))):
         raise ValueError("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         raise ValueError("engine flags need --model")

@@ -128,7 +128,8 @@ def prom_entries(router, svcs: list) -> list[tuple[dict, dict]]:
 def note_peaks(router) -> None:
     """Raise every model's high-water marks to its figures now, counted as prom_entries counts them (a pool's
     replicas summed, the router's turns waiting for the model added); the telemetry sampler's tick, once a second."""
-    for svc in router.services:
+    svcs = router.services_snapshot() if hasattr(router, "services_snapshot") else list(router.services)
+    for svc in svcs:
         replicas = router.replicas_for(svc)
         stats = [r.slot_stats() for r in replicas]
         with router.cv:
