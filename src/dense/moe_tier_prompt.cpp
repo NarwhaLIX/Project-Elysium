@@ -174,8 +174,8 @@ void moe_apply_tier_chunk(Model& m, const Layer& L, uint16_t* resid, const float
         else prompt_fail("moe_tier_chunk stage", err);
     }
 
-    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && (((H | F) & 127) == 0);
-    const bool use_ozaki = (L.experts_type == kTypeNvfp4Split) || type40_ozaki;
+    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && !m.o.diag_w4a16_prefill && (((H | F) & 127) == 0);
+    const bool use_ozaki = !m.o.diag_w4a16_prefill && ((L.experts_type == kTypeNvfp4Split) || type40_ozaki);
     const int pair_cap = use_ozaki ? 32768 : kernels::kPlanMaxPairs;
     const int tile_cap = std::min(m.moe_tile_rows > 0 ? m.moe_tile_rows : kMoeTile, std::max(1, pair_cap / K));
     for (int t0 = 0; t0 < T; t0 += tile_cap) {

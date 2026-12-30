@@ -125,17 +125,26 @@ struct MappedTensor {
     StTransform transform = StTransform::Identity;
     bool is_scale_tensor = false;      ///< synthetic F32 `.scale` sidecar tensor
     bool unpack_fp8_to_bf16 = false;   ///< per-channel or 2D blockwise FP8 unpacked to BF16 (0-ULP vs FP64)
+    bool unpack_nvfp4_to_bf16 = false; ///< small NVFP4 matrix (e.g. ModelOpt in_proj_a/b) unpacked to BF16 (0-ULP vs FP64)
 };
 
 // ---- Exact host conversion primitives (used by SafetensorsDir, layout providers, and FP64 parity tests)
 float f8_e4m3_to_f32(uint8_t code);
 float bf16_bits_to_f32(uint16_t bits);
 uint16_t f32_to_bf16_rn(float v);
+/// Exact single-round IEEE-754 FP64 -> BF16 round-to-nearest-even (0-ULP vs FP64; no intermediate float cast).
+uint16_t f64_to_bf16_rn(double v);
 
 /// Unpack FP8 E4M3FN codes to BF16 in FP64 precision (0-ULP vs FP64).
 /// `scale_mode`: 0 = scalar (`scales[0]`), 1 = per-row (`scales[r]`), 2 = 2D blockwise (`scales[(r/br)*nc + c/bc]`).
 void unpack_f8_e4m3_to_bf16(const uint8_t* codes, uint64_t rows, uint64_t cols, const float* scales,
                             int scale_mode, int block_r, int block_c, uint16_t* out);
+
+/// Unpack row-major NVFP4 E2M1 codes (`[rows, cols/2]`) + UE4M3 group-16 scales (`[rows, cols/16]`) + positive
+/// tensor `scale_2` to BF16 via single-round IEEE-754 FP64 -> BF16 RNE. Fails closed on null pointers, invalid
+/// geometry, rows*cols overflow, non-finite/non-positive `scale_2`, UE4M3 sign/NaN bytes, or BF16 overflow to Inf/NaN.
+bool unpack_nvfp4_to_bf16(const uint8_t* codes, const uint8_t* scales, uint64_t rows, uint64_t cols,
+                          double scale_2, uint16_t* out, std::string& err);
 
 /// Exact 0-centered BF16 norm -> F32: out[i] = 1.0f + bf16_to_f32(in[i]).
 void apply_norm_one_plus_bf16_to_f32(const uint16_t* in, uint64_t n, float* out);

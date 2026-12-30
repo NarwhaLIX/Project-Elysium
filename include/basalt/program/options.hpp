@@ -157,6 +157,7 @@ struct CommonOptions {
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
     bool diag_residency_exact = false; ///< --diag-residency-exact: 0-ULP GPU/CPU NVFP4 decode expert reduction
+    bool diag_w4a16_prefill = false;   ///< --diag-w4a16-prefill: route NVFP4 prefill through W4A16 instead of Ozaki-S3
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes

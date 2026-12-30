@@ -121,6 +121,7 @@ struct LoadRequest {
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     bool diag_residency_exact = false; ///< diagnostic: 0-ULP GPU/CPU NVFP4 decode expert reduction
+    bool diag_w4a16_prefill = false;   ///< diagnostic: route NVFP4 prefill through W4A16 instead of Ozaki-S3
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)

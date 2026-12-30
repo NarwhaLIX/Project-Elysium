@@ -84,7 +84,7 @@ void map_norm_or_vec(const SafetensorsDir& dir, std::map<std::string, MappedTens
                      const std::string& gguf_name, const std::string& hf_name, uint32_t ggml_type,
                      StTransform tr, std::vector<uint64_t> fallback_shape) {
     const ShardTensor* raw = dir.find_raw(hf_name); if (!raw) return;
-    MappedTensor m{gguf_name, hf_name, "", "", false, ggml_type, {}, tr, false, false};
+    MappedTensor m{gguf_name, hf_name, "", "", false, ggml_type, {}, tr, false, false, false};
     if (!raw->shape.empty()) {
         if (tr == StTransform::GdnConv && raw->shape.size() == 3) m.gguf_shape = {raw->shape[2], raw->shape[0]};
         else for (size_t i = raw->shape.size(); i-- > 0;) m.gguf_shape.push_back(raw->shape[i]);
@@ -101,18 +101,18 @@ void map_projection(const SafetensorsDir& dir, std::map<std::string, MappedTenso
     const std::string sc_key = hf_base + ".weight_scale", sc_inv_key = hf_base + ".weight_scale_inv";
     const std::string sc2_key = hf_base + ".weight_scale_2", gs_key = hf_base + ".weight_global_scale";
     const ShardTensor *rsc = dir.find_raw(sc_key), *rsc_inv = dir.find_raw(sc_inv_key), *rsc2 = dir.find_raw(sc2_key), *rgs = dir.find_raw(gs_key);
-    MappedTensor m{gguf_base + ".weight", w_key, "", "", false, kGgmlBf16, {}, tr, false, false};
+    MappedTensor m{gguf_base + ".weight", w_key, "", "", false, kGgmlBf16, {}, tr, false, false, false};
     uint64_t rows = rw->shape.size() == 2 ? rw->shape[0] : fallback_rows, cols = rw->shape.size() == 2 ? rw->shape[1] : fallback_cols;
     const bool is_nvfp4 = (rw->dtype == StDtype::U8) || (dir.metadata_only() && rsc && (rsc2 || rgs));
     const bool is_fp8 = (rw->dtype == StDtype::F8_E4M3) || (dir.metadata_only() && !is_nvfp4 && (rsc || rsc_inv));
     if (is_nvfp4) {
-        if (rw->shape.size() == 2) cols = rw->shape[1] * 2;
+        if (rw->shape.size() == 2) cols = (rw->shape[1] <= std::numeric_limits<uint64_t>::max() / 2ull) ? (rw->shape[1] * 2ull) : 0ull;
         const bool fits_planes = rows > 0 && cols > 0 && (rows % 128ull) == 0 && (cols % 256ull) == 0;
         m.ggml_type = fits_planes ? kGgmlNvfp4Planes : kGgmlNvfp4Split;
         m.hf_scale = sc_key; m.hf_scale_2 = rsc2 ? sc2_key : gs_key;
         m.scale_2_reciprocal = (!rsc2 && rgs != nullptr); m.gguf_shape = {cols, rows};
         out[m.gguf_name] = m;
-        out[gguf_base + ".scale"] = {gguf_base + ".scale", m.hf_scale_2, "", "", m.scale_2_reciprocal, kGgmlF32, {1}, StTransform::Identity, true, false};
+        out[gguf_base + ".scale"] = {gguf_base + ".scale", m.hf_scale_2, "", "", m.scale_2_reciprocal, kGgmlF32, {1}, StTransform::Identity, true, false, false};
         return;
     }
     if (is_fp8) {
@@ -123,11 +123,37 @@ void map_projection(const SafetensorsDir& dir, std::map<std::string, MappedTenso
         m.hf_scale = rsc ? sc_key : (rsc_inv ? sc_inv_key : ""); m.gguf_shape = {cols, rows};
         if ((is_scalar && gguf_base != "token_embd") || (gguf_base == "output" && is_per_row)) {
             m.ggml_type = kGgmlF8; out[m.gguf_name] = m;
-            if (s) out[gguf_base + ".scale"] = {gguf_base + ".scale", m.hf_scale, "", "", false, kGgmlF32, {is_scalar ? 1ull : rows}, StTransform::Identity, true, false};
+            if (s) out[gguf_base + ".scale"] = {gguf_base + ".scale", m.hf_scale, "", "", false, kGgmlF32, {is_scalar ? 1ull : rows}, StTransform::Identity, true, false, false};
         } else { m.ggml_type = kGgmlBf16; m.unpack_fp8_to_bf16 = true; out[m.gguf_name] = std::move(m); }
         return;
     }
     m.gguf_shape = {cols, rows}; out[m.gguf_name] = std::move(m);
+}
+
+void map_bf16_matrix(const SafetensorsDir& dir, std::map<std::string, MappedTensor>& out,
+                     const std::string& gguf_name, const std::string& hf_base, StTransform tr,
+                     uint64_t fallback_rows, uint64_t fallback_cols) {
+    std::string w_key = hf_base + ".weight";
+    if (!dir.find_raw(w_key) && dir.find_raw(hf_base + ".weight_packed")) w_key = hf_base + ".weight_packed";
+    const ShardTensor* rw = dir.find_raw(w_key); if (!rw) return;
+    const std::string sc_key = hf_base + ".weight_scale", sc_inv_key = hf_base + ".weight_scale_inv";
+    const std::string sc2_key = hf_base + ".weight_scale_2", gs_key = hf_base + ".weight_global_scale";
+    const ShardTensor *rsc = dir.find_raw(sc_key), *rsc_inv = dir.find_raw(sc_inv_key), *rsc2 = dir.find_raw(sc2_key), *rgs = dir.find_raw(gs_key);
+    uint64_t rows = rw->shape.size() == 2 ? rw->shape[0] : fallback_rows, cols = rw->shape.size() == 2 ? rw->shape[1] : fallback_cols;
+    const bool is_nvfp4 = (rw->dtype == StDtype::U8) || (dir.metadata_only() && rsc && (rsc2 || rgs));
+    const bool is_fp8 = (rw->dtype == StDtype::F8_E4M3) || (dir.metadata_only() && !is_nvfp4 && (rsc || rsc_inv));
+    if (is_nvfp4) {
+        if (rw->shape.size() == 2) cols = (rw->shape[1] <= std::numeric_limits<uint64_t>::max() / 2ull) ? (rw->shape[1] * 2ull) : 0ull;
+        out[gguf_name] = {gguf_name, w_key, sc_key, rsc2 ? sc2_key : gs_key, (!rsc2 && rgs != nullptr),
+                          kGgmlBf16, {cols, rows}, tr, false, false, true};
+        return;
+    }
+    if (is_fp8) {
+        out[gguf_name] = {gguf_name, w_key, rsc ? sc_key : (rsc_inv ? sc_inv_key : ""), "", false,
+                          kGgmlBf16, {cols, rows}, tr, false, true, false};
+        return;
+    }
+    map_norm_or_vec(dir, out, gguf_name, w_key, kGgmlBf16, tr, {fallback_cols, fallback_rows});
 }
 
 class Qwen35LayoutProvider final : public SafetensorsLayoutProvider {
@@ -159,8 +185,8 @@ public:
                 map_projection(dir, mt, gp + "attn_qkv", hp + "linear_attn.in_proj_qkv", StTransform::GdnVRows, C, H);
                 map_projection(dir, mt, gp + "attn_gate", hp + "linear_attn.in_proj_z", StTransform::GdnZRows, VD, H);
                 map_projection(dir, mt, gp + "ssm_out", hp + "linear_attn.out_proj", StTransform::GdnVCols, H, VD);
-                map_norm_or_vec(dir, mt, gp + "ssm_alpha.weight", hp + "linear_attn.in_proj_a.weight", kGgmlBf16, StTransform::GdnHeads, {H, (uint64_t) c.gdn_v_heads});
-                map_norm_or_vec(dir, mt, gp + "ssm_beta.weight", hp + "linear_attn.in_proj_b.weight", kGgmlBf16, StTransform::GdnHeads, {H, (uint64_t) c.gdn_v_heads});
+                map_bf16_matrix(dir, mt, gp + "ssm_alpha.weight", hp + "linear_attn.in_proj_a", StTransform::GdnHeads, (uint64_t) c.gdn_v_heads, H);
+                map_bf16_matrix(dir, mt, gp + "ssm_beta.weight", hp + "linear_attn.in_proj_b", StTransform::GdnHeads, (uint64_t) c.gdn_v_heads, H);
                 map_norm_or_vec(dir, mt, gp + "ssm_a", hp + "linear_attn.A_log", kGgmlF32, StTransform::NegExpALog, {(uint64_t) c.gdn_v_heads});
                 map_norm_or_vec(dir, mt, gp + "ssm_dt.bias", hp + "linear_attn.dt_bias", kGgmlF32, StTransform::GdnHeads, {(uint64_t) c.gdn_v_heads});
                 map_norm_or_vec(dir, mt, gp + "ssm_conv1d.weight", hp + "linear_attn.conv1d.weight", kGgmlF32, StTransform::GdnConv, {(uint64_t) c.gdn_conv, C});

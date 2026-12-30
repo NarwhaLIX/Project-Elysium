@@ -458,6 +458,8 @@ diag-main-card-bits.flag = {models = ["qwen4exp"], by_hand = true}
 diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."}
 diag-residency-exact.flag = {models = ["qwen35", "qwen35moe"], by_hand = true}
 diag-residency-exact.doc = {binary = "CLI, serve", text = "Route GPU NVFP4 decode experts through matched Block-16/32 IEEE-fmaf FP32 reduction for 0-ULP GPU/CPU residency invariance."}
+diag-w4a16-prefill.flag = {models = ["qwen35", "qwen35moe"], by_hand = true}
+diag-w4a16-prefill.doc = {binary = "CLI, serve", text = "Route NVFP4 prompt prefill through W4A16 BF16 dequant+cuBLAS and TMA tile kernels instead of Ozaki-S3."}
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"], by_hand = true}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.flag = {by_hand = true}

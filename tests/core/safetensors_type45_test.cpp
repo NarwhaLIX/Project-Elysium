@@ -6,11 +6,13 @@
 #include "models/qwen35/safetensors_layout.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -57,6 +59,38 @@ bool write_shard(const fs::path& p, const std::vector<SynTensor>& ts) {
     return (bool) f;
 }
 std::vector<uint8_t> f32_raw(float v) { std::vector<uint8_t> b(4); std::memcpy(b.data(), &v, 4); return b; }
+std::vector<uint8_t> u16_raw(uint16_t v) { std::vector<uint8_t> b(2); std::memcpy(b.data(), &v, 2); return b; }
+std::vector<uint8_t> bf16_raw(float v) { return u16_raw(f32_to_bf16_rn(v)); }
+std::vector<uint8_t> f16_raw(float v) {
+    uint32_t u = 0; std::memcpy(&u, &v, 4);
+    const uint16_t s = (uint16_t) ((u >> 16) & 0x8000u);
+    const int e = (int) ((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t m = u & 0x7FFFFFu;
+    if (e <= 0) return u16_raw(s);
+    if (e >= 31) return u16_raw((uint16_t) (s | 0x7C00u));
+    return u16_raw((uint16_t) (s | (uint16_t) (e << 10) | (uint16_t) (m >> 13)));
+}
+float bits_to_f32(uint32_t u) { float f = 0.0f; std::memcpy(&f, &u, 4); return f; }
+uint16_t oracle_f64_to_bf16(double v) {
+    const uint16_t sign = std::signbit(v) ? 0x8000u : 0u;
+    const double a = std::fabs(v);
+    if (std::isnan(a)) return (uint16_t) (sign | 0x7FC0u);
+    if (std::isinf(a)) return (uint16_t) (sign | 0x7F80u);
+    if (a == 0.0) return sign;
+    int e2 = 0; const double m = std::frexp(a, &e2); const int unb = e2 - 1;
+    if (unb >= -126) {
+        const double q = std::ldexp(m, 8), f = std::floor(q), d = q - f;
+        uint64_t qi = (uint64_t) f;
+        if (d > 0.5 || (d == 0.5 && (qi & 1ull))) ++qi;
+        int be = unb + 127;
+        if (qi == 256ull) { qi = 128ull; ++be; }
+        return be >= 255 ? (uint16_t) (sign | 0x7F80u) : (uint16_t) (sign | (uint16_t) ((be << 7) | (qi - 128ull)));
+    }
+    const double q = std::ldexp(a, 133), f = std::floor(q), d = q - f;
+    uint64_t qi = (uint64_t) f;
+    if (d > 0.5 || (d == 0.5 && (qi & 1ull))) ++qi;
+    return (uint16_t) (sign | (uint16_t) qi);
+}
 std::vector<uint8_t> gen_codes(size_t n, uint32_t seed) {
     std::vector<uint8_t> v(n); for (size_t i = 0; i < n; ++i) v[i] = (uint8_t) ((i * 131u + seed * 17u + 7u) & 0xFFu);
     return v;
@@ -216,12 +250,135 @@ void test_fail_closed_guards() {
     MappedTensor t47_bad = *st.find_mapped("blk.0.ssm_out.weight"); t47_bad.ggml_type = 47;
     check(!st.read_mapped_tensor(t47_bad, out, err), "t45: Type-47 truncated codes rejected before apply_perm");
 }
+
+void test_nvfp4_gdn_gate_unpack() {
+    // 1. Single-round FP64->BF16 RNE edge cases & non-power-of-2 ModelOpt double-rounding regression
+    const float s2_reg = bits_to_f32(0x38baaaabu); // 8.900960528990254e-5f
+    const double v_reg = -1.5 * (double) f8_e4m3_to_f32(0x6bu) * (double) s2_reg;
+    check(f64_to_bf16_rn(v_reg) == 0xbc41u && oracle_f64_to_bf16(v_reg) == 0xbc41u && f32_to_bf16_rn((float) v_reg) == 0xbc40u,
+          "gdn_nvfp4: f64_to_bf16_rn yields 0xbc41 (not double-rounded 0xbc40)");
+    const double edges[] = {
+        0.0, -0.0, std::ldexp(1.0, -134), std::nextafter(std::ldexp(1.0, -134), 1.0),
+        -std::nextafter(std::ldexp(1.0, -134), 1.0), std::ldexp(1.5, -133), std::ldexp(2.5, -133),
+        std::ldexp(127.5, -133), std::ldexp(255.5, 120), -std::ldexp(255.5, 120),
+        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()
+    };
+    bool edges_ok = f64_to_bf16_rn(0.0) == 0x0000u && f64_to_bf16_rn(-0.0) == 0x8000u &&
+                    f64_to_bf16_rn(std::ldexp(127.5, -133)) == 0x0080u && f64_to_bf16_rn(std::ldexp(255.5, 120)) == 0x7F80u &&
+                    ((f64_to_bf16_rn(std::numeric_limits<double>::quiet_NaN()) & 0x7FC0u) == 0x7FC0u);
+    for (double d : edges) edges_ok = edges_ok && (f64_to_bf16_rn(d) == oracle_f64_to_bf16(d));
+    check(edges_ok, "gdn_nvfp4: f64_to_bf16_rn matches FP64 oracle on -0.0/subnormals/0x007F->0x0080/Inf/NaN");
+
+    // 2. FP8 double-rounding regression via unpack_f8_e4m3_to_bf16
+    const uint8_t fp8_c = 3u; const float fp8_s = 172.66665649414062f; uint16_t fp8_out = 0;
+    unpack_f8_e4m3_to_bf16(&fp8_c, 1, 1, &fp8_s, 0, 1, 1, &fp8_out);
+    check(fp8_out == 0x3f81u && oracle_f64_to_bf16((double) f8_e4m3_to_f32(fp8_c) * (double) fp8_s) == 0x3f81u &&
+          f32_to_bf16_rn((float) ((double) f8_e4m3_to_f32(fp8_c) * (double) fp8_s)) == 0x3f82u,
+          "gdn_nvfp4: unpack_f8_e4m3_to_bf16 yields single-round 0x3f81 (not 0x3f82)");
+
+    // 3. Direct unpack_nvfp4_to_bf16 fail-closed checks
+    std::vector<uint8_t> c16(8, 0x77u), s1(1, 0x38u); std::vector<uint16_t> bf16_buf(16); std::string err;
+    s1[0] = 0x80u; check(!unpack_nvfp4_to_bf16(c16.data(), s1.data(), 1, 16, 1.0, bf16_buf.data(), err), "gdn_nvfp4: direct UE4M3 0x80 rejected");
+    s1[0] = 0x7Fu; check(!unpack_nvfp4_to_bf16(c16.data(), s1.data(), 1, 16, 1.0, bf16_buf.data(), err), "gdn_nvfp4: direct UE4M3 0x7F rejected");
+    s1[0] = 0x38u; check(!unpack_nvfp4_to_bf16(c16.data(), s1.data(), 1, 16, 0.0, bf16_buf.data(), err) &&
+                         !unpack_nvfp4_to_bf16(c16.data(), s1.data(), 1, 16, -0.5, bf16_buf.data(), err) &&
+                         !unpack_nvfp4_to_bf16(c16.data(), s1.data(), 1, 16, 1e40, bf16_buf.data(), err),
+                         "gdn_nvfp4: direct zero/negative/overflow scale_2 rejected");
+
+    // 4. End-to-end SafetensorsDir parity (0D [] s2, weight_packed, F32/BF16/F16 global_scale, GdnHeads, ShardFdCache)
+    auto add_gate = [](std::vector<SynTensor>& dst, const std::string& base, const char* w_suf, const std::vector<uint8_t>& c,
+                       const char* sc_dt, std::vector<uint64_t> sc_sh, const std::vector<uint8_t>& s,
+                       const char* s2_suf, const char* s2_dt, std::vector<uint64_t> s2_sh, const std::vector<uint8_t>& s2) {
+        dst.push_back({base + w_suf, "U8", {4, 16}, c});
+        dst.push_back({base + ".weight_scale", sc_dt, std::move(sc_sh), s});
+        dst.push_back({base + s2_suf, s2_dt, std::move(s2_sh), s2});
+    };
+    auto make_cfg = [](int n_layers) {
+        std::string lt; for (int i = 0; i < n_layers; ++i) lt += (i ? ",\"linear_attention\"" : "\"linear_attention\"");
+        return "{\"model_type\":\"qwen3_5\",\"num_hidden_layers\":" + std::to_string(n_layers) +
+               ",\"hidden_size\":32,\"vocab_size\":16,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":16,"
+               "\"intermediate_size\":32,\"linear_num_key_heads\":2,\"linear_num_value_heads\":4,\"linear_key_head_dim\":8,"
+               "\"linear_conv_kernel_dim\":4,\"layer_types\":[" + lt + "]}";
+    };
+    TempDir td("gdn_ok");
+    auto ca = gen_codes(64, 31), sa = gen_ue4m3(8, 31), cb = gen_codes(64, 32), sb = gen_ue4m3(8, 32);
+    auto ca1 = gen_codes(64, 33), sa1 = gen_ue4m3(8, 33), cb1 = gen_codes(64, 34), sb1 = gen_ue4m3(8, 34);
+    ca[0] = (uint8_t) ((8u << 4) | 11u); sa[0] = 0x6bu; // [0,0]->0xbc41, [0,1]=-0.0->0x8000
+    std::vector<SynTensor> ts;
+    add_gate(ts, "model.layers.0.linear_attn.in_proj_a", ".weight", ca, "F8_E4M3", {4, 2}, sa, ".weight_scale_2", "F32", {}, f32_raw(s2_reg));
+    add_gate(ts, "model.layers.0.linear_attn.in_proj_b", ".weight_packed", cb, "F8_E4M3", {4, 2}, sb, ".weight_global_scale", "F32", {1}, f32_raw(4.0f));
+    add_gate(ts, "model.layers.1.linear_attn.in_proj_a", ".weight_packed", ca1, "F8_E4M3", {4, 2}, sa1, ".weight_global_scale", "BF16", {1}, bf16_raw(2.0f));
+    add_gate(ts, "model.layers.1.linear_attn.in_proj_b", ".weight_packed", cb1, "F8_E4M3", {4, 2}, sb1, ".weight_global_scale", "F16", {1}, f16_raw(8.0f));
+    check(write_text(td.dir / "config.json", make_cfg(2)) && write_shard(td.dir / "model.safetensors", ts), "gdn_nvfp4: write ok fixture");
+    SafetensorsDir st; check(st.open(from_path(td.dir), err), "gdn_nvfp4: open ok fixture");
+    auto oracle_gdn_nvfp4 = [](const std::vector<uint8_t>& c, const std::vector<uint8_t>& s, double s2) {
+        static constexpr double kE2M1[16] = {0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0,-0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0};
+        std::vector<uint8_t> raw(4 * 32 * 2), perm(4 * 32 * 2); auto* p = reinterpret_cast<uint16_t*>(raw.data());
+        for (size_t r = 0; r < 4; ++r) for (size_t g = 0; g < 2; ++g) {
+            const double sc = (double) f8_e4m3_to_f32(s[r * 2 + g]) * s2;
+            for (size_t j = 0; j < 8; ++j) {
+                const uint8_t b = c[r * 16 + g * 8 + j];
+                p[r * 32 + g * 16 + 2 * j] = oracle_f64_to_bf16(kE2M1[b & 0xFu] * sc);
+                p[r * 32 + g * 16 + 2 * j + 1] = oracle_f64_to_bf16(kE2M1[b >> 4] * sc);
+            }
+        }
+        permute_gdn_rows(raw.data(), perm.data(), 4, 32 * 2, 0, 4, 2, 1);
+        return perm;
+    };
+    const auto *ma0 = st.find_mapped("blk.0.ssm_alpha.weight"), *mb0 = st.find_mapped("blk.0.ssm_beta.weight");
+    const auto *ma1 = st.find_mapped("blk.1.ssm_alpha.weight"), *mb1 = st.find_mapped("blk.1.ssm_beta.weight");
+    int sidx = -1; uint64_t soff = 0;
+    check(ma0 && ma0->ggml_type == 30 && ma0->unpack_nvfp4_to_bf16 && !ma0->scale_2_reciprocal &&
+          !st.direct_shard_slice(*ma0, 4 * 32 * 2, sidx, soff) &&
+          mb0 && mb0->unpack_nvfp4_to_bf16 && mb0->scale_2_reciprocal && ma1 && ma1->unpack_nvfp4_to_bf16 && mb1 && mb1->unpack_nvfp4_to_bf16,
+          "gdn_nvfp4: layout flags, reciprocal detection, and !direct_shard_slice");
+    std::vector<uint8_t> got, got_cached; ShardFdCache cache(st.shard_paths());
+    check(st.read_mapped_tensor(*ma0, got, err) && got == oracle_gdn_nvfp4(ca, sa, (double) s2_reg) &&
+          st.read_mapped_tensor(*ma0, got_cached, err, &cache) && got == got_cached,
+          "gdn_nvfp4: 0D [] s2 + GdnHeads + ShardFdCache parity");
+    uint16_t b0 = 0, b1 = 0; std::memcpy(&b0, got.data(), 2); std::memcpy(&b1, got.data() + 2, 2);
+    check(b0 == 0xbc41u && b1 == 0x8000u, "gdn_nvfp4: elem0==0xbc41 and elem1==-0.0 (0x8000)");
+    check(st.read_mapped_tensor(*mb0, got, err) && got == oracle_gdn_nvfp4(cb, sb, 0.25) &&
+          st.read_mapped_tensor(*ma1, got, err) && got == oracle_gdn_nvfp4(ca1, sa1, 0.5) &&
+          st.read_mapped_tensor(*mb1, got, err) && got == oracle_gdn_nvfp4(cb1, sb1, 0.125),
+          "gdn_nvfp4: weight_packed + reciprocal weight_global_scale (F32/BF16/F16) parity");
+
+    // 5. Fail-closed negative SafetensorsDir tests (pre-populated out must be empty on every failure)
+    TempDir tneg("gdn_neg");
+    auto s_bad80 = gen_ue4m3(8, 40), s_bad7f = gen_ue4m3(8, 41); s_bad80[3] = 0x80u; s_bad7f[5] = 0x7Fu;
+    std::vector<SynTensor> nts;
+    add_gate(nts, "model.layers.0.linear_attn.in_proj_a", ".weight", ca, "F8_E4M3", {4, 2}, s_bad80, ".weight_scale_2", "F32", {}, f32_raw(1.0f));
+    add_gate(nts, "model.layers.0.linear_attn.in_proj_b", ".weight", ca, "F8_E4M3", {4, 2}, s_bad7f, ".weight_scale_2", "F32", {}, f32_raw(1.0f));
+    add_gate(nts, "model.layers.1.linear_attn.in_proj_a", ".weight", ca, "F8_E8M0", {4, 2}, gen_ue4m3(8, 42), ".weight_scale_2", "F32", {}, f32_raw(1.0f));
+    add_gate(nts, "model.layers.1.linear_attn.in_proj_b", ".weight", ca, "BF16", {4, 1}, gen_ue4m3(8, 43), ".weight_scale_2", "F32", {}, f32_raw(1.0f));
+    add_gate(nts, "model.layers.2.linear_attn.in_proj_a", ".weight", ca, "F8_E4M3", {4, 2}, sa, ".weight_scale_2", "F32", {}, f32_raw(0.0f));
+    add_gate(nts, "model.layers.2.linear_attn.in_proj_b", ".weight", ca, "F8_E4M3", {4, 2}, sa, ".weight_scale_2", "F32", {}, f32_raw(-0.25f));
+    add_gate(nts, "model.layers.3.linear_attn.in_proj_a", ".weight", std::vector<uint8_t>(64, 0x77u), "F8_E4M3", {4, 2}, std::vector<uint8_t>(8, 0x38u), ".weight_global_scale", "F32", {1}, f32_raw(1e-40f));
+    nts.push_back({"model.layers.3.linear_attn.in_proj_b.weight", "F8_E4M3", {3, 32}, gen_codes(3 * 32, 44)}); // rows=3 != gdn_v_heads=4
+    nts.push_back({"model.layers.3.linear_attn.in_proj_b.weight_scale", "F32", {1}, f32_raw(1.0f)});
+    check(write_text(tneg.dir / "config.json", make_cfg(4)) && write_shard(tneg.dir / "model.safetensors", nts), "gdn_nvfp4: write neg fixture");
+    SafetensorsDir sneg; check(sneg.open(from_path(tneg.dir), err), "gdn_nvfp4: open neg fixture");
+    auto must_fail = [&](const char* name, const char* label) {
+        std::vector<uint8_t> dirty = {0xDEu, 0xADu};
+        const MappedTensor* m = sneg.find_mapped(name);
+        check(m != nullptr && !sneg.read_mapped_tensor(*m, dirty, err) && dirty.empty(), label);
+    };
+    must_fail("blk.0.ssm_alpha.weight", "gdn_nvfp4: read_mapped_tensor rejects UE4M3 0x80 and clears out");
+    must_fail("blk.0.ssm_beta.weight", "gdn_nvfp4: read_mapped_tensor rejects UE4M3 0x7F and clears out");
+    must_fail("blk.1.ssm_alpha.weight", "gdn_nvfp4: read_mapped_tensor rejects F8_E8M0 scale dtype");
+    must_fail("blk.1.ssm_beta.weight", "gdn_nvfp4: read_mapped_tensor rejects same-byte-count BF16 scale dtype");
+    must_fail("blk.2.ssm_alpha.weight", "gdn_nvfp4: read_mapped_tensor rejects zero weight_scale_2");
+    must_fail("blk.2.ssm_beta.weight", "gdn_nvfp4: read_mapped_tensor rejects negative weight_scale_2");
+    must_fail("blk.3.ssm_alpha.weight", "gdn_nvfp4: read_mapped_tensor rejects reciprocal overflow to Inf");
+    must_fail("blk.3.ssm_beta.weight", "gdn_nvfp4: centralized apply_perm rejects malformed FP8 rows=3 (!=4)");
+}
 }  // namespace
 
 int main() {
     basalt::models::qwen35::register_safetensors_provider();
     test_layout_and_tiling_parity();
     test_fail_closed_guards();
+    test_nvfp4_gdn_gate_unpack();
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

@@ -103,6 +103,14 @@ CASES = [
     ("qwen35moe", ["--diag-residency-exact"], None, "lossy=[0]"),
     ("qwen4exp", ["--diag-residency-exact"], 2, "unknown argument: --diag-residency-exact"),
     ("-", ["--diag-residency-exact"], 2, "unknown argument: --diag-residency-exact"),
+    ("qwen35", ["--diag-w4a16-prefill"], None, "diag_w4a16_prefill=true"),
+    ("qwen35", ["--diag-w4a16-prefill"], None, "lossy=[0]"),
+    ("qwen35moe", ["--diag-w4a16-prefill"], None, "diag_w4a16_prefill=true"),
+    ("qwen35moe", ["--diag-w4a16-prefill"], None, "lossy=[0]"),
+    ("qwen35", ["--diag-w4a16-prefill", "--lossy-fp4-prefill"], 2, "mutually exclusive"),
+    ("qwen35moe", ["--diag-w4a16-prefill", "--lossy-fp4-prefill"], 2, "mutually exclusive"),
+    ("qwen4exp", ["--diag-w4a16-prefill"], 2, "unknown argument: --diag-w4a16-prefill"),
+    ("-", ["--diag-w4a16-prefill"], 2, "unknown argument: --diag-w4a16-prefill"),
 ]
 
 
@@ -163,6 +171,7 @@ def check_funnel2_forwarding() -> list[str]:
         errs.append(f"flags.toml lossy-cpu-act-quant models={tbl['lossy-cpu-act-quant']['flag'].get('models')} != {want_lossy}")
     if tbl["tree-wy"]["flag"].get("models") != ["qwen35", "qwen35moe"]: errs.append("flags.toml tree-wy models mismatch")
     if tbl["diag-residency-exact"]["flag"].get("models") != ["qwen35", "qwen35moe"]: errs.append("flags.toml diag-residency-exact models mismatch")
+    if tbl["diag-w4a16-prefill"]["flag"].get("models") != ["qwen35", "qwen35moe"]: errs.append("flags.toml diag-w4a16-prefill models mismatch")
     for arch, expect_lossy in (("deepseek41", False), ("ernie55", False), ("gemma4", True), ("glm5next", False), ("hy4flash", True)):
         txt = (root / "src" / "models" / arch / "model.cpp").read_text(encoding="utf-8")
         if "s.preload_mode =" not in txt or "s.supports_lazy_ram =" not in txt:

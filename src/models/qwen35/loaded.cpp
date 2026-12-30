@@ -231,6 +231,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     o.lossy_fp4_prefill = req.lossy_fp4_prefill;
     o.lossy_gdn_tc = req.lossy_gdn_tc;
     o.diag_residency_exact = req.diag_residency_exact;
+    o.diag_w4a16_prefill = req.diag_w4a16_prefill;
+    if (o.diag_w4a16_prefill)
+        basalt::log::info("basalt elysium", "diagnostic --diag-w4a16-prefill active: NVFP4 prefill routed to W4A16 (BF16 dense/Type-47, FP16 Type-40)");
     o.tree_wy = req.tree_wy;
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.

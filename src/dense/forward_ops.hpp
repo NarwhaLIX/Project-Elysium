@@ -207,7 +207,7 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
 }
 
 static inline bool ozaki_planes_act_ok(const Model& m, int type, int64_t cols) {
-    return type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill && (cols & 63) == 0;
+    return type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill && !m.o.diag_w4a16_prefill && (cols & 63) == 0;
 }
 static inline bool ozaki_planes_gemm_ok(const Model& m, const Linear& l) {
     return ozaki_planes_act_ok(m, l.type, l.cols) && (l.rows & 127) == 0;

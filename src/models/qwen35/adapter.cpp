@@ -45,6 +45,10 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.diag_w4a16_prefill && o.lossy_fp4_prefill) {
+            basalt::log::error("basalt qwen35", "--diag-w4a16-prefill and --lossy-fp4-prefill are mutually exclusive");
+            return 2;
+        }
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
         if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());

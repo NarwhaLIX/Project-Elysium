@@ -269,8 +269,8 @@ void moe_apply_chunk(Model& m, const Layer& L, uint16_t* resid, const float* xn,
     MoeScratch& ms = m.moe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(L.experts_type, H, F), E, H, F, L.experts_type};
-    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && !m.o.lossy_fp4_prefill && (((H | F) & 127) == 0);
-    const bool use_ozaki = (L.experts_type == kTypeNvfp4Split) || type40_ozaki;
+    const bool type40_ozaki = (L.experts_type == kernels::moe::kTypeNvfp4) && !m.o.lossy_fp4_prefill && !m.o.diag_w4a16_prefill && (((H | F) & 127) == 0);
+    const bool use_ozaki = !m.o.diag_w4a16_prefill && ((L.experts_type == kTypeNvfp4Split) || type40_ozaki);
     const int pair_cap = (use_ozaki || (L.experts_type == kernels::moe::kTypeNvfp4 && m.o.lossy_fp4_prefill)) ? 32768 : kernels::kPlanMaxPairs;
     const int max_tile = m.moe_tile_rows > 0 ? m.moe_tile_rows : kMoeTile;
     const int tile_cap = std::min(max_tile, std::max(1, pair_cap / K));
