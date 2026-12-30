@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::platform {
@@ -85,6 +86,17 @@ struct CoreClasses {
 /// as under a restricted affinity mask, the slower one is the slow class.
 CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capacity, const std::vector<char>& core,
                          const std::vector<char>& atom);
+
+struct HybridL2Entry {
+    uint32_t id = 0;
+    int lp = 0;
+    int core_id = -1;
+    uint8_t eff = 0;
+    uint64_t l2_key = 0;
+};
+std::vector<HybridL2Entry> dedup_hybrid_l2_cores(std::vector<HybridL2Entry> entries);
+std::pair<std::vector<uint32_t>, std::vector<int>> pick_hybrid_l2_entries(
+    const std::vector<HybridL2Entry>& entries, int target_threads);
 
 }  // namespace detail
 

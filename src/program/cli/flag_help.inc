@@ -1,8 +1,8 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-"  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"
-"                       (embedding, PLE table, native projections, head), draft layer and 8-bit\n"
-"                       hyper-connection copies all come from it; the expert profile from\n"
-"                       --expert-profile, else data/profiles\n"
+"  --model FILE         the .basalt model file or direct Hugging Face .safetensors directory (required):\n"
+"                       the dense weights, experts, source tensors (embedding, PLE table, native\n"
+"                       projections, head), draft layer and hyper-connection copies come from it;\n"
+"                       the expert profile from --expert-profile, else data/profiles\n"
 "  --expert-profile P   the expert profile to place at start (the format of data/profiles)\n"
 "                       instead of the engine's own for the model\n"
 "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"

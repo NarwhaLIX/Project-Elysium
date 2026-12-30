@@ -344,6 +344,23 @@ void test_negatives_and_metadata_only() {
           mm.open(from_path(md.dir), err, true) && mm.safetensors()->metadata_only() &&
           q4::parse_qwen4exp_spec(mm.safetensors()->config(), *mm.safetensors(), spm, err) && q4::parse_st_ple(*mm.safetensors(), spm, plem, err) &&
           plem.total_rows > 0 && plem.ram_bytes() == plem.total_rows * 72ull, "meta_only: derives PLE total_rows > 0 from prime-size sum");
+
+    // PS5-05: build_pack_meta emits qwen4exp.embedding_length matching kFlash/kMoe/kA3b & registry_table.cpp shapes
+    auto check_shape_meta = [&](const char* tag, int L, int H, int nh, int gv, int ff, int lr, int ne, int idim) {
+        TempDir sd(tag); char buf[1024];
+        std::snprintf(buf, sizeof buf, R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":%d,"num_hidden_layers":%d,"num_attention_heads":%d,"num_key_value_heads":2,"head_dim":256,"vocab_size":256,"num_experts":%d,"num_experts_per_tok":8,"moe_intermediate_size":%d,"shared_expert_intermediate_size":%d,"hc_count":4,"hc_lowrank":%d,"linear_num_key_heads":16,"linear_num_value_heads":%d,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":%d,"indexer_compress_ratio":4,"indexer_budget":2048,"rope_parameters":{"rope_theta":1e6,"partial_rotary_factor":0.25},"ple_layer_ids":[]}})", H, L, nh, ne, ff, ff, lr, gv, idim);
+        ModelFile ms; std::string serr;
+        const bool ok = write_text(sd.dir / "config.json", buf) && write_text(sd.dir / "model.safetensors.index.json", idx) &&
+                        ms.open(from_path(sd.dir), serr, true);
+        const Json* kv = ok ? ms.meta().get("gguf_kv") : nullptr;
+        return kv && kv->get("qwen4exp.block_count") && kv->get("qwen4exp.block_count")->u64() == (uint64_t) L &&
+               kv->get("qwen4exp.embedding_length") && kv->get("qwen4exp.embedding_length")->u64() == (uint64_t) H &&
+               kv->get("qwen4exp.expert_count") && kv->get("qwen4exp.expert_count")->u64() == (uint64_t) ne;
+    };
+    check(check_shape_meta("sh_flash", 48, 2560, 24, 48, 640, 320, 512, 128) &&
+          check_shape_meta("sh_moe", 40, 2048, 16, 32, 512, 320, 256, 256) &&
+          check_shape_meta("sh_a3b", 40, 2048, 16, 32, 512, 256, 256, 128),
+          "PS5-05: build_pack_meta emits qwen4exp.embedding_length across kFlash(48/2560/512), kMoe(2048), kA3b(40/2048/256)");
 }
 }  // namespace
 int main() {

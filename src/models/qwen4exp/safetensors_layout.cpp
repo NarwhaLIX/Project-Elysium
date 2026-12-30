@@ -162,6 +162,7 @@ public:
         Json di8; const std::string idx_txt = build_dense_index_text(sp, di8);
         out_meta = mk_obj({
             {"gguf_kv", mk_obj({{"general.architecture", mk_str("qwen4exp")}, {"qwen4exp.block_count", mk_u64((uint64_t) sp.layers)},
+                                {"qwen4exp.embedding_length", mk_u64((uint64_t) sp.hidden)},
                                 {"qwen4exp.expert_count", mk_u64((uint64_t) sp.experts)}, {"qwen4exp.context_length", mk_u64((uint64_t) sp.context)}})},
             {"tensors", std::move(tensors)}, {"dense_i8", std::move(di8)}});
         if (sp.use_head_i8()) {

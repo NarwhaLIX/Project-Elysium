@@ -61,6 +61,7 @@ bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, boo
                               "peer copy", error)) return false;
         } else {
             const uint8_t* src = en.job < 0 ? en.blob : m.stager->wait(en.job);
+            if (src == nullptr) { error = "prefill: expert copy_blob failed"; return false; }
             if (!checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload", error)) return false;
             if (en.job >= 0 && !checked(m.stager->issued_one(en.job, m.copy), "host buffer release", error)) return false;
         }

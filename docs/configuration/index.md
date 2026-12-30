@@ -69,7 +69,7 @@ Command line `--name`; the Where column says which config block takes it.
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `model` | entry only | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
+| `model` | entry only | path | required | The `.basalt` file or direct Hugging Face `.safetensors` directory: weights, tokenizer, chat template, default sampling, and (for `.basalt` packs) drafter and vision projector. |
 | `alias` | entry only | string | name in the file | The model name the API reports. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |

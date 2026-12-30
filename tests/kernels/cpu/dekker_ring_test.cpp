@@ -226,17 +226,17 @@ void test_hybrid_l2_topology() {
     for (int c : lps) std::printf(" %d", c);
     std::printf("\n");
 
-    if (topo.is_hybrid && topo.p_threads > 0 && (int) lps.size() >= topo.p_threads) {
+    if (topo.is_hybrid && topo.p_cores > 0 && (int) lps.size() >= topo.p_cores) {
         // Verify every P-core precedes any E-core in the returned hybrid_l2 order.
         const std::set<int> p_set(topo.worker_cores.begin(),
-                                  topo.worker_cores.begin() + std::min((int) topo.worker_cores.size(), topo.p_threads));
+                                  topo.worker_cores.begin() + std::min((int) topo.worker_cores.size(), topo.p_cores));
         bool p_first = true;
-        for (int i = 0; i < topo.p_threads && i < (int) lps.size(); ++i)
+        for (int i = 0; i < topo.p_cores && i < (int) lps.size(); ++i)
             if (p_set.find(lps[(size_t) i]) == p_set.end()) p_first = false;
         check(p_first, "Hybrid topology places all P-cores strictly before E-core L2 clusters");
         if (topo.p_cores == 8 && topo.e_cores == 16 && lps.size() == 16) {
-            // Arrow Lake-HX 275HX signature: 8P + 2 whole 4-core E-clusters (no split cluster).
-            const int e_count = (int) lps.size() - topo.p_threads;
+            // Arrow Lake-HX 275HX / 14900K signature: 8P + 2 whole 4-core E-clusters (no split cluster).
+            const int e_count = (int) lps.size() - topo.p_cores;
             check(e_count == 8 && (e_count % 4) == 0,
                   "275HX 8P+2x4E whole-L2 plan yields 16 CPUs with intact 4-core E-clusters");
         }

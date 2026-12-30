@@ -51,7 +51,8 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [kRows][kNativeActBytes]
+    size_t act_stride = cpu::kNativeActBytes;
+    uint8_t* acts = nullptr;             // [kRows][act_stride]
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::thread server;
@@ -109,13 +110,13 @@ struct TierExperts::Impl {
                 jobs[(size_t) j].blob = blob[base + e];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            job.nact[job.nt] = acts + (size_t) r * act_stride;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[r] = true;
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
-            if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * act_stride);
         if (nj == 0) return;
         tier->pool()->start_split_multi_native(f, jobs.data(), nj);
         tier->pool()->finish_split_multi_native();
@@ -242,7 +243,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
+    p.act_stride = std::max(tier.act_stride(), cpu::kNativeActBytes);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * p.act_stride, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||

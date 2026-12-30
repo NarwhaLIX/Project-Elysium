@@ -99,6 +99,10 @@ CASES = [
     ("gemma4", ["--tree-wy", "on"], 2, "unknown argument: --tree-wy"),
     ("mistral5", ["--tree-wy", "on"], 2, "unknown argument: --tree-wy"),
     ("-", ["--tree-wy", "on"], 2, "unknown argument: --tree-wy"),
+    ("qwen35", ["--diag-residency-exact"], None, "lossy=[0]"),
+    ("qwen35moe", ["--diag-residency-exact"], None, "lossy=[0]"),
+    ("qwen4exp", ["--diag-residency-exact"], 2, "unknown argument: --diag-residency-exact"),
+    ("-", ["--diag-residency-exact"], 2, "unknown argument: --diag-residency-exact"),
 ]
 
 
@@ -158,6 +162,7 @@ def check_funnel2_forwarding() -> list[str]:
     if tbl["lossy-cpu-act-quant"]["flag"].get("models") != want_lossy:
         errs.append(f"flags.toml lossy-cpu-act-quant models={tbl['lossy-cpu-act-quant']['flag'].get('models')} != {want_lossy}")
     if tbl["tree-wy"]["flag"].get("models") != ["qwen35", "qwen35moe"]: errs.append("flags.toml tree-wy models mismatch")
+    if tbl["diag-residency-exact"]["flag"].get("models") != ["qwen35", "qwen35moe"]: errs.append("flags.toml diag-residency-exact models mismatch")
     for arch, expect_lossy in (("deepseek41", False), ("ernie55", False), ("gemma4", True), ("glm5next", False), ("hy4flash", True)):
         txt = (root / "src" / "models" / arch / "model.cpp").read_text(encoding="utf-8")
         if "s.preload_mode =" not in txt or "s.supports_lazy_ram =" not in txt:

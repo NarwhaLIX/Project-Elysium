@@ -2,6 +2,7 @@
 #include "models/gemma4/safetensors_layout.hpp"
 #include "basalt/core/safetensors_provider.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/platform/file.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -43,6 +44,12 @@ bool json_scalar_eq(const Json* a, const Json& b) {
 float f64_to_bf16_value(double x) {
     uint64_t u = 0; std::memcpy(&u, &x, 8); u += ((1ull << 44) - 1ull) + ((u >> 45) & 1ull);
     return bf16_bits_to_f32((uint16_t) (((uint32_t) ((int) ((u >> 52) & 0x7FFu) - 896) << 7) | ((u >> 45) & 0x7Fu)));
+}
+float f16_bits_to_f32(uint16_t b) {
+    const uint32_t s = (uint32_t) (b & 0x8000u) << 16, e = (b >> 10) & 0x1Fu, m = b & 0x3FFu;
+    if (e == 0 && m != 0) { const float v = std::ldexp((float) m, -24); return s ? -v : v; }
+    const uint32_t u = s | (e == 0 ? 0u : e == 31 ? (0x7F800000u | (m << 13)) : (((e + 112u) << 23) | (m << 13)));
+    float out = 0.0f; std::memcpy(&out, &u, 4); return out;
 }
 bool parse_nonneg_int(std::string_view sv, int& out) {
     if (sv.empty()) return false;
@@ -328,6 +335,8 @@ bool quantize_tied_bf16_to_fp8_head(const uint16_t* bf16_rows, int64_t rows, int
 }
 bool build_st_expert_specs(const SafetensorsDir& dir, int n_layers, int n_expert, int h, int ff, std::vector<std::vector<RepackExpertSpec>>& specs, std::string& err) {
     specs.assign((size_t) n_layers, {}); const std::string& pref = dir.layer_prefix();
+    struct Ws2Req { int shard_idx = -1; uint64_t data_offset = 0; StDtype dtype = StDtype::Unknown; bool reciprocal = false; int l = 0, e = 0, r = 0; float pes = 1.0f; };
+    std::vector<Ws2Req> ws2_reqs;
     for (int l = 0; l < n_layers; ++l) {
         const std::string lp = pref + "layers." + std::to_string(l) + ".", ep = lp + "experts.";
         const ExpFmt fmt = detect_experts(dir, lp); std::vector<float> pes;
@@ -348,10 +357,6 @@ bool build_st_expert_specs(const SafetensorsDir& dir, int n_layers, int n_expert
             };
             if (!is_mx && (!load_s2(ep + "gate_up_proj", s2_gu) || !load_s2(ep + "down_proj", s2_dn) || (s2_gu.size() != 1 && s2_gu.size() != 2 && s2_gu.size() != (size_t) n_expert && s2_gu.size() != (size_t) (2 * n_expert)) || (s2_dn.size() != 1 && s2_dn.size() != (size_t) n_expert))) { if (err.empty()) err = "gemma4: bad 3D scale_2 shape"; return false; }
         }
-        auto read_s2_2d = [&](const std::string& b, float& v) {
-            if (dir.find_raw(b + ".weight_scale_2")) return read_st_pos_scalar(dir, b + ".weight_scale_2", v, err);
-            float g = 0.0f; if (!read_st_pos_scalar(dir, b + ".weight_global_scale", g, err)) return false; v = (float) (1.0 / (double) g); return true;
-        };
         for (int e = 0; e < n_expert; ++e) {
             if (pes[(size_t) e] <= 0.0f) { err = "gemma4: non-positive per_expert_scale"; return false; }
             RepackExpertSpec& sp = specs[(size_t) l][(size_t) e];
@@ -371,14 +376,58 @@ bool build_st_expert_specs(const SafetensorsDir& dir, int n_layers, int n_expert
                                   *dw = find_any(dir, eb + "down_proj", {".weight", ".weight_packed"}), *ds = dir.find_raw(eb + "down_proj.weight_scale");
                 if (!gw || !gs || !uw || !us || !dw || !ds || (!dir.metadata_only() && (gw->nbytes != c_gu || gs->nbytes != s_gu || uw->nbytes != c_gu || us->nbytes != s_gu || dw->nbytes != c_dn || ds->nbytes != s_dn))) { err = "gemma4: bad 2D experts at " + eb; return false; }
                 if (!is_mx) {
-                    float sg = 0, su = 0, sd = 0; if (!read_s2_2d(eb + "gate_proj", sg) || !read_s2_2d(eb + "up_proj", su) || !read_s2_2d(eb + "down_proj", sd)) return false;
-                    sp.repack.ws2[0] = sg; sp.repack.ws2[1] = su; sp.repack.ws2[2] = sd * pes[(size_t) e];
+                    static constexpr const char* kRoles[3] = {"gate_proj", "up_proj", "down_proj"};
+                    for (int r = 0; r < 3; ++r) {
+                        const std::string base = eb + kRoles[r];
+                        const ShardTensor* s2 = dir.find_raw(base + ".weight_scale_2");
+                        bool recip = false;
+                        if (!s2) { s2 = dir.find_raw(base + ".weight_global_scale"); recip = true; }
+                        const uint64_t eb_sz = !s2 ? 0u : (s2->dtype == StDtype::F32 ? 4u : (s2->dtype == StDtype::BF16 || s2->dtype == StDtype::F16 ? 2u : 0u));
+                        bool numel_one = s2 != nullptr;
+                        if (s2) for (uint64_t d : s2->shape) if (d != 1) { numel_one = false; break; }
+                        if (!s2 || eb_sz == 0 || !numel_one || s2->nbytes != eb_sz || s2->shard_idx < 0 || (size_t) s2->shard_idx >= dir.shard_paths().size()) {
+                            err = "gemma4: bad 2D NVFP4 scale_2 at '" + base + "'"; return false;
+                        }
+                        ws2_reqs.push_back({s2->shard_idx, s2->data_offset, s2->dtype, recip, l, e, r, pes[(size_t) e]});
+                    }
                 }
                 sp.n_slices = 6; sp.slices[0] = {gw->shard_idx, gw->data_offset, 0, c_gu}; sp.slices[1] = {gs->shard_idx, gs->data_offset, c_gu, s_gu};
                 sp.slices[2] = {uw->shard_idx, uw->data_offset, c_gu + s_gu, c_gu}; sp.slices[3] = {us->shard_idx, us->data_offset, 2 * c_gu + s_gu, s_gu};
                 sp.slices[4] = {dw->shard_idx, dw->data_offset, 2 * (c_gu + s_gu), c_dn}; sp.slices[5] = {ds->shard_idx, ds->data_offset, 2 * (c_gu + s_gu) + c_dn, s_dn};
             }
             sp.raw_bytes = repack_raw_bytes(sp.repack); sp.blob_bytes = repack_blob_bytes(sp.repack);
+        }
+    }
+    if (!ws2_reqs.empty()) {
+        std::sort(ws2_reqs.begin(), ws2_reqs.end(), [](const Ws2Req& a, const Ws2Req& b) {
+            return a.shard_idx != b.shard_idx ? a.shard_idx < b.shard_idx : a.data_offset < b.data_offset;
+        });
+        struct FdGuard {
+            int fd = -1;
+            ~FdGuard() { if (fd >= 0) basalt::platform::close_fd(fd); }
+            void reset(int nfd = -1) { if (fd >= 0) basalt::platform::close_fd(fd); fd = nfd; }
+        } cur_fd;
+        int cur_shard = -1;
+        const auto& shards = dir.shard_paths();
+        for (const Ws2Req& q : ws2_reqs) {
+            if (q.shard_idx != cur_shard) {
+                cur_fd.reset(basalt::platform::open_fd_utf8(shards[(size_t) q.shard_idx]));
+                cur_shard = q.shard_idx;
+                if (cur_fd.fd < 0) { err = "gemma4: cannot open shard '" + shards[(size_t) q.shard_idx] + "'"; return false; }
+            }
+            uint8_t raw[4]{};
+            const uint64_t nb = q.dtype == StDtype::F32 ? 4u : 2u;
+            if (!basalt::platform::pread_all(cur_fd.fd, raw, nb, q.data_offset)) {
+                err = "gemma4: short read of 2D NVFP4 scale_2 in '" + shards[(size_t) q.shard_idx] + "'"; return false;
+            }
+            float v = 0.0f;
+            if (q.dtype == StDtype::F32) std::memcpy(&v, raw, 4);
+            else { uint16_t bits = 0; std::memcpy(&bits, raw, 2); v = q.dtype == StDtype::BF16 ? bf16_bits_to_f32(bits) : f16_bits_to_f32(bits); }
+            if (!std::isfinite(v) || v <= 0.0f) { err = "gemma4: 2D NVFP4 scale_2 must be finite and positive"; return false; }
+            if (q.reciprocal) v = (float) (1.0 / (double) v);
+            const float out_v = (q.r == 2) ? (v * q.pes) : v;
+            if (!std::isfinite(out_v) || out_v <= 0.0f) { err = "gemma4: 2D NVFP4 scale_2 must be finite and positive"; return false; }
+            specs[(size_t) q.l][(size_t) q.e].repack.ws2[q.r] = out_v;
         }
     }
     return true;

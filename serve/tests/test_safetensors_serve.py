@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -73,6 +74,23 @@ def _make_tokenizer_json(*, ignore_merges: bool = False, model_type: str = "BPE"
     }
 
 
+def _q35moe_nvfp4_hdr(pfx: str = "model.language_model.", *, packed: bool = False, global_scale: bool = False, s2_dtype: str = "F32") -> dict:
+    hdr: dict = {f"{pfx}embed_tokens.weight": {"dtype": "BF16", "shape": [290, 64], "data_offsets": [0, 0]}}
+    wsuf = "weight_packed" if packed else "weight"
+    s2suf = "weight_global_scale" if global_scale else "weight_scale_2"
+    for r in ("gate_proj", "up_proj", "down_proj"):
+        b = f"{pfx}layers.0.mlp.experts.0.{r}"
+        hdr[f"{b}.{wsuf}"] = {"dtype": "U8", "shape": [16, 32], "data_offsets": [0, 0]}
+        hdr[f"{b}.weight_scale"] = {"dtype": "F8_E4M3", "shape": [16, 4], "data_offsets": [0, 0]}
+        hdr[f"{b}.{s2suf}"] = {"dtype": s2_dtype, "shape": [1], "data_offsets": [0, 0]}
+    return hdr
+
+
+def _pack_st_hdr(hdr: dict) -> bytes:
+    raw = json.dumps(hdr).encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
 def _write_hf_dir(
     root: Path,
     *,
@@ -80,6 +98,7 @@ def _write_hf_dir(
     tokenizer: dict | None = None,
     compat_tokenizer: bool = False,
     shard: bool = True,
+    shard_hdr: dict | None = None,
     index: bool = False,
     chat_template_file: str | None = None,
     tokenizer_config: dict | None = None,
@@ -93,7 +112,9 @@ def _write_hf_dir(
         tdir.mkdir(parents=True, exist_ok=True)
         (tdir / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
     if shard:
-        (root / "model-00001-of-00001.safetensors").write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+        mt = (config or {}).get("model_type") if isinstance(config, dict) else None
+        hdr = shard_hdr if shard_hdr is not None else (_q35moe_nvfp4_hdr() if mt in ("qwen3_5_moe", "qwen3_5_moe_text") else {})
+        (root / "model-00001-of-00001.safetensors").write_bytes(_pack_st_hdr(hdr))
     if index:
         (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}), encoding="utf-8")
     if chat_template_file is not None:
@@ -602,6 +623,50 @@ class SafetensorsServeTests(unittest.TestCase):
         d_badshape = _write_hf_dir(self.dir / "q4_badshape", config=q4_cfg("a3b", hidden_size=256), tokenizer=q4_tok, shard=False)
         (d_badshape / "model-00001-of-00001.safetensors").write_bytes(pack_shard(exp_hdr("nvfp4")))
         self.assertIn("shipping shape", model_file_problems([self._setting(d_badshape)])[0])
+
+    def test_safetensors_file_rejection_and_qwen35moe_preflight(self):
+        # 1. Individual .safetensors file rejected consistently by start_checks and modelfile naming parent dir
+        ok_dir = _write_hf_dir(self.dir / "q35m_ok", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json())
+        shard_path = ok_dir / "model-00001-of-00001.safetensors"
+        probs = model_file_problems([self._setting(shard_path)])
+        self.assertEqual(len(probs), 1)
+        self.assertIn(str(ok_dir), probs[0])
+        self.assertIn("not an individual .safetensors file", probs[0])
+        with self.assertRaisesRegex(ValueError, "not an individual \\.safetensors file") as cm:
+            modelfile.model_config(modelfile.ModelSpec(str(shard_path)), str(self.engine_bin))
+        self.assertIn(str(ok_dir), str(cm.exception))
+
+        # 2. Raw BF16 qwen35moe and fused-3D gate_up_proj qwen35moe both rejected with convert.py hint
+        bf16_hdr = {
+            "model.language_model.embed_tokens.weight": {"dtype": "BF16", "shape": [290, 64], "data_offsets": [0, 0]},
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"dtype": "BF16", "shape": [16, 64], "data_offsets": [0, 0]},
+            "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"dtype": "BF16", "shape": [16, 64], "data_offsets": [0, 0]},
+            "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"dtype": "BF16", "shape": [64, 16], "data_offsets": [0, 0]},
+        }
+        d_bf16 = _write_hf_dir(self.dir / "q35m_bf16", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(), shard_hdr=bf16_hdr)
+        self.assertIn("tools/convert/convert.py", model_file_problems([self._setting(d_bf16)])[0])
+        with self.assertRaisesRegex(ValueError, r"tools/convert/convert\.py"):
+            modelfile.model_config(modelfile.ModelSpec(str(d_bf16)), str(self.engine_bin))
+
+        fused3d_hdr = {
+            "model.language_model.embed_tokens.weight": {"dtype": "BF16", "shape": [290, 64], "data_offsets": [0, 0]},
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": {"dtype": "U8", "shape": [8, 32, 32], "data_offsets": [0, 0]},
+            "model.language_model.layers.0.mlp.experts.down_proj": {"dtype": "U8", "shape": [8, 64, 16], "data_offsets": [0, 0]},
+        }
+        d_3d = _write_hf_dir(self.dir / "q35m_3d", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(), shard_hdr=fused3d_hdr)
+        self.assertIn("tools/convert/convert.py", model_file_problems([self._setting(d_3d)])[0])
+
+        # 3. Valid 2D NVFP4-split qwen35moe (weight_packed + weight_global_scale F16, and metadata-only index) passes
+        d_packed = _write_hf_dir(
+            self.dir / "q35m_packed", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(),
+            shard_hdr=_q35moe_nvfp4_hdr("model.", packed=True, global_scale=True, s2_dtype="F16"),
+        )
+        self.assertEqual(model_file_problems([self._setting(d_packed)]), [])
+
+        d_meta = _write_hf_dir(self.dir / "q35m_meta", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(), shard=False)
+        wm = {k: "model-00001-of-00001.safetensors" for k in _q35moe_nvfp4_hdr()}
+        (d_meta / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
+        self.assertEqual(model_file_problems([self._setting(d_meta)]), [])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ void usage(const std::string& engine) {
     std::printf(
         "basalt-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
         "\n"
-        "usage: basalt-bench (--model FILE.basalt | --config FILE) [options] [-- ENGINE ARGS...]\n"
+        "usage: basalt-bench (--model FILE.basalt|HF_DIR | --config FILE) [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
         BASALT_BENCH_HELP_RUN

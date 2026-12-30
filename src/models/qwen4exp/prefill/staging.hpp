@@ -61,7 +61,7 @@ struct Stager {
     // previous layer can never take a job of this one)
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
-    std::atomic<bool> abort{false};
+    std::atomic<bool> abort{false}, failed{false};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -128,7 +128,7 @@ struct Stager {
                 if (jb.src_copy != nullptr) {
                     if (!jb.src_copy->copy_blob(jb.layer, jb.expert, buf[b])) {
                         basalt::log::error("basalt prefill", "stager: copy_blob failed for layer %d expert %d", jb.layer, jb.expert);
-                        std::memset(buf[b], 0, jb.bytes);
+                        failed.store(true, std::memory_order_release);
                     }
                 } else if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
@@ -181,14 +181,19 @@ struct Stager {
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
+        failed.store(false, std::memory_order_relaxed);
         issued.store(0);
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
     }
-    /// Job j's bytes, in a pinned buffer (waits for the copy).
+    /// Job j's bytes, in a pinned buffer (waits for the copy); null if any copy_blob failed.
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        while (!ready[(size_t) j].load(std::memory_order_acquire)) {
+            if (failed.load(std::memory_order_acquire)) return nullptr;
+            std::this_thread::yield();
+        }
+        if (failed.load(std::memory_order_acquire)) return nullptr;
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.

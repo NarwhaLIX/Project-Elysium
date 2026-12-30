@@ -737,14 +737,30 @@ uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     uint64_t h = conversation_store_hash("dir", 3, seed);
     const bool slash = !path.empty() && (path.back() == '/' || path.back() == '\\');
+    const std::string base = slash ? path : (path + "/");
     for (const auto& f : files) {
-        if (f.name != "config.json" && f.name != "model.safetensors.index.json" && !f.name.ends_with(".safetensors"))
+        if (f.name != "config.json" && f.name != "hf_quant_config.json" &&
+            f.name != "model.safetensors.index.json" && !f.name.ends_with(".safetensors"))
             continue;
         h = conversation_store_hash(f.name.data(), f.name.size() + 1, h);
-        const std::string full = slash ? (path + f.name) : (path + "/" + f.name);
+        const std::string full = base + f.name;
         uint64_t fsz = 0;
         basalt::platform::file_size(full, fsz);
         h = hash_one_file(full, h, fsz);
+    }
+    std::vector<basalt::platform::DirFile> tfiles;
+    const std::string tensors_dir = base + "tensors";
+    if (basalt::platform::list_files(tensors_dir, tfiles)) {
+        std::sort(tfiles.begin(), tfiles.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+        for (const auto& f : tfiles) {
+            if (f.name != "model.safetensors.index.json" && !f.name.ends_with(".safetensors")) continue;
+            const std::string rel = "tensors/" + f.name;
+            h = conversation_store_hash(rel.data(), rel.size() + 1, h);
+            const std::string full = tensors_dir + "/" + f.name;
+            uint64_t fsz = 0;
+            basalt::platform::file_size(full, fsz);
+            h = hash_one_file(full, h, fsz);
+        }
     }
     return h;
 }

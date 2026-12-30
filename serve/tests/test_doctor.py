@@ -284,7 +284,24 @@ class Settings(unittest.TestCase):
         code, lines = run(self.args("--quiet", "--model", str(self.here / "gone.basalt"), "--port", str(free_port())))
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(lines, [f"basalt doctor: error: model: file not found: {self.here / 'gone.basalt'} (--model): "
-                                 "give the path of an existing .basalt model file"])
+                                 "give the path of an existing .basalt model file or HF .safetensors directory"])
+
+    def test_broken_hf_dir_and_individual_shard_keep_exact_error(self):
+        hf = self.here / "broken_hf"
+        hf.mkdir()
+        (hf / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "vocab_size": 32}))
+        code, lines = run(self.args("--quiet", "--model", str(hf), "--port", str(free_port())))
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("tokenizer.json", lines[0])
+        self.assertNotIn("existing .basalt model file", lines[0])
+
+        shard = hf / "model-00001-of-00001.safetensors"
+        shard.write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+        code2, lines2 = run(self.args("--quiet", "--model", str(shard), "--port", str(free_port())))
+        self.assertEqual(code2, doctor.PROBLEMS)
+        self.assertIn(str(hf), lines2[0])
+        self.assertNotIn("existing .basalt model file", lines2[0])
 
     def test_a_missing_config(self):
         code, lines = run(self.args("--quiet", "--config", str(self.here / "none.json")))

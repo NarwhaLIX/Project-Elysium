@@ -42,7 +42,7 @@
 [engine]
 help.flag = {short = "-h"}
 model.flag = {value = "FILE", type = "string", by_hand = false}
-model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
+model.help = "the .basalt model file or direct Hugging Face .safetensors directory (required):\nthe dense weights, experts, source tensors (embedding, PLE table, native\nprojections, head), draft layer and hyper-connection copies come from it;\nthe expert profile from --expert-profile, else data/profiles"
 expert-profile.flag = {value = "P", type = "string", by_hand = false}
 expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
 expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
@@ -456,7 +456,7 @@ diag-logits.flag = {value = "FILE", type = "string", by_hand = true}
 diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
 diag-main-card-bits.flag = {models = ["qwen4exp"], by_hand = true}
 diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."}
-diag-residency-exact.flag = {by_hand = true}
+diag-residency-exact.flag = {models = ["qwen35", "qwen35moe"], by_hand = true}
 diag-residency-exact.doc = {binary = "CLI, serve", text = "Route GPU NVFP4 decode experts through matched Block-16/32 IEEE-fmaf FP32 reduction for 0-ULP GPU/CPU residency invariance."}
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"], by_hand = true}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
@@ -502,8 +502,8 @@ mock-engine.flag = {action = "switch", by_hand = true}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
 model.flag = {scope = "model-entry", path = true, by_hand = false}
-model.help = "the .basalt model file: the engine, tokenizer, sampling and vision come from it"
-model.doc = {type = "path", default = "required", text = "The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
+model.help = "the .basalt model file or direct Hugging Face .safetensors directory: the engine, tokenizer, sampling and (for .basalt packs) vision come from it"
+model.doc = {type = "path", default = "required", text = "The `.basalt` file or direct Hugging Face `.safetensors` directory: weights, tokenizer, chat template, default sampling, and (for `.basalt` packs) drafter and vision projector."}
 engine-bin.flag = {scope = "command-line", hidden = true, by_hand = true}
 alias.flag = {scope = "model-entry"}
 alias.help = "the model name the API reports (default: the name stored in the model file)"
@@ -799,7 +799,7 @@ hardware.flag = {section = "hardware"}
 hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
-model.help = "a .basalt model file"
+model.help = "a .basalt model file or direct Hugging Face .safetensors directory"
 config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
 config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
 config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}

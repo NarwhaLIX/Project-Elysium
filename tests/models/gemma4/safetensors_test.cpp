@@ -261,6 +261,37 @@ void test_moe_option_c_and_sentencepiece() {
     check(basalt::program::grammar::vocab_from_pack({(const char*) vj.data(), vj.size()}, {(const char*) tj.data(), tj.size()}, 32, {16, 17}, pv, err),
           "tok: grammar::vocab_from_pack accepts SentencePiece vocab");
 }
+void test_batched_2d_ws2_multishard() {
+    auto b16 = [](uint16_t u) { std::vector<uint8_t> b(2); std::memcpy(b.data(), &u, 2); return b; };
+    struct D { const char* n; uint64_t r, c; };
+    auto run = [&](bool bad_zero, bool bad_nan, std::string& err) {
+        TempDir td(bad_zero ? "ws2_zero" : bad_nan ? "ws2_nan" : "ws2_ok");
+        const std::string p = "model.", lp = p + "layers.0.", ep = lp + "experts.";
+        const float pes[2] = {1.5f, 0.5f}; std::vector<uint8_t> pb(8); std::memcpy(pb.data(), pes, 8);
+        std::vector<SynTensor> s0 = {{p + "embed_tokens.weight", "BF16", {32, 128}, std::vector<uint8_t>(32 * 128 * 2, 0)}, {lp + "router.per_expert_scale", "F32", {2}, pb}}, s1;
+        for (const D& d : std::initializer_list<D>{{"self_attn.q_proj", 64, 128}, {"self_attn.k_proj", 64, 128}, {"self_attn.v_proj", 64, 128}, {"self_attn.o_proj", 128, 64}, {"mlp.gate_proj", 192, 128}, {"mlp.up_proj", 192, 128}, {"mlp.down_proj", 128, 192}}) {
+            s0.push_back({lp + d.n + ".weight", "F8_E4M3", {d.r, d.c}, std::vector<uint8_t>((size_t) (d.r * d.c), 0)});
+            s0.push_back({lp + d.n + ".weight_scale", "F32", {1}, f32_b(0.1f)});
+        }
+        for (int e = 0; e < 2; ++e) for (const D& d : std::initializer_list<D>{{"gate_proj", 64, 128}, {"up_proj", 64, 128}, {"down_proj", 128, 64}}) {
+            auto& dst = e == 0 ? s1 : s0; const std::string b = ep + std::to_string(e) + "." + d.n;
+            dst.push_back({b + ".weight", "U8", {d.r, d.c / 2}, std::vector<uint8_t>((size_t) (d.r * d.c / 2), 0)});
+            dst.push_back({b + ".weight_scale", "F8_E4M3", {d.r, d.c / 16}, std::vector<uint8_t>((size_t) (d.r * d.c / 16), 0x38)});
+        }
+        s1.push_back({ep + "0.gate_proj.weight_scale_2", "F32", {}, f32_b(bad_zero ? 0.0f : 0.25f)}); s1.push_back({ep + "0.up_proj.weight_scale_2", "BF16", {1}, b16(f32_to_bf16_rn(0.5f))}); s1.push_back({ep + "0.down_proj.weight_global_scale", "F16", {1}, b16(bad_nan ? 0x7E00u : 0x4400u)});
+        s0.push_back({ep + "1.gate_proj.weight_global_scale", "F16", {}, b16(0x3800u)}); s0.push_back({ep + "1.up_proj.weight_scale_2", "F16", {1}, b16(0x0001u)}); s0.push_back({ep + "1.down_proj.weight_scale_2", "BF16", {}, b16(f32_to_bf16_rn(4.0f))});
+        const std::string cfg = R"({"model_type":"gemma4","text_config":{"model_type":"gemma4_text","num_hidden_layers":1,"hidden_size":128,"intermediate_size":192,"vocab_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":32,"global_head_dim":64,"num_global_key_value_heads":1,"attention_k_eq_v":true,"sliding_window":512,"max_position_embeddings":4096,"rms_norm_eps":1e-6,"final_logit_softcapping":30.0,"tie_word_embeddings":true,"enable_moe_block":true,"num_experts":2,"top_k_experts":1,"moe_intermediate_size":64,"layer_types":["sliding_attention"],"rope_parameters":{"sliding_attention":{"rope_type":"default","rope_theta":10000.0},"full_attention":{"rope_type":"proportional","rope_theta":1000000.0,"partial_rotary_factor":0.25}}}})";
+        std::string idx = "{\"weight_map\":{"; bool first = true;
+        for (const auto& t : s0) { idx += (first ? "" : ",") + std::string("\"") + t.name + "\":\"s0.safetensors\""; first = false; }
+        for (const auto& t : s1) { idx += (first ? "" : ",") + std::string("\"") + t.name + "\":\"s1.safetensors\""; first = false; }
+        SafetensorsDir st; std::vector<std::vector<RepackExpertSpec>> sp;
+        if (!write_text(td.dir / "config.json", cfg) || !write_text(td.dir / "model.safetensors.index.json", idx + "}}") || !write_shard(td.dir / "s0.safetensors", s0) || !write_shard(td.dir / "s1.safetensors", s1) || !st.open(from_path(td.dir), err) || !g4::build_st_expert_specs(st, 1, 2, 128, 64, sp, err)) return false;
+        return sp[0][0].repack.ws2[0] == 0.25f && sp[0][0].repack.ws2[1] == 0.5f && sp[0][0].repack.ws2[2] == 0.25f * 1.5f && sp[0][1].repack.ws2[0] == 2.0f && sp[0][1].repack.ws2[1] == std::ldexp(1.0f, -24) && sp[0][1].repack.ws2[2] == 4.0f * 0.5f;
+    };
+    std::string err;
+    check(run(false, false, err), "SD2-04: multi-shard batched 2D ws2 (F32/BF16/F16 + subnormal + global_scale + pes)");
+    check(!run(true, false, err) && !run(false, true, err), "SD2-04: rejects zero & NaN F16 2D ws2 scales");
+}
 void test_negatives() {
     auto try_open = [](const char* tag, const G4Opts& opt, std::string& err) {
         TempDir td(tag); build_g4_fixture(td.dir, opt); SafetensorsDir st; return st.open(from_path(td.dir), err);
@@ -272,6 +303,6 @@ void test_negatives() {
 }
 }  // namespace
 int main() {
-    g4::register_safetensors_provider(); test_dense_unified(); test_moe_option_c_and_sentencepiece(); test_negatives();
+    g4::register_safetensors_provider(); test_dense_unified(); test_moe_option_c_and_sentencepiece(); test_batched_2d_ws2_multishard(); test_negatives();
     std::printf("%s\n", g_fail ? "FAILED" : "safetensors_gemma4_test: ok"); return g_fail ? 1 : 0;
 }

@@ -139,8 +139,12 @@ def settings_checks(argv: list[str]) -> list[Check]:
         settings = model_settings(ap, argv)
     except ValueError as e:
         return [("config", False, f"--config: {e}")]
-    checks: list[Check] = [("model", False, f"{line}: give the path of an existing .basalt model file")
-                           for line in model_file_problems(settings)]
+    checks: list[Check] = [
+        ("model", False,
+         f"{line}: give the path of an existing .basalt model file or HF .safetensors directory"
+         if "file not found:" in line else line)
+        for line in model_file_problems(settings)
+    ]
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
     a = settings[0][0]

@@ -376,6 +376,9 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
         bus += src.pinned && !src.dev;
     }
     if (bus == 0) return true;
+    size_t act_stride = kernels::cpu::kNativeActBytes;
+    for (core::ExpertTier* t : tiers())
+        if (t) act_stride = std::max(act_stride, t->act_stride());
     if (!cpu_rows_) {
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         float *rows = nullptr, *d_rows = nullptr, *x = nullptr;
@@ -383,7 +386,7 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
         if (cudaHostAlloc((void**) &rows, (size_t) kCpuMaxRows * L * 4, kMapped) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &d_rows, rows, 0) != cudaSuccess ||
             cudaMallocHost((void**) &x, (size_t) kRingRows * L * 4) != cudaSuccess ||
-            !(act = (uint8_t*) platform::alloc_aligned((size_t) kRingRows * kernels::cpu::kNativeActBytes, 64))) {
+            !(act = (uint8_t*) platform::alloc_aligned((size_t) kRingRows * act_stride, 64))) {
             cudaGetLastError();
             if (rows) cudaFreeHost(rows);
             if (x) cudaFreeHost(x);
@@ -435,7 +438,7 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
                 tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
                 s.act_tokens.push_back(t);
             }
-            j.nact[i] = cpu_act_ + (size_t) tok_row[(size_t) t] * kernels::cpu::kNativeActBytes;
+            j.nact[i] = cpu_act_ + (size_t) tok_row[(size_t) t] * act_stride;
             j.out[i] = cpu_rows_ + (size_t) rows * L;
             s.pair.push_back(p);
             ++rows;
@@ -451,10 +454,10 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
         return false;
     }
     n_cpu_exp_ += (int64_t) s.jobs.size();
-    s.th = std::thread([this, tl, &s, L, tc = now_ms()] {
+    s.th = std::thread([this, tl, &s, L, act_stride, tc = now_ms()] {
         const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
         for (size_t i = 0; i < s.act_tokens.size(); ++i)
-            kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) s.act_tokens[i] * L, cpu_act_ + i * kernels::cpu::kNativeActBytes);
+            kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) s.act_tokens[i] * L, cpu_act_ + i * act_stride);
         tier_->pool()->run_split_multi_native(f, s.jobs.data(), (int) s.jobs.size());
         s.ms = now_ms() - tc;
         t_cpu_run_ms_ += s.ms;

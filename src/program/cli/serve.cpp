@@ -24,7 +24,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
         }
         const bool model = std::strcmp(flag, "--model") == 0;
         out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " +
-                               (model ? "a .basalt model file" : "a basalt_config.json"));
+                               (model ? "a .basalt model file or HF .safetensors directory" : "a basalt_config.json"));
     };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -57,7 +57,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 /// stops it with their lines. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     if (argc <= 2) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt|HF_DIR [--python PY] [server args...]");
         return 2;
     }
     ServerArgs sa;

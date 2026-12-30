@@ -85,6 +85,48 @@ int main() {
         check(fast({1024, 1009, 512, 512}, {}, {}) == two, "without the lists the capacities split at their midpoint");
         check(fast({1024, 1009, 1024, 1009}, {}, {}) == none, "and capacities within 10% are one class");
     }
+    {   // SD2-02: hybrid L2 pinning must deduplicate P-core SMT siblings before picking E-core L2 clusters
+        auto make_hybrid = [](int n_p, bool p_smt, int n_e) {
+            std::vector<detail::HybridL2Entry> e;
+            int lp = 0;
+            for (int p = 0; p < n_p; ++p) {
+                const uint64_t l2 = p_smt ? (3ULL << lp) : (1ULL << lp);
+                e.push_back({(uint32_t) (256 + lp), lp, p, 1, l2});
+                ++lp;
+                if (p_smt) {
+                    e.push_back({(uint32_t) (256 + lp), lp, p, 1, l2});
+                    ++lp;
+                }
+            }
+            for (int c = 0; c < n_e; ++c) {
+                const int cl = c / 4;
+                const uint64_t l2 = 0xFULL << ((p_smt ? 2 * n_p : n_p) + cl * 4);
+                e.push_back({(uint32_t) (256 + lp), lp, n_p + c, 0, l2});
+                ++lp;
+            }
+            return e;
+        };
+        const auto i13700k = make_hybrid(8, true, 8);
+        const auto dedup137 = detail::dedup_hybrid_l2_cores(i13700k);
+        check(dedup137.size() == 16, "13700K (8P/16T+8E) dedups to 16 physical cores");
+        const auto p8 = detail::pick_hybrid_l2_entries(i13700k, 8).second;
+        const auto p12 = detail::pick_hybrid_l2_entries(i13700k, 12).second;
+        const auto p16 = detail::pick_hybrid_l2_entries(i13700k, 16).second;
+        check(p8 == std::vector<int>({0, 2, 4, 6, 8, 10, 12, 14}), "13700K p-cores (8) picks 8 distinct P primaries, 0 SMT");
+        check(p12 == std::vector<int>({0, 2, 4, 6, 8, 10, 12, 14, 16, 17, 18, 19}), "13700K pick(12) takes 8P + 1 full 4E cluster");
+        check(p16 == std::vector<int>({0, 2, 4, 6, 8, 10, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23}), "13700K pick(16) takes 8P + all 8E");
+        const auto i14900k = make_hybrid(8, true, 16);
+        const auto k16 = detail::pick_hybrid_l2_entries(i14900k, 16).second;
+        const auto k24 = detail::pick_hybrid_l2_entries(i14900k, 24).second;
+        check(k16.size() == 16 && k16[7] == 14 && k16[8] == 16 && k16[15] == 23, "14900K pick(16) takes 8P + 2 full 4E clusters");
+        check(k24.size() == 24 && k24[7] == 14 && k24[23] == 31, "14900K pick(24) takes 8P + all 16E (0 stranded)");
+        const auto u275hx = make_hybrid(8, false, 16);
+        const auto u16 = detail::pick_hybrid_l2_entries(u275hx, 16).second;
+        const auto u24 = detail::pick_hybrid_l2_entries(u275hx, 24).second;
+        check(u16.size() == 16 && u16[7] == 7 && u16[15] == 15 && u24.size() == 24 && u24[23] == 23, "275HX non-SMT (8P+16E) unchanged");
+        const std::vector<detail::HybridL2Entry> neg = {{10, 0, -1, 1, 1}, {11, 1, -1, 1, 2}};
+        check(detail::dedup_hybrid_l2_cores(neg).size() == 2, "core_id < 0 entries remain distinct");
+    }
     const CpuTopology all = detect_cpu_topology(false, CpuAffinity::All);
     check(!all.worker_cores.empty(), "at least one worker core is found");
     check(all.host_core == -1, "without skip_first no core is reserved");

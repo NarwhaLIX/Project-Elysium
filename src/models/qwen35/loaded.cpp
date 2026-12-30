@@ -200,6 +200,10 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
 bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
     const std::string& path = req.paths.front();
     if (core::is_safetensors_path(path) && (!st_file_.open(path, err) || !st_file_.register_gguf_view(err))) return false;
+    if (req.vision && st_file_.source_kind() == core::ModelSourceKind::Safetensors) {
+        err = "qwen35: direct .safetensors loading is text-only; drop --vision or use a .basalt pack";
+        return false;
+    }
     const GgufFile gg(path);
     desc_ = describe_meta(gg);
     dense::Geometry g = geometry(gg, err);
@@ -246,7 +250,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         st_exp_ = std::make_unique<core::SafetensorsExpertSource>();
         if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
         for (int l = 0; l < g.n_layers; ++l)
-            if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: safetensors routed experts must be NVFP4_SPLIT"; return false; }
+            if (!st_exp_->layer_meta(l) || st_exp_->layer_meta(l)->kind != core::ExpertLayoutKind::Nvfp4Split6) { err = "qwen35moe: direct .safetensors routed experts must be 2D NVFP4 (convert BF16/other checkpoints with tools/convert/convert.py)"; return false; }
         if (want_mtp) {
             const auto* mm = st_exp_->layer_meta(g.n_layers);
             const bool bf_mtp = mm && (mm->kind == core::ExpertLayoutKind::Bf16Split3 || mm->kind == core::ExpertLayoutKind::Bf16Fused2);

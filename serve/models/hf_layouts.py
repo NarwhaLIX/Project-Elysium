@@ -103,6 +103,28 @@ def _load_tensor_meta(shards: tuple[Path, ...], index_path: Path | None) -> tupl
     return ({k: {} for k in wm} if isinstance(wm, dict) else {}), True
 
 
+def _check_qwen35moe_experts(root: Path, shards: tuple[Path, ...], index_path: Path | None) -> None:
+    meta, mo = _load_tensor_meta(shards, index_path)
+    pfx = ("model.language_model."
+           if ("model.language_model.layers.0.mlp.experts.0.gate_proj.weight" in meta
+               or "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_packed" in meta
+               or "model.language_model.embed_tokens.weight" in meta)
+           else "model.")
+    msg = f"{root}: qwen35moe direct .safetensors requires 2D NVFP4 routed experts (convert BF16/other checkpoints with tools/convert/convert.py)"
+    ep = f"{pfx}layers.0.mlp.experts."
+    if (ep + "gate_up_proj") in meta or (ep + "gate_up_proj.weight") in meta:
+        raise ValueError(msg)
+    for r in ("gate_proj", "up_proj", "down_proj"):
+        b = f"{ep}0.{r}"
+        w = meta[f"{b}.weight"] if f"{b}.weight" in meta else meta.get(f"{b}.weight_packed")
+        ws = meta.get(f"{b}.weight_scale")
+        ws2 = meta[f"{b}.weight_scale_2"] if f"{b}.weight_scale_2" in meta else meta.get(f"{b}.weight_global_scale")
+        if w is None or ws is None or ws2 is None:
+            raise ValueError(msg)
+        if not mo and not (w.get("dtype") == "U8" and ws.get("dtype") == "F8_E4M3" and ws2.get("dtype") in ("F32", "BF16", "F16")):
+            raise ValueError(msg)
+
+
 def _check_museglimmer_nvfp4(root: Path, config: dict, shards: tuple[Path, ...], index_path: Path | None) -> None:
     q = config.get("quantization_config")
     if not isinstance(q, dict) or q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
@@ -245,6 +267,8 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
     arch, text_cfg = _detect_arch(config)
     shards, index_path = _discover_shards(root)
     if arch in ("qwen35", "qwen35moe"):
+        if arch == "qwen35moe" and (shards or index_path is not None):
+            _check_qwen35moe_experts(root, shards, index_path)
         return HfLayout(arch=arch, pre="qwen35", text_config=text_cfg, shards=shards, index_path=index_path, allow_ignore_merges=False, compat_subdir_fallback=True)
     if arch == "museglimmer":
         if shards or index_path is not None: _check_museglimmer_nvfp4(root, config, shards, index_path)

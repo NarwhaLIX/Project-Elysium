@@ -724,6 +724,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (req.vision && pack_.file.source_kind() == core::ModelSourceKind::Safetensors)
+        return {model::Status::Error, "deepseek41: direct .safetensors loading is text-only; drop --vision or use a .basalt pack"};
     path_ = req.paths.front();
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;

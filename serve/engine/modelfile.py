@@ -105,6 +105,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     if os.path.isdir(path):
         from serve.engine.safetensors_dir import hf_model_config
         return hf_model_config(spec, engine_bin)
+    if os.path.isfile(path) and path.lower().endswith(".safetensors"):
+        raise ValueError(f"{path}: pass the Hugging Face model directory ({Path(path).parent}), not an individual .safetensors file")
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)

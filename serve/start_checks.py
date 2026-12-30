@@ -30,6 +30,8 @@ def model_file_problems(settings) -> list[str]:
                 continue
         elif not os.path.exists(m.model):
             why = f"file not found: {m.model}"
+        elif os.path.isfile(m.model) and m.model.lower().endswith(".safetensors"):
+            why = f"{m.model}: pass the Hugging Face model directory ({Path(m.model).parent}), not an individual .safetensors file"
         else:
             try:
                 with open(m.model, "rb"):

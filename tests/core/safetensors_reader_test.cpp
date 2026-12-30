@@ -831,6 +831,25 @@ void test_conversation_store_hash_dir() {
     check(ha1 != hb, "conv_hash: distinct config.json yields distinct directory identity");
     check(ha1 != hc, "conv_hash: identical-size shard byte change yields distinct directory identity");
     check(ha1 != he, "conv_hash: populated HF directory differs from empty directory");
+    // SD3-02: tensors/ subdirectory shards and root hf_quant_config.json must contribute to directory identity
+    TempDirGuard td_t1("conv_hash_t1"), td_t2("conv_hash_t2"), td_q1("conv_hash_q1"), td_q2("conv_hash_q2");
+    fs::create_directories(td_t1.dir / "tensors");
+    fs::create_directories(td_t2.dir / "tensors");
+    check(write_text(td_t1.dir / "config.json", cfg1) &&
+          write_shard(td_t1.dir / "tensors" / "model-00001.safetensors", ts1) &&
+          write_text(td_t2.dir / "config.json", cfg1) &&
+          write_shard(td_t2.dir / "tensors" / "model-00001.safetensors", ts2) &&
+          write_text(td_q1.dir / "config.json", cfg1) && write_text(td_q1.dir / "hf_quant_config.json", "{\"q\":1}") &&
+          write_shard(td_q1.dir / "model-00001-of-00001.safetensors", ts1) &&
+          write_text(td_q2.dir / "config.json", cfg1) && write_text(td_q2.dir / "hf_quant_config.json", "{\"q\":2}") &&
+          write_shard(td_q2.dir / "model-00001-of-00001.safetensors", ts1),
+          "conv_hash: write tensors/ and hf_quant_config.json fixtures");
+    const uint64_t ht1 = conversation_store_hash_file(from_path(td_t1.dir), seed);
+    const uint64_t ht2 = conversation_store_hash_file(from_path(td_t2.dir), seed);
+    const uint64_t hq1 = conversation_store_hash_file(from_path(td_q1.dir), seed);
+    const uint64_t hq2 = conversation_store_hash_file(from_path(td_q2.dir), seed);
+    check(ht1 != ht2 && ht1 != ha1, "conv_hash: byte flip in tensors/*.safetensors changes identity");
+    check(hq1 != hq2 && hq1 != ha1, "conv_hash: hf_quant_config.json change alters identity");
     const char* env_home = std::getenv("USERPROFILE");
     if (!env_home || !env_home[0]) env_home = std::getenv("HOME");
     if (env_home && env_home[0]) {

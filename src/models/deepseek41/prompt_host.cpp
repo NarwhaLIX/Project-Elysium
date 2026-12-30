@@ -63,11 +63,21 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
     bool all_stq = !m.pack().experts.empty();
+    bool any_nvfp4 = false;
+    auto is_nvfp4 = [](int t) { return t == GGML_TYPE_NVFP4 || t == kernels::cpu::kNativeTypeNvfp4Split; };
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
         const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
         all_stq = all_stq && is_stq;
+        if (!any_nvfp4 && (is_nvfp4(e.gu_type) || is_nvfp4(e.d_type))) any_nvfp4 = true;
+        for (int t : e.expert_gu_type)
+            if (is_nvfp4(t)) { any_nvfp4 = true; break; }
+        for (int t : e.expert_d_type)
+            if (is_nvfp4(t)) { any_nvfp4 = true; break; }
     }
+    size_t stride = std::max(kernels::cpu::kNativeActBytes, kernels::cpu::native_act_stride());
+    if (any_nvfp4) stride = std::max(stride, sizeof(float) * n);
+    act_stride = (stride + 63u) & ~size_t(63u);
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
     share_rows = std::min(g.n_expert, prefillp::kShareRows);
@@ -85,13 +95,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
-    act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
+    act = ok ? (uint8_t*) platform::alloc_aligned(act_stride * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + act_stride * (size_t) share_rows;
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

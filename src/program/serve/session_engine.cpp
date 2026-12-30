@@ -137,6 +137,10 @@ int SessionRuntime::init_after_input() {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             return 1;
         }
+    if (o.min_expert_slots > 0 && (o.reproducible || o.batch <= 1 || session().experts_by_card().empty()))
+        basalt::log::warn("basalt serve",
+                          "--min-expert-slots %d will not activate in this configuration (needs an MoE model with "
+                          "batched serving --max-running > 1 and !reproducible)", o.min_expert_slots);
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own

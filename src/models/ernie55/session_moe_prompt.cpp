@@ -129,10 +129,13 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
             bus += (src.pinned && !src.dev);
         }
         if (bus > 2) {
+            size_t act_stride = kernels::cpu::kNativeActBytes;
+            for (core::ExpertTier* t : tiers())
+                if (t) act_stride = std::max(act_stride, t->act_stride());
             if (!cpu_rows_) {
                 if (cudaMallocHost((void**) &cpu_rows_, (size_t) kCpuMaxRows * L * sizeof(float)) != cudaSuccess ||
                     cudaMallocHost((void**) &cpu_x_, (size_t) kCpuShortLimit * L * sizeof(float)) != cudaSuccess ||
-                    !(cpu_act_ = (uint8_t*) platform::alloc_aligned((size_t) kCpuShortLimit * kernels::cpu::kNativeActBytes, 64))) {
+                    !(cpu_act_ = (uint8_t*) platform::alloc_aligned((size_t) kCpuShortLimit * act_stride, 64))) {
                     err = "ernie55: out of host memory for short-prompt CPU share";
                     return false;
                 }
@@ -168,7 +171,7 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
                             tok_slot[(size_t) t] = (int32_t) cpu.act_tok.size();
                             cpu.act_tok.push_back(t);
                         }
-                        j.nact[i] = cpu_act_ + (size_t) tok_slot[(size_t) t] * kernels::cpu::kNativeActBytes;
+                        j.nact[i] = cpu_act_ + (size_t) tok_slot[(size_t) t] * act_stride;
                         j.out[i] = cpu_rows_ + (size_t) out_row * L;
                         cpu.pair.push_back(p);
                         ++out_row;
@@ -183,11 +186,11 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
                 if (!ck(cudaStreamSynchronize(copy_stream_), "moe_prompt cpu_x sync", err)) return false;
                 n_prompt_cpu_ += (int64_t) cpu.jobs.size();
                 n_prompt_cpu_rows_ += (int64_t) cpu.pair.size();
-                cpu.th = std::thread([this, tier, moe_l, &cpu, L] {
+                cpu.th = std::thread([this, tier, moe_l, &cpu, L, act_stride] {
                     const kernels::cpu::NativeFmt& f = tier->fmt(moe_l);
                     for (size_t i = 0; i < cpu.act_tok.size(); ++i)
                         kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) cpu.act_tok[i] * L,
-                                                       cpu_act_ + i * kernels::cpu::kNativeActBytes);
+                                                       cpu_act_ + i * act_stride);
                     tier->pool()->run_split_multi_native(f, cpu.jobs.data(), (int) cpu.jobs.size());
                 });
             }

@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 #include "program/cli/arguments.hpp"
 
@@ -355,12 +356,25 @@ void test_residency_invariance_and_cli() {
         cudaFree(dx); cudaFree(dh); cudaFree(dy); cudaFree(dw); cudaFree(dsh); cudaFree(dsg);
         cudaFree(dxh); cudaFree(dh16); cudaFree(dres); cudaFree(d_blobs);
     }
-    basalt::program::CommonOptions def, on;
+    struct StubQwen35Moe final : basalt::model::ModelAdapter {
+        const char* arch() const override { return "qwen35moe"; }
+        std::string validate(const basalt::GgufFile&) const override { return {}; }
+        basalt::model::ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+        basalt::model::TokenizerSpec tokenizer_spec() const override { return {}; }
+        int max_slots() const override { return 1; }
+        basalt::program::GpuModes gpu_modes() const override { return {}; }
+        basalt::model::TokenNames token_names() const override { return {}; }
+        PreTokenizer pretokenizer() const override { return {}; }
+        basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    } stub;
+    basalt::program::CommonOptions def, on, rej;
     std::string p = "basalt", f = "--diag-residency-exact";
     char* argv[2] = {p.data(), f.data()};
-    const auto code = basalt::program::cli::parse_options(2, argv, on, nullptr);
-    check(!def.diag_residency_exact && def.lossy.empty() && !code.has_value() && on.diag_residency_exact && on.lossy.empty(),
-          "CLI --diag-residency-exact default=false, parsed=true, lossy stays empty");
+    const auto code = basalt::program::cli::parse_options(2, argv, on, &stub);
+    const auto rej_code = basalt::program::cli::parse_options(2, argv, rej, nullptr);
+    check(!def.diag_residency_exact && def.lossy.empty() && !code.has_value() && on.diag_residency_exact && on.lossy.empty() &&
+              rej_code.has_value() && *rej_code == 2,
+          "CLI --diag-residency-exact scoped to qwen35/qwen35moe, lossy stays empty, rejected for null adapter");
 }
 
 }  // namespace
