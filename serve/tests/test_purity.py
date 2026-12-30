@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 from serve.engine.process import info_facts
@@ -170,3 +171,92 @@ def test_handler_cap_and_topbar_badge_present():
     assert "M.engine.purity" in topbar and "UNVERIFIED PURITY" in topbar and "LOSSY KV" in topbar
     css = (root / "serve" / "web" / "config.css").read_text(encoding="utf-8")
     assert ".purity-badge.warn" in css and ".purity-badge.bad" in css
+
+
+def _parse_cmake_targets(root: Path):
+    exes, links = {}, {}
+    strip_c = lambda s: re.sub(r'"(?:\\.|[^"\\])*"|#.*', lambda m: m.group(0) if m.group(0)[0] == '"' else "", s)
+    for cf in sorted(list((root / "cmake").glob("*.cmake")) + list((root / "src/models").rglob("*.cmake"))):
+        fe, expanded = None, []
+        for ln in (strip_c(x) for x in cf.read_text(encoding="utf-8").splitlines()):
+            s = ln.strip()
+            if (mfe := re.match(r"foreach\(\s*(\w+)\s+(.*)\)", s, re.I)) and not re.match(r"IN\b", mfe.group(2).strip(), re.I):
+                fe = (mfe.group(1), mfe.group(2).split(), [])
+            elif fe is not None and re.match(r"endforeach\(", s, re.I):
+                expanded.extend(bl.replace("${" + fe[0] + "}", v) for v in fe[1] for bl in fe[2])
+                fe = None
+            elif fe is not None:
+                fe[2].append(ln)
+            else:
+                expanded.append(ln)
+        text, i, if_stack = "\n".join(expanded), 0, ["src/models/" in cf.as_posix()]
+        while (m := re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", text[i:])):
+            cmd, j, depth, in_q = m.group(1).lower(), i + m.end(), 1, False
+            while j < len(text) and depth > 0:
+                if text[j] == "\\" and in_q:
+                    j += 2
+                    continue
+                in_q = (not in_q) if text[j] == '"' else in_q
+                depth += ((text[j] == "(") - (text[j] == ")")) if not in_q else 0
+                j += 1
+            body, i = text[i + m.end():j - 1], j
+            if cmd == "if":
+                if_stack.append("BASALT_MODEL_" in body)
+            elif cmd == "endif" and len(if_stack) > 1:
+                if_stack.pop()
+            elif cmd in ("add_executable", "add_library") and body.split():
+                tgt = body.split()[0]
+                if cmd == "add_executable":
+                    exes[tgt] = any(if_stack)
+                links.setdefault(tgt, set())
+            elif cmd == "target_link_libraries" and body.split():
+                toks = body.split()
+                dst = links.setdefault(toks[0], set())
+                for tok in toks[1:]:
+                    if tok not in ("PRIVATE", "PUBLIC", "INTERFACE"):
+                        dst.add(tok)
+                        dst.update(re.findall(r":([A-Za-z0-9_${}.:-]+)>", tok))
+    return exes, links
+
+
+def test_ci_sanitizers_targets_are_pure_host_and_unconditional():
+    root = Path(__file__).resolve().parents[2]
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    targets = re.search(r"TARGETS=\(([^)]*)\)", ci, re.S).group(1).split()
+    model_st = re.search(r"MODEL_ST_TESTS=\(([^)]*)\)", ci, re.S).group(1).split()
+    assert len(targets) == len(set(targets)) == 45 and len(model_st) == len(set(model_st)) == 6
+    assert set(targets).isdisjoint(model_st)
+    req_uncond = {"unitary_grammar_dualsam_test", "nvfp4_f32_avx2_test", "leaf_shedding_mc_test", "dekker_ring_test",
+                  "safetensors_repack_test", "ple_reader_split_test", "safetensors_tokenizer_test",
+                  "rls_cache_policy_test", "shed_request_wiring_test", "qwen4exp_tier_rank_test", "tree_wy_policy_test"}
+    req_gated = {"safetensors_type45_test", "safetensors_museglimmer_test", "safetensors_inkling2_test",
+                 "safetensors_gemma4_test", "safetensors_deepseek41_test", "safetensors_qwen4exp_test"}
+    gpu_excluded = {"moe_tier_unwind_test", "expert_tier_direct_staging_test", "loader_coalesce_preload_test",
+                    "nvfp4_type40_ozaki_parity", "nvfp4_planes_ozaki_parity", "safetensors_reader_test",
+                    "elysium_tier_policy_test", "win11_wddm_irp_ntfs_test", "e1_seed_and_direct_hf_test"}
+    assert req_uncond <= set(targets) and set(model_st) == req_gated and gpu_excluded.isdisjoint(set(targets) | set(model_st))
+    exes, links = _parse_cmake_targets(root)
+    assert {"platform", "model_file", "warnings"} <= set(links)
+    banned = {"${_gpu_runtime_target}", "CUDA::cudart_static", "CUDA::cudart", "cudart_static", "expert_tier",
+              "tiers", "dense", "core", "kernels", "prefill_fp4", "model_qwen35", "model_qwen4exp_engine"}
+    def transitive(name: str) -> set[str]:
+        seen, q = set(), list(links.get(name, ()))
+        while q:
+            if (cur := q.pop()) not in seen:
+                seen.add(cur)
+                q.extend(links.get(cur, ()))
+        return seen
+    for grp, gated in ((targets, False), (model_st, True)):
+        for t in grp:
+            assert t in exes and exes[t] is gated, f"gating mismatch for {t}: got {exes.get(t)}, want {gated}"
+            assert not (transitive(t) & banned), f"CI sanitizer target links GPU/CUDA dep: {t} -> {transitive(t) & banned}"
+
+
+def test_protocol_forbids_qwen4exp_certification_while_fast_math_active():
+    root = Path(__file__).resolve().parents[2]
+    prefill = (root / "cmake" / "cpu_prefill_libs.cmake").read_text(encoding="utf-8")
+    m_fm = re.search(r"target_compile_options\(\s*model_qwen4exp_moe_fused\b([^)]*)\)", prefill, re.S)
+    assert m_fm and "-use_fast_math" in m_fm.group(1)
+    proto = (root / "src" / "program" / "serve" / "protocol.cpp").read_text(encoding="utf-8")
+    certified = set(re.findall(r'"([^"]+)"', re.search(r"const\s+bool\s+certified_arch\s*=\s*([^;]+);", proto, re.S).group(1)))
+    assert "qwen4exp" not in certified and certified == {"qwen35", "qwen35moe"}

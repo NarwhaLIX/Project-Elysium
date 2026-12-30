@@ -70,9 +70,11 @@ def source_max_gpus(arch):
     """The most cards any gpu-mode takes: the adapter's gpu_modes() (peer, split, tensor), one for a model with no mode, and
     one for a model whose loader refuses a second card."""
     path, text = adapters()[arch]
-    modes = re.search(r"gpu_modes\(\) const override \{ return \{([^}]*)\};", text)
+    modes = re.search(r"gpu_modes\(\) const override\s*\{[^{}]*?return\s+([^;]+);", text, re.S)
     assert modes, path
-    counts = [evaluate(part, path.parent) for part in modes.group(1).split(",")[:3]]
+    tuples = re.findall(r"\{([^{}]*)\}", modes.group(1))
+    assert tuples, path
+    counts = [evaluate(part, path.parent) for grp in tuples for part in grp.split(",")[:3]]
     for source in path.parent.glob("*.cpp"):
         if '"' + arch + ": one card" in source.read_text(encoding="utf-8"):
             return 1
