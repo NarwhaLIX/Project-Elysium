@@ -52,10 +52,10 @@ EVERYTHING = ("cmake/models.cmake", ".github/workflows/ci.yml", ".github/actions
 # docs/configuration/index.md); main's full run covers those. An exact CMake reference wins under assets/ and tools/
 # (below), except for Python files, which stay here unless they are in TOOLS_RUN_BY_CPU_TESTS.
 NO_BUILD = ("serve/", "docs/", "assets/", ".github/", "pytest.ini", "pyproject.toml", "uv.lock", "conftest.py",
-            "LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes")
+            "LICENSE", "THIRD_PARTY_LICENSES", "START-HERE.bat", ".gitignore", ".gitattributes")
 NO_BUILD_SUFFIXES = (".md",)
 # tools/ holds scripts and, in tools/vision, code a build compiles: only its script and data files are exempt.
-NO_BUILD_TOOL_SUFFIXES = (".py", ".sh", ".allow", ".json", ".txt", ".toml")
+NO_BUILD_TOOL_SUFFIXES = (".py", ".sh", ".ps1", ".allow", ".json", ".txt", ".toml")
 
 # Tools the CPU tests run: a change builds and tests like shared code.
 # check_isa_isolation.py is run by the build job itself.

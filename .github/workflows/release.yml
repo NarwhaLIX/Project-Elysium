@@ -99,7 +99,83 @@ jobs:
         run: cmake --build build -j "$(nproc)"
 
       - name: Package
-        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+        env:
+          CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          CUDA_ROOT="${CUDA_PATH:-}"
+          if command -v cygpath >/dev/null 2>&1 && [ -n "$CUDA_ROOT" ]; then CUDA_ROOT="$(cygpath -u "$CUDA_ROOT")"; fi
+          find_cublas() {
+            local re1="$1" re2="$2" fold="$3" d f name b lt; shift 3
+            for d in "$@"; do
+              [ -d "$d" ] || continue; b=0; lt=0
+              for f in "$d"/*; do
+                [ -e "$f" ] || continue; name="${f##*/}"
+                if [ "$fold" = 1 ]; then name="${name,,}"; fi
+                if [[ "$name" =~ $re1 ]]; then b=1; fi
+                if [[ "$name" =~ $re2 ]]; then lt=1; fi
+              done
+              if [ "$b" -eq 1 ] && [ "$lt" -eq 1 ]; then printf '%s\n' "$d"; return 0; fi
+            done
+            return 1
+          }
+          CUBLAS_DIR=""
+          case "$PLATFORM" in
+            linux-*)
+              cands=()
+              if [ -n "$CUDA_ROOT" ]; then cands+=("$CUDA_ROOT/lib64"); fi
+              cands+=("/usr/local/cuda/lib64")
+              if [ -n "$CUDA_ROOT" ]; then
+                for td in "$CUDA_ROOT"/targets/*/lib; do if [ -d "$td" ]; then cands+=("$td"); fi; done
+              fi
+              CUBLAS_DIR="$(find_cublas '^libcublas\.so\.[0-9]+$' '^libcublasLt\.so\.[0-9]+$' 0 "${cands[@]}" || true)"
+              ;;
+            windows-arm64)
+              if [ -n "$CUDA_ROOT" ]; then CUBLAS_DIR="$(find_cublas '^cublas64_[0-9]+\.dll$' '^cublaslt64_[0-9]+\.dll$' 1 "$CUDA_ROOT/bin/arm64" "$CUDA_ROOT/bin" || true)"; fi
+              ;;
+            windows-x64)
+              if [ -n "$CUDA_ROOT" ]; then CUBLAS_DIR="$(find_cublas '^cublas64_[0-9]+\.dll$' '^cublaslt64_[0-9]+\.dll$' 1 "$CUDA_ROOT/bin/x64" "$CUDA_ROOT/bin" || true)"; fi
+              if [ -z "$CUBLAS_DIR" ]; then
+                CUBLAS_DIR="$(python - <<'PY'
+          import hashlib, json, os, re, shutil, urllib.request, zipfile
+          from pathlib import Path
+          cuda, base = os.environ["CUDA"], "https://developer.download.nvidia.com/compute/cuda/redist"
+          with urllib.request.urlopen(f"{base}/redistrib_{cuda}.json", timeout=60) as r:
+              entry = json.loads(r.read().decode("utf-8"))["libcublas"]["windows-x86_64"]
+          rel, expected = entry["relative_path"], entry["sha256"].lower()
+          assert re.fullmatch(r"[0-9a-f]{64}", expected) and not rel.startswith("/") and ".." not in Path(rel).parts
+          work = Path(os.environ["RUNNER_TEMP"]) / "cublas"
+          if work.exists(): shutil.rmtree(work)
+          work.mkdir(parents=True)
+          zpath = work / Path(rel).name
+          with urllib.request.urlopen(f"{base}/{rel}", timeout=300) as r, zpath.open("wb") as out: shutil.copyfileobj(r, out)
+          h = hashlib.sha256()
+          with zpath.open("rb") as f:
+              for blk in iter(lambda: f.read(1 << 20), b""): h.update(blk)
+          if h.hexdigest().lower() != expected: raise SystemExit(f"libcublas SHA-256 mismatch: {h.hexdigest()} != {expected}")
+          extract = (work / "extract").resolve(); extract.mkdir()
+          with zipfile.ZipFile(zpath) as zf:
+              for info in zf.infolist():
+                  if info.is_dir(): continue
+                  parts = [p for p in re.split(r"[/\\]", info.filename) if p]
+                  assert parts and ":" not in info.filename and ".." not in parts
+                  dest = (extract / Path(*parts)).resolve(); dest.relative_to(extract)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as src, dest.open("wb") as dst: shutil.copyfileobj(src, dst)
+          dll = next((p for p in sorted(extract.rglob("*.dll")) if re.fullmatch(r"cublas64_\d+\.dll", p.name, re.I)), None)
+          assert dll is not None
+          maj = re.fullmatch(r"cublas64_(\d+)\.dll", dll.name, re.I).group(1)
+          assert any(re.fullmatch(rf"cublasLt64_{maj}\.dll", p.name, re.I) for p in dll.parent.iterdir())
+          print(dll.parent)
+          PY
+          )"
+                CUBLAS_DIR="${CUBLAS_DIR%$'\r'}"
+              fi
+              ;;
+          esac
+          if [ -z "$CUBLAS_DIR" ]; then echo "package: cuBLAS runtime directory not found for $PLATFORM" >&2; exit 1; fi
+          if command -v cygpath >/dev/null 2>&1; then CUBLAS_DIR="$(cygpath -m "$CUBLAS_DIR")"; fi
+          python tools/package_release.py --tag "$TAG" --platform "$PLATFORM" --bundle-cublas-dir "$CUBLAS_DIR" --out dist
 
       # the toolkit this archive was built with, for release.json
       - name: Toolkit sidecar
@@ -165,7 +241,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ls -l dist
-          gh release upload "$TAG" dist/* release.json --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/* release.json tools/install.ps1 tools/install.sh --clobber --repo "$GITHUB_REPOSITORY"
           if [ -n "$MANIFEST_SIGNED" ]; then gh release upload "$TAG" release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
       - name: Publish a draft release
         env:

@@ -690,3 +690,33 @@ Redistribution and use in source and binary forms, with or without modification,
 * Neither the name “Markdown” nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
 
 This software is provided by the copyright holders and contributors “as is” and any express or implied warranties, including, but not limited to, the implied warranties of merchantability and fitness for a particular purpose are disclaimed. In no event shall the copyright owner or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.
+
+================================================================================
+NVIDIA CUDA Toolkit Redistributable Libraries (cuBLAS / cuBLASLt) — CUDA Toolkit EULA Attachment A
+================================================================================
+
+Copyright (c) NVIDIA Corporation. All rights reserved.
+
+Project Elysium's MIT LICENSE does NOT apply to the bundled NVIDIA binary
+libraries. These libraries are governed exclusively by the NVIDIA CUDA Toolkit
+End User License Agreement (EULA), Attachment A (Redistributable Software):
+https://docs.nvidia.com/cuda/eula/index.html
+
+Scope of redistribution:
+- Prebuilt Project Elysium binary release archives bundle unmodified,
+  binary-only NVIDIA cuBLAS and cuBLASLt runtime libraries (`cublas64_*.dll`
+  and `cublasLt64_*.dll` on Windows; `libcublas.so.*` and `libcublasLt.so.*`
+  on Linux) placed exclusively inside Project Elysium's application-local
+  `bin/` directory (never in OS system directories).
+- These libraries are licensed solely for use with Project Elysium on NVIDIA
+  GPU hardware. Standalone redistribution, modification, decompilation, or
+  reverse engineering of these NVIDIA libraries is prohibited.
+- The CUDA runtime (`cudart`) is statically linked (`cudart_static`). NVIDIA
+  GPU display driver binaries (`nvcuda.dll`, `libcuda.so*`, `nvml.dll`,
+  `libnvidia-ml.so*`) are never bundled and remain supplied by the user's
+  installed NVIDIA display driver (`R580+`).
+
+Safety notice (NVIDIA EULA flow-down):
+- The bundled NVIDIA libraries are not designed, authorized, or warranted for
+  use in life-critical, medical, nuclear, aviation, or other high-risk safety
+  systems without a separate written agreement with NVIDIA Corporation.

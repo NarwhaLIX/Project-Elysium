@@ -179,7 +179,8 @@ ARM = ["ubuntu-24.04-arm", "windows-11-arm"]
 
 @pytest.mark.parametrize("files", [
     ["serve/service.py", "serve/web/app.js"],
-    ["tools/convert/x.py", "tools/test_ci_plan.py", "tools/check_cu_includes.sh", "tools/platform_boundary.allow"],
+    ["tools/convert/x.py", "tools/test_ci_plan.py", "tools/check_cu_includes.sh", "tools/platform_boundary.allow",
+     "tools/install.ps1", "tools/install.sh", "tools/start-here.sh", "START-HERE.bat"],
     ["docs/running.md", "README.md", "src/models/alpha/NOTES.md", "pytest.ini", "uv.lock", "pyproject.toml"],
     [".github/workflows/review.yml", ".github/workflows/release.yml", ".github/PULL_REQUEST_TEMPLATE.md"],
     ["LICENSE", "assets/logo.svg", ".gitignore"],
@@ -509,7 +510,8 @@ def test_repo_python_under_tools_stays_exempt_though_cmake_names_it(repo_own):
 
 
 @pytest.mark.parametrize("path", ["docs/configuration/index.md", "docs/configuration/basalt_config.schema.json", "serve/service.py",
-                                  "pyproject.toml", "uv.lock", "README.md"])
+                                  "pyproject.toml", "uv.lock", "README.md",
+                                  "tools/install.ps1", "tools/install.sh", "tools/start-here.sh", "START-HERE.bat"])
 def test_repo_docs_and_server_files_tests_read_stay_no_build(repo_own, path):
     plan = cp.classify([path], repo_own)
     assert not (plan.shared or plan.models or plan.everything)

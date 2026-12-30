@@ -45,6 +45,14 @@ class Limit(unittest.TestCase):
                                                         ".github/workflows/ci.yml")]
         self.assertEqual(len(self.found(*files)), len(files))
 
+    def test_windows_scripts_are_source_and_enforced(self):
+        self.assertEqual(cfl.kind("tools/install.ps1"), "source")
+        self.assertEqual(cfl.kind("START-HERE.bat"), "source")
+        ok = [self.write("tools/ok.ps1", cfl.LIMIT), self.write("OK.bat", cfl.LIMIT)]
+        self.assertEqual(self.found(*ok), [])
+        too_long = [self.write("tools/long.ps1", cfl.LIMIT + 1), self.write("LONG.bat", cfl.LIMIT + 1)]
+        self.assertEqual(len(self.found(*too_long)), 2)
+
     def test_data_documents_and_binary_files_have_no_limit(self):
         files = [self.write(p, cfl.LIMIT * 5) for p in ("fixtures/golden.json", "docs/a.md", "data/vocab.txt",
                                                         "docs/img/a.gif", "web/fonts/a.woff2", "THIRD_PARTY_LICENSES")]
