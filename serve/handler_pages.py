@@ -6,9 +6,10 @@ import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
-from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
+from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
+from serve.purity import aggregate_purity
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
@@ -327,6 +328,52 @@ def page_routes(router, shared):
                     router.preload(svc)
                     code, payload = 200, {"status": "loading", "model": svc.model, "id": item.id}
             return self._json(code, payload)
+
+        def _precision(self, req: dict) -> None:
+            """POST /api/precision {"model"?: str, "mode": "lossless"|"fast"}: toggle --lossy-fp4-prefill."""
+            if not own_page(self.headers):
+                return self._json(403, {"error": {"message": "model precision can be changed only from the server's own page"}})
+            if not may_save(self.client_address, self.headers, shared.api_key, shared.host_names):
+                return self._json(403, {"error": {"message": "without an API key model precision can be changed only from this machine"}})
+            if not shared.api_key and not on_this_machine(self.client_address, self.headers):
+                return self._json(403, {"error": {"message": "without an API key model precision can be changed only from a browser on this machine"}})
+            if set(req) - {"model", "mode"}:
+                return self._json(400, {"error": {"message": 'send {"mode": "lossless"|"fast", "model"?: NAME}'}})
+            mode = req.get("mode")
+            if mode not in ("lossless", "fast"):
+                return self._json(400, {"error": {"message": 'mode must be "lossless" or "fast"'}})
+            model_name = req.get("model")
+            if model_name is not None and (not isinstance(model_name, str) or not model_name.strip()):
+                return self._json(400, {"error": {"message": "model must be a non-empty string"}})
+            if model_name is not None:
+                router.await_model(model_name)
+                target = router.service_for(model_name)
+            else:
+                if router.registering:
+                    return self._json(503, {"error": {"message": "the server is still starting: try again in a moment"}})
+                if not router.services_snapshot():
+                    return self._json(404, {"error": {"message": "no model is loaded"}})
+                target = router.shown()
+            if target is None:
+                return self._json(404, {"error": {"message": "model not found"}})
+            try:
+                result = router.set_precision(target, mode)
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+            except (EngineStartError, EngineDied, EngineStuck, GpuBusy) as e:
+                return self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+            if result == "unsupported":
+                return self._json(501, {"error": {"message": "this engine does not support live precision changes"}})
+            if result == "busy":
+                msg = getattr(result, "reason", None) or "model is busy"
+                return self._json(409, {"error": {"type": "model_busy", "message": msg}})
+            shown = router.shown() if router.services_snapshot() else None
+            self._json(200, {
+                "status": "ok",
+                "model": target.model,
+                "mode": mode,
+                "purity": aggregate_purity(router, shown, router.swap_status()),
+            })
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""

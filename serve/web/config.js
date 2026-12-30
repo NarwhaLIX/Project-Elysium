@@ -114,7 +114,7 @@ if (typeof module !== "undefined") module.exports = { CFG_OLD, cfgPaint, cfgDiff
 const BTConfig = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p), $ = s => pane.querySelector(s);
   const phone = matchMedia("(max-width: 760px)");         // a phone reads and applies; typing JSON is for a keyboard
-  let host = null, pane = null, shown = false, timer = 0, reopen = false;     // reopen: the chat was shut to make room
+  let host = null, pane = null, shown = false, timer = 0, reopen = false, tab = "quick";     // reopen: the chat was shut to make room
   let file = null;          // the server's answer: { file, text, revision, why, keys, restart }
   let draft = "";           // the text Save writes
   let check = null;         // the last answer about the draft: { problems }
@@ -123,7 +123,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   let salty = null;         // { m, card, text }: the chat message whose change is drawn here
   let want = null;          // the card whose Apply was pressed; `seen`: cards that do not come up here by themselves
   const seen = new WeakSet();
-  let adding = null, carried = null;       // the card whose change goes on an unsaved edit, and the one that is in it: { m, rows, text }
+  let adding = null, carried = null, quickMerge = null;       // the card whose change goes on an unsaved edit, and the one that is in it: { m, rows, text }
   let from = null;          // the card the dialog was opened from: focus goes back there
   let asking = false, busy = false, lost = false, note = "", bad = false, checking = 0, fade = 0, done = new Set();
   let rows = [], past = [], ahead = [], lastTyped = 0, column = 0;
@@ -154,14 +154,15 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   // the edit on the file as it is now; where both changed the same lines the person picks. True when the draft took the change
   async function merge() {
-    const text = draft, card = adding, p = card && card.card.p;
-    const ask = () => post("merge", { base: file.text, text, picks, ...(p ? { target: p.target, ...BTChat.change(p) } : {}) });
+    const text = draft, card = adding, p = card && card.card.p, qm = quickMerge;
+    const extra = p ? { target: p.target, ...BTChat.change(p) } : qm ? { target: qm.target, changes: qm.changes } : {};
+    const ask = () => post("merge", { base: file.text, text, picks, ...extra });
     try {
       let got = await ask();
       if (over && picks.length && got.revision !== over.revision) { picks = []; got = await ask(); }
       if (text !== draft || !shown) return false;            // typed meanwhile: the check after it comes back here
-      moved = !got.base && !card;
-      if (got.wait) { adding = null; if (card) say(t("cfg.waits")); draw(); return false; }
+      moved = !got.base && !card && !qm;
+      if (got.wait) { adding = quickMerge = null; if (card) say(t("cfg.waits")); draw(); return false; }
       if (got.rows) {
         const first = !over || picks.length > over.picks;
         over = { ...got, picks: picks.length }; draw(); if (first) reveal(".cl.pick");
@@ -170,12 +171,12 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
       const lines = cfgAdded(cfgDiff(text, got.text)), at = place();
       file = { ...file, text: got.base, revision: got.revision };
       if (card && !picks.includes("mine")) carried = { m: card, rows: cfgDiff(text, got.text), text: got.text };
-      over = adding = null; picks = []; check = null; keep(text, at); draft = got.text;
+      over = adding = quickMerge = null; picks = []; check = null; keep(text, at); draft = got.text;
       say(!dirty() ? "" : t(card ? "cfg.suggests" : "cfg.merged"));
       mark(lines, false); if (at !== null) caret(got.text.startsWith(text.slice(0, at)) ? at : got.text.endsWith(text.slice(at)) ? got.text.length - text.length + at : Math.min(at, draft.length));
       later();
       return true;
-    } catch (e) { adding = null; say(e.message, true); draw(); return false; }
+    } catch (e) { adding = quickMerge = null; say(e.message, true); draw(); return false; }
   }
 
   /* ---- assistant proposals ---- */
@@ -284,7 +285,32 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   const row = n => { let k = 0; return rows.findIndex(r => r[0] !== "-" && ++k === n); };       // where line n of the draft is drawn
   const pick = side => { picks.push(side); merge(); };
-  const ACTIONS = { save, close: () => close(), mine: () => pick("mine"), theirs: () => pick("file"), go: b => jump(+b.dataset.n) };
+  const ACTIONS = { save, close: () => close(), mine: () => pick("mine"), theirs: () => pick("file"), go: b => jump(+b.dataset.n),
+                    tab: b => { tab = b.dataset.tab === "raw" ? "raw" : "quick"; draw(); } };
+
+  async function applyQuick(target, changes) {
+    if (!file || file.why !== "") throw new Error(t("cfg.readOnly"));
+    if (over || busy) { tab = "raw"; draw(); return { conflict: true }; }
+    if (dirty()) {
+      const got = await post("merge", { base: file.text, text: draft, picks: [], target, changes });
+      if (got.rows || got.wait || got.text === undefined) {
+        if (got.rows) { picks = []; quickMerge = { target, changes }; over = { ...got, picks: 0 }; }
+        else { quickMerge = null; say(t("cfg.waits")); }
+        tab = "raw"; draw(); if (got.rows) reveal(".cl.pick");
+        return { conflict: true };
+      }
+      await post("save", { text: got.text, revision: got.revision });
+      file = { ...file, text: got.text, revision: got.revision }; draft = got.text; check = null; past = []; ahead = [];
+      await read(true);
+      return { saved: true };
+    }
+    const chk = await post("check", { target, changes });
+    if (chk.problems && chk.problems.length) throw new Error(chk.problems[0].message || "invalid config");
+    await post("save", { text: chk.text, revision: chk.revision });
+    await read(true);
+    return { saved: true };
+  }
+  const quickCtx = () => ({ file, draft, dirty: dirty(), applyQuick });
 
   /* ---- the names of the keys, while one is typed ---- */
   let names = [], chosen = 0;
@@ -365,10 +391,11 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   const put = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
   function build() {
     host = document.createElement("div"); host.className = "scrim cfgm"; host.hidden = true;
-    host.innerHTML = `<section id="p-cfg" role="dialog" tabindex="-1"><div class="ceh"></div><div class="cec"><div class="cet"><pre class="cel" dir="ltr"></pre>`
+    host.innerHTML = `<section id="p-cfg" role="dialog" tabindex="-1"><div class="ceh"></div><div class="qcp" hidden></div><div class="cec"><div class="cet"><pre class="cel" dir="ltr"></pre>`
       + `<textarea dir="ltr" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>`
       + `<div class="cem pp" role="listbox" hidden></div></div></div><div class="cfo"><div class="cst" role="status"></div><div class="csv"></div></div></section>`;
     document.body.append(host); pane = host.firstElementChild;
+    if (typeof BTQuickConfig !== "undefined" && BTQuickConfig) BTQuickConfig.bind($(".qcp"), quickCtx);
     host.addEventListener("mousedown", e => { if (e.target === host) { e.preventDefault(); close(); } });
     host.addEventListener("keydown", e => { if (e.key !== "Escape") e.stopPropagation(); });     // the page's own keys rest
     // before the chat's own Escape: the dialog is on top of it
@@ -404,11 +431,22 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   function draw() {
     if (!pane || !shown) return;
-    const none = !file || file.why === "no-file", label = cfgEsc(t("cfg.close"));
+    const none = !file || file.why === "no-file", label = cfgEsc(t("cfg.close")), qcp = $(".qcp");
     const x = `<button type="button" class="ceb" data-a="close" title="${label}" aria-label="${label}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`;
-    pane.classList.toggle("none", none); pane.setAttribute("aria-label", t("cfg.title"));
-    if (none) { put($(".ceh"), `<p class="cew">${cfgEsc(file ? t("cfg.noFile") : note)}</p>${x}`); return; }
-    put($(".ceh"), `<span class="cef" title="${cfgEsc(file.file)}">${cfgEsc(file.file.split(/[/\\]/).pop())}</span>${x}`);
+    const tabs = `<div class="cfg-tabs" role="tablist"><button type="button" role="tab" data-a="tab" data-tab="quick" aria-selected="${tab === "quick"}">${cfgEsc(t("cfg.tabQuick"))}</button>`
+      + `<button type="button" role="tab" data-a="tab" data-tab="raw" aria-selected="${tab === "raw"}">${cfgEsc(t("cfg.tabRaw"))}</button></div>`;
+    pane.classList.toggle("none", none && tab === "raw");
+    pane.classList.toggle("quick-on", tab === "quick");
+    pane.setAttribute("aria-label", t("cfg.title"));
+    if (qcp) qcp.hidden = tab !== "quick";
+    if (tab === "quick") {
+      const name = !none && file.file ? `<span class="cef" title="${cfgEsc(file.file)}">${cfgEsc(file.file.split(/[/\\]/).pop())}</span>` : `<span class="grow"></span>`;
+      put($(".ceh"), `${tabs}${name}${x}`);
+      if (qcp && typeof BTQuickConfig !== "undefined" && BTQuickConfig) BTQuickConfig.render(qcp, quickCtx());
+      return;
+    }
+    if (none) { put($(".ceh"), `${tabs}<p class="cew">${cfgEsc(file ? t("cfg.noFile") : note)}</p>${x}`); return; }
+    put($(".ceh"), `${tabs}<span class="cef" title="${cfgEsc(file.file)}">${cfgEsc(file.file.split(/[/\\]/).pop())}</span>${x}`);
     const st = status(), more = st && st[2] !== undefined ? check.problems.length - 1 : 0, line = st && st[2] ? `<b>${cfgEsc(t("cfg.line", { n: st[2] }))}</b> ` : "";
     const words = st && `<svg class="chx ${st[0]}" viewBox="0 0 10 11" aria-hidden="true"><path d="M5 .3l4.5 2.6v5.2L5 10.7.5 8.1V2.9z"/></svg><span class="cwd" title="${cfgEsc(st[1])}">${line}<bdi>${cfgEsc(st[1])}</bdi></span>`
       + (more ? `<span class="cmo">${cfgEsc(t("cfg.more", { n: more }))}</span>` : "");
@@ -433,16 +471,18 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   const page = () => document.querySelectorAll("#top, main, .tail");
   // from the top bar, or with `m` from Apply on a card: its lines are shown, and on an unsaved edit its change is put on that
   function open(m) {
-    if (m && dirty()) { if (over || busy) return; adding = m; want = salty = null; seen.add(m); merge().then(() => reveal(".cl.pick, .cl.ad, .cl.rm")); return; }
-    if (!shown) from = m || null;
-    if (m) { want = m; seen.delete(m); if (!salty || salty.m !== m) salty = null; }
+    if (m && dirty()) { if (over || busy) return; tab = "raw"; adding = m; want = salty = null; seen.add(m); merge().then(() => reveal(".cl.pick, .cl.ad, .cl.rm")); return; }
+    if (!shown) { from = m || null; tab = m ? "raw" : "quick"; }
+    if (m) { tab = "raw"; want = m; seen.delete(m); if (!salty || salty.m !== m) salty = null; }
     else if (!shown) { want = null; salty = null; if (BTChat.card()) seen.add(BTChat.card()); }
-    if (shown) { cards().then(() => reveal(".cl.ad, .cl.rm")); return; }
+    if (shown) { draw(); cards().then(() => reveal(".cl.ad, .cl.rm")); return; }
     if (!pane) build();
-    reopen = innerWidth < 1100 && BTChat.isOpen();
+    const chatPage = document.body.classList.contains("chat-page");
+    reopen = !chatPage && innerWidth < 1100 && BTChat.isOpen();
     if (reopen) BTChat.toggle();
     shown = true; host.hidden = false;
     document.body.classList.add("cfg-on"); page().forEach(el => { el.inert = true; });
+    if (chatPage) { const ch = document.getElementById("chat"); if (ch) ch.inert = true; }
     draw(); pane.focus({ preventScroll: true });
     read().then(cards);
     timer = setInterval(async () => {                       // a slow look at the file finds edits made elsewhere
@@ -463,10 +503,13 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     }
     if (salty) seen.add(salty.m);
     if (dirty()) { draft = file.text; file.revision = null; }
-    moved = false; over = check = salty = want = adding = carried = null; picks = []; past = []; ahead = []; done = new Set(); say("");
+    moved = false; over = check = salty = want = adding = carried = quickMerge = null; picks = []; past = []; ahead = []; done = new Set(); say("");
+    if (typeof BTQuickConfig !== "undefined" && BTQuickConfig) BTQuickConfig.reset();
     clearInterval(timer); clearTimeout(checking);
     shown = false; host.hidden = true;
     document.body.classList.remove("cfg-on"); page().forEach(el => { el.inert = false; });
+    const ch = document.getElementById("chat");
+    if (ch) ch.inert = !(document.body.classList.contains("chat-page") || (typeof BTChat !== "undefined" && BTChat && BTChat.isOpen()));
     if (reopen) BTChat.toggle(); else if (from) BTChat.focus(from); else document.querySelector('#top [data-k="config"]')?.focus();
   }
   return { cards, open };

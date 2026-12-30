@@ -9,17 +9,43 @@ function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P
  const v=(x,y)=>{const xi=Math.floor(x),yi=Math.floor(y),fx=sm(x-xi),fy=sm(y-yi);
   return (g(xi,yi)*(1-fx)+g(xi+1,yi)*fx)*(1-fy)+(g(xi,yi+1)*(1-fx)+g(xi+1,yi+1)*fx)*fy};
  return(x,y)=>{let a=0,amp=.5,f=1;for(let o=0;o<5;o++){a+=amp*v(x*f,y*f);f*=2;amp*=.5}return a/.97}}
-const ramp=t=>{ // 0..1 : deep ember -> ember -> hot yellow
- const st=[[0,[184,64,26]],[.5,[242,102,43]],[1,[255,181,71]]];
+const ramp=t=>{ // 0..1 : deep violet -> prism blue -> electric cyan (Project Elysium mark.svg)
+ const st=[[0,[58,45,156]],[.5,[43,140,255]],[1,[63,228,255]]];
  for(let i=1;i<st.length;i++)if(t<=st[i][0]){const a=st[i-1],b=st[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((c,k)=>Math.round(c+(b[1][k]-c)*u))}
  return st[2][1]};
+function purityStampSpec(p){
+ const flags=(p&&Array.isArray(p.active_lossy_flags))?p.active_lossy_flags.filter(Boolean):[];
+ const tier=(p&&typeof p.purity==="string")?p.purity.trim().toLowerCase():"";
+ if(flags.length)return{text:"LOSSY: "+flags.join(", "),fg:"#FF7B89",bg:"rgba(244,63,94,.18)",stroke:"rgba(255,123,137,.65)"};
+ if(tier==="lossy")return{text:"LOSSY",fg:"#FF7B89",bg:"rgba(244,63,94,.18)",stroke:"rgba(255,123,137,.65)"};
+ if(tier==="certified"&&p.lossless_certified===true)return{text:"LOSSLESS \u00b7 OZAKI-S3",fg:"#2DD4BF",bg:"rgba(45,212,191,.14)",stroke:"rgba(45,212,191,.55)"};
+ if(tier==="lossy-kv")return{text:"LOSSY KV",fg:"#F5C36B",bg:"rgba(245,158,11,.16)",stroke:"rgba(245,195,107,.55)"};
+ if(tier==="unverified-upstream")return{text:"EXACT DEFAULTS \u00b7 UNVERIFIED ARCH",fg:"#CBD5E1",bg:"rgba(148,163,184,.14)",stroke:"rgba(148,163,184,.45)"};
+ return{text:"UNVERIFIED PURITY",fg:"#F5C36B",bg:"rgba(245,158,11,.16)",stroke:"rgba(245,195,107,.55)"};
+}
+function drawPurityStamp(x,L,y,p){
+ const s=purityStampSpec(p);
+ x.font='600 14px "Geist Mono"';
+ const tw=x.measureText(s.text).width,pw=Math.min(tw+24,1040),ph=28,r=6;
+ x.save();
+ x.beginPath();
+ x.moveTo(L+r,y);x.lineTo(L+pw-r,y);x.quadraticCurveTo(L+pw,y,L+pw,y+r);
+ x.lineTo(L+pw,y+ph-r);x.quadraticCurveTo(L+pw,y+ph,L+pw-r,y+ph);
+ x.lineTo(L+r,y+ph);x.quadraticCurveTo(L,y+ph,L,y+ph-r);
+ x.lineTo(L,y+r);x.quadraticCurveTo(L,y,L+r,y);x.closePath();
+ x.fillStyle=s.bg;x.fill();
+ x.strokeStyle=s.stroke;x.lineWidth=1.2;x.stroke();
+ x.fillStyle=s.fg;x.textBaseline="alphabetic";x.textAlign="left";
+ x.fillText(s.text,L+12,y+19);
+ x.restore();
+}
 const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3,0]],[[0,2]],[[0,1],[3,2]],[[0,1]],[[3,1]],[[2,1]],[[3,2]],null];
 /* The contour terrain, one copy for the Share card and the locked screen: a fresh noise field with an elongated ridge, contour lines
    (grey, then ember on the high ones) faded by opt.fade(x,y,hot) in 0..1, a base fill and a balanced grain. c is the canvas, W x H the
    layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
 function drawTerrain(c,W,H,dpr,opt){
  c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
- x.fillStyle="#090B0D";x.fillRect(0,0,W,H);
+ x.fillStyle="#080A0F";x.fillRect(0,0,W,H);
  // a new terrain each time: the noise and the ridge's place and angle
  const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),[c0,cs,y0,ys]=opt.ridge,cx=c0+cs*rr(),cy=y0+ys*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
  const nz=makeNoise(sd),CS=6,gw=Math.ceil(W/CS)+2,gh=Math.ceil(H/CS)+2,F=new Float32Array(gw*gh),asp=W/H/1.9;
@@ -47,9 +73,11 @@ function drawTerrain(c,W,H,dpr,opt){
    else{const g=Math.round(70+60*t);x.strokeStyle=`rgba(${g-8},${g+4},${g+16},${(.28+.35*t)*fade})`;x.lineWidth=1.1}
    x.stroke()}}
  // fine grain: each pixel black or white with equal chance, so it adds texture without lifting the base
- const gc=document.createElement("canvas");gc.width=W;gc.height=H;const gx=gc.getContext("2d"),im=gx.createImageData(W,H),r=mulberry(7);
- for(let i=0;i<W*H;i++){const v=r()<.5?0:255;im.data[i*4]=v;im.data[i*4+1]=v;im.data[i*4+2]=v;im.data[i*4+3]=9}
- gx.putImageData(im,0,0);x.drawImage(gc,0,0,W,H);
+ if(typeof document!=="undefined"){
+  const gc=document.createElement("canvas");gc.width=W;gc.height=H;const gx=gc.getContext("2d"),im=gx.createImageData(W,H),r=mulberry(7);
+  for(let i=0;i<W*H;i++){const v=r()<.5?0:255;im.data[i*4]=v;im.data[i*4+1]=v;im.data[i*4+2]=v;im.data[i*4+3]=9}
+  gx.putImageData(im,0,0);x.drawImage(gc,0,0,W,H);
+ }
 }
 const smooth=(a,b,t)=>{t=Math.min(1,Math.max(0,(t-a)/(b-a)));return t*t*(3-2*t)};
 // the Share card's terrain: the ridge kept in the right half, clear of the text; the grey lines fade toward the left
@@ -68,6 +96,7 @@ function drawBench(c,d){
  x.font='700 58px Geist';x.fillText("Project Elysium",L+84,115);
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
+ drawPurityStamp(x,L,248,d.purity||null);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
  const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill (16K)"]];
  rows.forEach(([id,label],i)=>{
@@ -90,6 +119,7 @@ function drawBest(c,d){
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
  x.font='700 58px Geist';x.fillText("Project Elysium",L+84,115);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
+ drawPurityStamp(x,L,236,d.purity||null);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
   const w=x.measureText(val).width;x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",sx+w+12,398)};
@@ -103,8 +133,9 @@ function drawBest(c,d){
 }
 
 const drawCard=(c,d)=>d.bench?drawBench(c,d):drawBest(c,d);
+if (typeof module !== "undefined") module.exports = { ramp, purityStampSpec, drawPurityStamp, drawBest, drawBench, drawCard };
 
-const BTShare = (function () {
+const BTShare = (typeof document === "undefined") ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const ICON = {
@@ -175,7 +206,7 @@ const BTShare = (function () {
     const markImg = await markImage().catch(() => null);
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
-    const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
+    const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, purity: d.purity || null, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
     const name = "elysium-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     const draw = () => {
       drawCard(canvas, card);

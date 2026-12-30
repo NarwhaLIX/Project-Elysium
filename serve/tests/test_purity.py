@@ -168,9 +168,54 @@ def test_handler_cap_and_topbar_badge_present():
     assert handler_lines <= 990, f"serve/handler.py exceeded 990 LOC cap: {handler_lines}"
     topbar = (root / "serve" / "web" / "topbar.js").read_text(encoding="utf-8")
     assert "purityBadge" in topbar and "explicitClean" in topbar and "purity-badge" in topbar
-    assert "M.engine.purity" in topbar and "UNVERIFIED PURITY" in topbar and "LOSSY KV" in topbar
+    assert "M.purity_summary" in topbar and "M.engine.purity" in topbar and "UNVERIFIED PURITY" in topbar and "LOSSY KV" in topbar
     css = (root / "serve" / "web" / "config.css").read_text(encoding="utf-8")
-    assert ".purity-badge.warn" in css and ".purity-badge.bad" in css
+    assert ".purity-badge.warn" in css and ".purity-badge.bad" in css and ".purity-badge.ok" in css and ".purity-badge.neutral" in css
+
+
+def test_metrics_and_starting_frame_stream_coresident_purity_summary():
+    from serve.router_status import RouterStatus
+    from serve.router_ux import RouterUx
+
+    class StubRouter(RouterUx, RouterStatus):
+        clock = staticmethod(lambda: 0.0)
+        pools = {}
+        queue = []
+        max_loaded = 2
+        registry = None
+        registering = False
+        def __init__(self, shown, others, swap=None):
+            self._shown = shown
+            self.services = [shown, *others]
+            self.active = list(self.services)
+            self._swap = swap
+            import threading
+            self.cv = threading.Condition()
+        def replicas_for(self, svc): return (svc,)
+        def loaded_models(self): return list(self.active)
+        def models(self): return []
+        def swap_status(self): return self._swap
+        def extra_fields(self): return {}
+        def build(self): return None
+
+    class _Svc:
+        def __init__(self, info, arch=None):
+            self.engine = SimpleNamespace(max_context=32768, info=info)
+            self.model = "test-model"
+            self.arch = arch
+            self.loading = False
+        def loaded(self): return True
+        def metrics(self, include_slots=False): return {"engine": {"model": "A"}, "live": {"state": "idle", "queued": 0, "queue": []}}
+
+    cert = _Svc({"lossy": "none", "purity": "certified"}, arch="qwen35moe")
+    lossy = _Svc({"lossy": "--lossy-fp4-prefill", "purity": "lossy"})
+    r = StubRouter(cert, [lossy])
+    m = r.metrics(cert)
+    assert m["purity_summary"] == {"purity": "lossy", "lossless_certified": False, "active_lossy_flags": ["--lossy-fp4-prefill"]}
+    assert m["engine"]["arch"] == "qwen35moe" and m["engine"]["precision_supported"] is True
+    r.services, r.registry = [], SimpleNamespace(done=True, status=lambda: {"checked": 0, "total": 0})
+    sf = r.starting_frame()
+    assert sf["purity_summary"] == {"purity": "unverified", "lossless_certified": False, "active_lossy_flags": []}
 
 
 def _parse_cmake_targets(root: Path):

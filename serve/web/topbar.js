@@ -82,15 +82,17 @@ const BTBar = (function () {
     cog: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 5.3L10.5 2.9L13.5 2.9L13.7 5.3L15.6 6.1L17.3 4.5L19.5 6.7L17.9 8.4L18.7 10.3L21.1 10.5L21.1 13.5L18.7 13.7L17.9 15.6L19.5 17.3L17.3 19.5L15.6 17.9L13.7 18.7L13.5 21.1L10.5 21.1L10.3 18.7L8.4 17.9L6.7 19.5L4.5 17.3L6.1 15.6L5.3 13.7L2.9 13.5L2.9 10.5L5.3 10.3L6.1 8.4L4.5 6.7L6.7 4.5L8.4 6.1z"/><circle cx="12" cy="12" r="2.9"/></svg>`,
     dots: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></g></svg>`,
     restart: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 13.4a7.8 7.8 0 1 1-1.9-6.7L20 9M20 4.2V9h-4.8"/></svg>`,
+    plug: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4"/></svg>`,
     down: `<svg class="ic dn" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`,
   };
 
-  let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
+  let top = null, page = "chat", M = null, locked = false, seen = false, lastName = "", last = "";
   let restart = 0;       // since when the config file on disk waits for a restart; 0: it does not
   let open = null, copied = false, copiedModel = null, copiedBuild = false, copyTimer = 0, modelCopyTimer = 0, buildCopyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null, discovered = [], discFetched = false, discLoading = false;
+  let precPending = null, precErr = "";
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
                        "api/models/load-discovered": [t("ui.loadingEllipsis"), t("ui.loadFailed")],
                        "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
@@ -115,6 +117,41 @@ const BTBar = (function () {
         p.ok = true; discFetched = false;
       })
       .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
+  }
+
+  function setPrecision(mode) {
+    if (precPending || typeof fetch !== "function") return;
+    const mdl = model();
+    if (!mdl) return;
+    precPending = mode; precErr = ""; render();
+    fetch("api/precision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
+      body: JSON.stringify({ model: mdl, mode }),
+    }).then(async r => {
+      if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
+      open = null;
+    }).catch(e => { precErr = e && e.message || String(e); })
+      .finally(() => { precPending = null; render(); });
+  }
+
+  function currentPuritySummary() {
+    if (!M) return null;
+    if (M.purity_summary && typeof M.purity_summary === "object") {
+      return {
+        purity: String(M.purity_summary.purity || "unverified").toLowerCase(),
+        lossless_certified: !!M.purity_summary.lossless_certified,
+        active_lossy_flags: Array.isArray(M.purity_summary.active_lossy_flags) ? M.purity_summary.active_lossy_flags.slice() : [],
+      };
+    }
+    if (!M.engine) return null;
+    const raw = M.engine.lossy;
+    const text = typeof raw === "string" ? raw.trim() : "";
+    const explicitClean = /^(none|0|false|off)$/i.test(text);
+    const flags = text ? text.split(/[,;\s]+/).map(s => s.trim()).filter(s => s && !/^(none|0|false|off)$/i.test(s)) : [];
+    const tier = typeof M.engine.purity === "string" ? M.engine.purity.trim().toLowerCase() : "";
+    const purity = flags.length ? "lossy" : !explicitClean ? "unverified" : (tier || "unverified");
+    return { purity, lossless_certified: explicitClean && flags.length === 0 && tier === "certified", active_lossy_flags: flags };
   }
 
   function control(path, id) {
@@ -219,7 +256,7 @@ const BTBar = (function () {
     if (!(dec && isNum(dec.tok_s)) && !(pre && isNum(pre.tok_s))) return null;
     const r = rig();
     return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
-             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: r.gpu, cpu: r.cpu, build: r.build };
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: r.gpu, cpu: r.cpu, build: r.build, purity: r.purity };
   }
   // ready: a model loaded and awake to run against; busy: a request reading, generating or waiting
   function rig() {
@@ -229,7 +266,7 @@ const BTBar = (function () {
     const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
     const m = M && (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     const busy = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
-    return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(M && M.build) };
+    return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(M && M.build), purity: currentPuritySummary() };
   }
 
   /* ---- markup ---- */
@@ -285,25 +322,43 @@ const BTBar = (function () {
     return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
+  function purityPop(v, ps) {
+    const eng = (M && M.engine) || {}, mdl = model(), supported = !!eng.precision_supported, diag = !!eng.diag_w4a16_prefill;
+    const flags = ps.active_lossy_flags || [], isFast = flags.includes("--lossy-fp4-prefill");
+    const reqBusy = v.busy || (mdl && rowBusy({ id: mdl }, v.live || {})) || !!precPending;
+    const dis = !mdl || !supported || reqBusy;
+    const why = !mdl ? t("chat.noModel") : diag ? t("quick.precDiagBlocked") : !supported ? t("quick.precUnsupported")
+      : reqBusy ? t("models.requestRunningOrQueued") : "";
+    const meta = `purity=${ps.purity} · certified=${ps.lossless_certified ? "true" : "false"}` + (flags.length ? ` · flags=${flags.join(", ")}` : "");
+    return pp(" pur r", `<div class="pur-h">${esc(t("quick.precision"))}</div><div class="pur-grid">`
+      + `<button type="button" class="pur-card${!isFast ? " on" : ""}" data-k="prec:lossless" data-act="prec" data-id="lossless"${dis ? " disabled" : ""}><b>${esc(t("purity.losslessPill"))}</b><span>${esc(t("purity.losslessDesc"))}</span></button>`
+      + `<button type="button" class="pur-card warn${isFast ? " on" : ""}" data-k="prec:fast" data-act="prec" data-id="fast"${dis ? " disabled" : ""}><b>${esc(t("purity.fastPill"))}</b><span>${esc(t("purity.fastDesc"))}</span></button>`
+      + `</div>${why ? `<div class="pur-meta">${esc(why)}</div>` : ""}${precErr ? `<div class="pur-err">${esc(precErr)}</div>` : ""}`
+      + `<div class="pur-meta">${esc(meta)}</div>`, t("quick.precision"), "dialog");
+  }
   function purityBadge(v) {
-    if (v.off || v.none || !M || !M.engine) return "";
-    const raw = M.engine.lossy;
-    const text = typeof raw === "string" ? raw.trim() : "";
-    const explicitClean = /^(none|0|false|off)$/i.test(text);
-    const flags = text ? text.split(/[,;\s]+/).map(s => s.trim()).filter(s => s && !/^(none|0|false|off)$/i.test(s)) : [];
-    const tier = typeof M.engine.purity === "string" ? M.engine.purity.trim().toLowerCase() : "";
-    if (explicitClean && flags.length === 0 && tier === "certified") return "";
-    const lossyKv = flags.length === 0 && tier === "lossy-kv";
-    const cls = flags.length ? "purity-badge bad" : "purity-badge warn";
-    const label = flags.length ? `LOSSY: ${flags.join(", ")}` : lossyKv ? "LOSSY KV" : "UNVERIFIED PURITY";
-    const tip = flags.length ? `Lossless purity disabled (active lossy flags: ${flags.join(", ")})`
-      : lossyKv ? "Lossless purity disabled (quantized KV cache active; INFO purity=lossy-kv)"
-      : tier === "unverified-upstream" ? "Lossless purity unverified (upstream model architecture; INFO purity=unverified-upstream)"
-      : "Lossless purity unverified (engine has not reported INFO purity=certified)";
-    return `<span class="${cls}" role="status" title="${esc(tip)}">${esc(label)}</span>`;
+    if (v.off || v.none || !M) return "";
+    const ps = currentPuritySummary();
+    if (!ps) return "";
+    const flags = ps.active_lossy_flags || [], tier = ps.purity;
+    let cls = "purity-badge warn", label = "UNVERIFIED PURITY", tip = t("purity.unverifiedTip");
+    if (flags.length) {
+      cls = "purity-badge bad";
+      label = flags.length === 1 && flags[0] === "--lossy-fp4-prefill" ? t("purity.fastPill") : `LOSSY: ${flags.join(", ")}`;
+      tip = `LOSSY: ${flags.join(", ")}`;
+    } else if (tier === "certified") {
+      cls = "purity-badge ok"; label = t("purity.losslessPill"); tip = t("purity.certifiedTip");
+    } else if (tier === "unverified-upstream") {
+      cls = "purity-badge neutral"; label = t("purity.upstreamPill"); tip = t("purity.upstreamTip");
+    } else if (tier === "lossy-kv") {
+      cls = "purity-badge warn"; label = "LOSSY KV"; tip = t("purity.lossyKvTip");
+    } else if (tier === "loading" || tier === "starting") {
+      cls = "purity-badge neutral"; label = t("ui.loading"); tip = t("ui.loading");
+    }
+    return `<div class="dd purity"${open === "purity" ? " data-open" : ""}><button type="button" class="${cls}" data-k="purity" data-dd="purity" role="status" aria-haspopup="dialog" aria-expanded="${open === "purity"}" title="${esc(tip)}">${esc(label)}${ICO.down}</button>${open === "purity" ? purityPop(v, ps) : ""}</div>`;
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Project Elysium</span></a>${verTag()}<span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return `<a class="brand" href="./" data-view="chat" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Project Elysium</span></a>${verTag()}<span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
@@ -319,10 +374,13 @@ const BTBar = (function () {
     const icon = (k, label, svg, attrs, cls = "") => `<button type="button" class="tb${cls}" data-k="${k}" ${attrs} title="${esc(label)}" aria-label="${esc(label)}">${svg}</button>`;
     const menu = (k, label, svg, pop) => `<div class="dd"${open === k ? " data-open" : ""}>${icon(k, label, svg, `data-dd="${k}" aria-haspopup="menu" aria-expanded="${open === k}"`)}${open === k ? pop(v) : ""}</div>`;
     const chatOpen = typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen();
-    return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Project Elysium</span></a>${verTag()}<span class="sep"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
-      + `<span class="grow"></span>${purityBadge(v)}<div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="sep"></span>`
-      + `<div class="tools">${icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`)}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
+    const connOpen = typeof BTConnect !== "undefined" && !!BTConnect && BTConnect.isOpen();
+    const connectBtn = `<button type="button" class="tb-connect${connOpen ? " on" : ""}" data-k="connect" data-act="connect" aria-haspopup="dialog" aria-expanded="${connOpen}">${ICO.plug}<span>${esc(t("topbar.connect"))}</span></button>`;
+    const chatBtn = page === "chat" ? "" : icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`);
+    return `<a class="brand" href="./" data-view="chat" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Project Elysium</span></a>${verTag()}<span class="sep"></span>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="chat"${cur("chat")}>${esc(t("topbar.chat"))}</a><a href="console" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<span class="grow"></span>${purityBadge(v)}<div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div>${connectBtn}<span class="sep"></span>`
+      + `<div class="tools">${chatBtn}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
       + (restart ? icon("restart", t("topbar.restart"), ICO.restart, 'data-act="config" aria-haspopup="dialog"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
       + `${icon("config", t("cfg.title"), ICO.cog, 'data-act="config" aria-haspopup="dialog"')}${menu("more", t("topbar.menu"), ICO.dots, morePop)}</div>`;
   }
@@ -374,10 +432,12 @@ const BTBar = (function () {
       const b = M && M.build;
       if (b && b.version) copyText(buildText(b)).then(ok => { if (!ok) return; copiedBuild = true; render(); clearTimeout(buildCopyTimer); buildCopyTimer = setTimeout(() => { copiedBuild = false; render(); }, 1500); });
     }
-    else if (a === "chat") { open = null; render(); BTChat.toggle(); }
-    else if (a === "config") { open = null; render(); BTConfig.open(); }
-    else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
-    else if (a === "bench") { open = null; render(); BTBench.open(rig); }
+    else if (a === "connect") { open = null; render(); if (typeof BTConnect !== "undefined" && BTConnect) BTConnect.toggle(); }
+    else if (a === "prec") { setPrecision(id); }
+    else if (a === "chat") { open = null; render(); if (typeof BTChat !== "undefined" && BTChat) BTChat.toggle(); }
+    else if (a === "config") { open = null; render(); if (typeof BTConfig !== "undefined" && BTConfig) BTConfig.open(); }
+    else if (a === "best") { const d = shareData(); if (d && typeof BTShare !== "undefined" && BTShare) { open = null; render(); BTShare.open(d); } }
+    else if (a === "bench") { open = null; render(); if (typeof BTBench !== "undefined" && BTBench) BTBench.open(rig); }
   }
   function onKey(e) {
     if (e.key === "Escape") { if (open) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }

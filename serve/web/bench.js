@@ -59,7 +59,21 @@ function benchTimings(resp, wallMs) {
 const benchRow = (id, T) => id === "prefill" ? { tps: T.promptTps, n: T.promptN, est: T.est }
   : { tps: T.tps, n: T.n, acc: T.spec ? T.spec.acc : null, len: T.spec ? T.spec.len : null, est: T.est };
 
-if (typeof module !== "undefined") module.exports = { BENCH_ORDER, BENCH_PROMPTS, BENCH_PARAMS, benchPayload, benchFiller, benchPrefillPayload, benchBody, benchSpec, benchTimings, benchRow };
+const PURITY_SEV = { lossy: 5, loading: 4, unverified: 3, "unverified-upstream": 2, "lossy-kv": 1, certified: 0 };
+function worstPurity(a, b) {
+  if (!a && !b) return null;
+  const norm = p => (p && typeof p === "object")
+    ? { purity: String(p.purity || "unverified").toLowerCase(), lossless_certified: !!p.lossless_certified,
+        active_lossy_flags: Array.isArray(p.active_lossy_flags) ? p.active_lossy_flags.filter(Boolean) : [] }
+    : { purity: "unverified", lossless_certified: false, active_lossy_flags: [] };
+  const x = norm(a), y = norm(b);
+  const flags = [...new Set([...x.active_lossy_flags, ...y.active_lossy_flags])].sort();
+  const sev = t => Object.prototype.hasOwnProperty.call(PURITY_SEV, t) ? PURITY_SEV[t] : 3;
+  const worst = flags.length ? "lossy" : (sev(x.purity) >= sev(y.purity) ? x.purity : y.purity);
+  return { purity: worst, lossless_certified: x.lossless_certified && y.lossless_certified && flags.length === 0 && worst === "certified", active_lossy_flags: flags };
+}
+
+if (typeof module !== "undefined") module.exports = { BENCH_ORDER, BENCH_PROMPTS, BENCH_PARAMS, benchPayload, benchFiller, benchPrefillPayload, benchBody, benchSpec, benchTimings, benchRow, worstPurity };
 
 const BTBench = (typeof document === "undefined") ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -139,6 +153,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     const rig = getRig();
     if (!rig.ready) return;
     if (rig.busy) { run = { active: false, rows: Object.fromEntries(BENCH_ORDER.map(i => [i, { state: "pending" }])), msg: { key: "bench.waitIdle" } }; draw(); return; }
+    const startPurity = rig.purity || null;
     const me = run = { active: true, ctl: new AbortController(), msg: "", rows: {} };
     const results = {};
     try {
@@ -157,14 +172,16 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
       draw(); return;
     }
     me.active = false;
-    const result = { model: rig.model, gpu: rig.gpu, cpu: rig.cpu, build: rig.build, rows: results, at: Date.now() };
+    const endRig = getRig();
+    const purity = worstPurity(startPurity, (endRig && endRig.purity) || null);
+    const result = { model: rig.model, gpu: rig.gpu, cpu: rig.cpu, build: rig.build, ...(purity ? { purity } : {}), rows: results, at: Date.now() };
     save(result);
     show(result);
   }
   function show(result) {
     clearInterval(tick); host && host.remove(); host = null;
     document.removeEventListener("keydown", onKey, true);
-    BTShare.open({ bench: result, model: result.model, gpu: result.gpu, cpu: result.cpu, build: result.build, again: () => open(getRig, true) });
+    BTShare.open({ bench: result, model: result.model, gpu: result.gpu, cpu: result.cpu, build: result.build, purity: result.purity || null, again: () => open(getRig, true) });
   }
   function open(rigFn, fresh) {
     close();

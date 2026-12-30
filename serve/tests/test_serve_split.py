@@ -143,6 +143,7 @@ class SplitListeners(unittest.TestCase):
     def test_the_api_port_answers_only_the_client_apis(self):
         self._start("k3y")
         self.assertEqual(_request(self.api_port, "/")[0], 404)                     # no page through the tunnel
+        self.assertEqual(_request(self.api_port, "/console")[0], 404)
         self.assertEqual(_request(self.api_port, "/api-monitor", "k3y")[0], 404)
         self.assertEqual(_request(self.api_port, "/api/monitor", "k3y")[0], 404)   # the key does not bring them back
         self.assertEqual(_request(self.api_port, "/api/state/stream", "k3y")[0], 404)
@@ -155,6 +156,7 @@ class SplitListeners(unittest.TestCase):
         self._start("k3y")
         status, body = _request(self.web_port, "/")
         self.assertEqual(status, 200)
+        self.assertEqual(_request(self.web_port, "/console")[0], 200)
         self.assertEqual(_request(self.web_port, "/api/monitor", "k3y")[0], 200)
         self.assertEqual(_request(self.web_port, "/status")[0], 401)
         self.assertEqual(_request(self.web_port, "/status", "k3y")[0], 200)
@@ -250,6 +252,7 @@ class SplitListeners(unittest.TestCase):
         self.assertIsNone(self.httpd.web)
         port = self.api_port
         self.assertEqual(_request(port, "/")[0], 200)
+        self.assertEqual(_request(port, "/console")[0], 200)
         self.assertEqual(_request(port, "/api-monitor")[0], 200)
         self.assertEqual(_request(port, "/status", "k3y")[0], 200)
         self.assertEqual(_request(port, "/v1/chat/completions", "k3y", "POST",

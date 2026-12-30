@@ -263,10 +263,16 @@ def _schemas() -> dict:
                        "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
-            "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
+            "status": {"type": "string"}, "service": {"type": "string"},
+            "model": {"type": ["string", "null"]}, "max_context": {"type": "integer"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
-            "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
+            "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]},
+            "purity": {"type": "string", "enum": ["certified", "lossy-kv", "unverified-upstream", "lossy",
+                                                  "loading", "starting", "unverified"]},
+            "lossless_certified": {"type": "boolean"},
+            "active_lossy_flags": {"type": "array", "items": {"type": "string"}},
+            "swap": {"type": ["object", "null"]}, "startup": {"type": ["object", "null"]}}},
     }
 
 

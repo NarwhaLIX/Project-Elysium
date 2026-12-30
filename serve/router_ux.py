@@ -3,8 +3,59 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 from serve.config import engine_flags_of, parse_settings
+from serve.flag_table import load as load_flag_table
+from serve.models import normalize_arch
+from serve.service_core import Outcome
+
+LOSSY_FP4_ARCHS = frozenset(load_flag_table()["engine"]["lossy-fp4-prefill"]["flag"]["models"])
+
+
+def _supports_precision(engine) -> bool:
+    sp = getattr(engine, "spawn", None)
+    return (isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list)) or callable(
+        getattr(engine, "set_precision_flag", None)
+    )
+
+
+def _has_diag_w4a16(engine) -> bool:
+    sp = getattr(engine, "spawn", None)
+    return isinstance(sp, tuple) and len(sp) >= 2 and "--diag-w4a16-prefill" in sp[1]
+
+
+def _snapshot_precision(engine, fast: bool):
+    sp = getattr(engine, "spawn", None)
+    if isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list):
+        return ("spawn", (sp[0], list(sp[1]), *sp[2:]))
+    if hasattr(engine, "lossy_fp4_prefill"):
+        return ("flag", bool(engine.lossy_fp4_prefill))
+    return ("flag", not fast)
+
+
+def _apply_precision_spawn(engine, fast: bool) -> None:
+    sp = getattr(engine, "spawn", None)
+    if isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list):
+        new_args = [a for a in sp[1] if a != "--lossy-fp4-prefill"] + (["--lossy-fp4-prefill"] if fast else [])
+        engine.spawn = (sp[0], new_args, *sp[2:])
+        return
+    engine.set_precision_flag(fast)
+
+
+def _restore_precision(engine, snap) -> None:
+    kind, val = snap
+    if kind == "spawn":
+        engine.spawn = val
+    else:
+        engine.set_precision_flag(val)
+
+
+def _clear_purity_info(engine) -> None:
+    info = getattr(engine, "info", None)
+    if isinstance(info, dict):
+        info.pop("lossy", None)
+        info.pop("purity", None)
 
 
 class RouterUx:
@@ -28,6 +79,8 @@ class RouterUx:
 
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered (starting or zero-arg idle picker)."""
+        ps = {"purity": "starting" if self.registering else "unverified", "lossless_certified": False,
+              "active_lossy_flags": []}
         if not self.services_snapshot() and self.registry is not None and self.registry.done:
             return {
                 "live": {"state": "unloaded"},
@@ -37,6 +90,7 @@ class RouterUx:
                 "slots": [],
                 "models": [],
                 "swap": None,
+                "purity_summary": ps,
                 "build": self.build(),
             }
         return {
@@ -47,9 +101,125 @@ class RouterUx:
             "slots": [],
             "models": self.models(),
             "swap": None,
+            "purity_summary": ps,
             "startup": self.registry.status(),
             "build": self.build(),
         }
+
+    def set_precision(self, svc, mode: str) -> str:
+        """Toggle --lossy-fp4-prefill ('lossless' | 'fast') safely across unloaded, parked, asleep, or loaded replicas."""
+        if mode not in ("lossless", "fast"):
+            raise ValueError('mode must be "lossless" or "fast"')
+        fast = mode == "fast"
+        arch = normalize_arch(getattr(svc, "arch", None))
+        if arch not in LOSSY_FP4_ARCHS:
+            raise ValueError(f"{svc.model}: --lossy-fp4-prefill is not supported on architecture {arch or 'unknown'}")
+        replicas = list(self.replicas_for(svc))
+        if fast and any(_has_diag_w4a16(r.engine) for r in replicas):
+            raise ValueError(f"{svc.model}: --lossy-fp4-prefill is mutually exclusive with --diag-w4a16-prefill")
+        if not replicas or not all(_supports_precision(r.engine) for r in replicas):
+            return "unsupported"
+        with self.cv:
+            if self.stopping or self.slept or self._sleep_control or self.paused:
+                return Outcome("busy", "server is paused, stopping, or GPU control is held")
+            if self.swap is not None or self._unloading is not None:
+                return Outcome("busy", "another model is swapping, unloading, or changing precision")
+            if self.busy[svc] > 0 or any(t.svc is svc for t in self.queue):
+                return Outcome("busy", "a request is running or queued for this model")
+            self._unloading = svc
+            self.swap = {"svc": svc, "from": svc.model, "victims": [svc], "phase": "precision", "since": time.time()}
+            self.cv.notify_all()
+        try:
+            # Step 1: evict parked replicas strictly under park_lock BEFORE acquiring any r.fifo.
+            if self.cache is not None:
+                with self.park_lock:
+                    self.prune()
+                    for r in replicas:
+                        if r in self.cache:
+                            self._evict(r, "precision change")
+            held_fifo: list = []
+            held_ctl: dict[int, object] = {}
+            try:
+                for r in replicas:
+                    if not r.fifo.acquire(blocking=False):
+                        return Outcome("busy", "a request is running or queued")
+                    held_fifo.append(r)
+                loaded_any = any(r.loaded() for r in replicas)
+                if loaded_any:
+                    for r in replicas:
+                        ctl = getattr(r.engine, "ctl", None) if getattr(r.engine, "batch", 0) else None
+                        if ctl is not None:
+                            if not ctl.acquire(blocking=False):
+                                return Outcome("busy", "a request is running or queued")
+                            held_ctl[id(r)] = ctl
+                for r in replicas:
+                    with r.status_lock:
+                        if r.live_reqs or r.status.get("busy") or r.status.get("queued"):
+                            return Outcome("busy", "a request is running or queued")
+                if not loaded_any:
+                    for r in replicas:
+                        _clear_purity_info(r.engine)
+                        _apply_precision_spawn(r.engine, fast)
+                    return "ok"
+                prev_spawns = [(r, _snapshot_precision(r.engine, fast)) for r in replicas]
+                sleeping = [r for r in replicas if r.loaded() and getattr(r.engine, "asleep", False) is True]
+                unloaded = [r for r in replicas if not r.loaded()]
+                awake = [r for r in replicas if r.loaded() and getattr(r.engine, "asleep", False) is not True]
+                respawned: list = []
+                drop_active = self.multi or svc in self.pools or getattr(self.shared, "dynamic_loader", None) is not None
+                try:
+                    for r in sleeping:
+                        r.engine.discard()
+                        _clear_purity_info(r.engine)
+                        _apply_precision_spawn(r.engine, fast)
+                    for r in unloaded:
+                        _clear_purity_info(r.engine)
+                        _apply_precision_spawn(r.engine, fast)
+                    for r in awake:
+                        _clear_purity_info(r.engine)
+                        r.engine.unload()
+                        ctl = held_ctl.pop(id(r), None)
+                        if ctl is not None:
+                            ctl.release()
+                        _clear_purity_info(r.engine)
+                        with r.status_lock:
+                            r.best = {}
+                        r.load_kind, r.loading = "weights", True
+                        _apply_precision_spawn(r.engine, fast)
+                    for r in awake:
+                        try:
+                            r.ensure_loaded()
+                        finally:
+                            r.loading = False
+                        respawned.append(r)
+                except Exception:
+                    for r in dict.fromkeys((*respawned, *(x for x in awake if x.loaded()))):
+                        try:
+                            r.engine.unload()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    for r, snap in prev_spawns:
+                        _clear_purity_info(r.engine)
+                        _restore_precision(r.engine, snap)
+                        r.loading = False
+                    if drop_active:
+                        with self.cv:
+                            self.active.pop(svc, None)
+                    raise
+                if not respawned and drop_active:
+                    with self.cv:
+                        self.active.pop(svc, None)
+                return "ok"
+            finally:
+                for ctl in reversed(list(held_ctl.values())):
+                    ctl.release()
+                for r in reversed(held_fifo):
+                    r.fifo.release()
+        finally:
+            with self.cv:
+                self.swap = None
+                self._unloading = None
+                self.cv.notify_all()
 
     def register_discovered(self, svc, replicas=()):
         """Thread-safely register a dynamically built discovered Service and attach telemetry."""

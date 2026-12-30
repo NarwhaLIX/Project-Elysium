@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import time
 
+from serve.flag_table import load as load_flag_table
+from serve.models import normalize_arch
+from serve.purity import aggregate_purity
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
 LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded")   # a pool shows its busiest replica
+LOSSY_FP4_ARCHS = frozenset(load_flag_table()["engine"]["lossy-fp4-prefill"]["flag"]["models"])
 
 
 class RouterStatus:
@@ -87,8 +91,23 @@ class RouterStatus:
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
-        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields(),
-                "build": self.build()}
+        swap = self.swap_status()
+        ps = aggregate_purity(self, svc, swap)
+        live_state = (m.get("live") or {}).get("state")
+        if live_state in ("loading", "unloaded") and ps["purity"] != "lossy":
+            ps = {**ps, "purity": "loading" if live_state == "loading" else "unverified", "lossless_certified": False}
+        arch = normalize_arch(getattr(svc, "arch", None))
+        diag_w4a16 = any(
+            isinstance(getattr(r.engine, "spawn", None), tuple) and len(r.engine.spawn) >= 2
+            and "--diag-w4a16-prefill" in r.engine.spawn[1]
+            for r in self.replicas_for(svc)
+        )
+        eng = dict(m.get("engine") or {})
+        eng["arch"] = arch
+        eng["diag_w4a16_prefill"] = diag_w4a16
+        eng["precision_supported"] = bool(arch in LOSSY_FP4_ARCHS and not diag_w4a16)
+        return {**m, "engine": eng, "models": self.models(), "swap": swap, "purity_summary": ps,
+                **startup, **self.extra_fields(), "build": self.build()}
 
     def _pool_slots(self, svc, reqs) -> list:
         """A pool's requests with their slots numbered across the pool, as its slot rows are."""

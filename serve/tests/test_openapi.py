@@ -118,6 +118,11 @@ class Spec(unittest.TestCase):
         self.assertEqual(s["paths"]["/health"]["get"]["security"], [])
         tok_ok = s["paths"]["/tokenize"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
         self.assertEqual(tok_ok["$ref"], "#/components/schemas/Tokens")
+        hp = schemas["Health"]["properties"]
+        self.assertEqual(hp["model"]["type"], ["string", "null"])
+        for field in ("service", "purity", "lossless_certified", "active_lossy_flags", "swap", "startup"):
+            self.assertIn(field, hp)
+        self.assertEqual(set(hp["purity"]["enum"]), {"certified", "lossy-kv", "unverified-upstream", "lossy", "loading", "starting", "unverified"})
 
 
 class OverHttp(unittest.TestCase):

@@ -368,6 +368,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
   let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
   let picking = false;    // the header's model menu is open
+  let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", lastEmptySig = "";
   // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
@@ -565,12 +566,49 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
+  function emptyHtml() {
+    const mdl = target(), M = BTBar.snapshot();
+    if (mdl) {
+      const ps = (M && M.purity_summary) || null, flags = ps && Array.isArray(ps.active_lossy_flags) ? ps.active_lossy_flags : [];
+      const [pCls, pText] = !ps ? ["", ""] : flags.length ? [" bad", `LOSSY: ${flags.join(", ")}`]
+        : ps.purity === "certified" ? ["", t("purity.losslessPill")]
+        : ps.purity === "unverified-upstream" ? [" neutral", t("purity.upstreamPill")]
+        : ps.purity === "lossy-kv" ? [" warn", "LOSSY KV"] : ["", ""];
+      return `<div class="nil" data-empty="loaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt="">`
+        + `<div class="nil-title">${chatEsc(mdl)}</div>${pText ? `<span class="nil-pur${pCls}">${chatEsc(pText)}</span>` : ""}`
+        + `<div class="nil-sub">${chatEsc(t("chat.empty"))}</div></div>`
+        + `<div class="nil-chips"><button type="button" class="nil-chip" data-qprompt="tool">${chatEsc(t("chat.quickTool"))}</button>`
+        + `<button type="button" class="nil-chip" data-qprompt="inspect">${chatEsc(t("chat.quickInspect"))}</button></div>`
+        + `<div class="nil-conn"><button type="button" class="btn q sm" data-conn="claude">${chatEsc(t("topbar.connect"))} Claude Code</button>`
+        + `<button type="button" class="btn q sm" data-conn="codex">${chatEsc(t("topbar.connect"))} Codex</button>`
+        + `<button type="button" class="btn q sm" data-conn="openai">API curl</button></div></div>`;
+    }
+    const cards = discModels.length ? `<div class="nil-cards">${discModels.map(d => {
+      const meta = [d.format === "safetensors" ? "Direct-HF" : d.format || "", d.size_gib ? `${d.size_gib} GiB` : "", d.fit || ""].filter(Boolean).join(" · ");
+      return `<div class="nil-card"><div class="nc-info"><span class="nc-name">${chatEsc(d.short_name || d.name)}</span>${meta ? `<span class="nc-meta">${chatEsc(meta)}</span>` : ""}</div>`
+        + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${discLoadingId ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("chat.loadAndChat"))}</button></div>`;
+    }).join("")}</div>` : `<div class="nil-sub">${chatEsc(t("chat.pickCardHint"))}</div>`;
+    return `<div class="nil" data-empty="unloaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt=""><div class="nil-title">${chatEsc(t("chat.noModel"))}</div></div>${cards}</div>`;
+  }
+  function fetchDiscovered() {
+    if (discDone || discBusy || target() || !(docked || S.open) || document.body.classList.contains("locked") || typeof fetch !== "function") return;
+    discBusy = true;
+    fetch("api/discovered", { cache: "no-store", headers: auth() }).then(r => (r && r.ok ? r.json() : null))
+      .then(j => { if (j && Array.isArray(j.models)) { discModels = j.models.filter(d => d.status === "ready"); discDone = true; if (!S.msgs.length) draw(false); } })
+      .catch(() => {}).finally(() => { discBusy = false; });
+  }
+  function loadDiscoveredModel(id) {
+    if (!id || discLoadingId || typeof fetch !== "function") return;
+    discLoadingId = id; draw(false);
+    fetch("api/models/load-discovered", { method: "POST", headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify({ id }) })
+      .then(r => { if (r && r.ok) discDone = false; }).catch(() => {}).finally(() => { discLoadingId = ""; draw(false); });
+  }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
-      patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
+      patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [emptyHtml()]);
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
       if (typeof BTConfig !== "undefined") BTConfig.cards();
@@ -694,7 +732,14 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
   function sync() {
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
-    if (root) header();
+    if (!root) return;
+    header();
+    if ((docked || S.open) && !S.msgs.length) {
+      const M = BTBar.snapshot(), ps = (M && M.purity_summary) || null;
+      const sig = `${target()}|${ps ? `${ps.purity}:${(ps.active_lossy_flags || []).join(",")}` : ""}|${discModels.length}`;
+      if (sig !== lastEmptySig) { lastEmptySig = sig; chrome(); draw(false); }
+      if (!target() && !document.body.classList.contains("locked")) fetchDiscovered();
+    }
   }
   function pickMenu(open) {
     picking = open; header();
@@ -773,10 +818,24 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
 
   function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
+  function setDocked(v) {
+    docked = !!v;
+    if (!root) { pendingDock = docked; return; }
+    document.body.classList.toggle("chat-page", docked);
+    root.classList.toggle("docked", docked);
+    root.inert = docked ? false : !S.open;
+    chrome(); draw(false);
+    if (docked && !document.body.classList.contains("locked")) { probeDocs(); if (!target()) fetchDiscovered(); }
+  }
+  function onUnlocked() {
+    discDone = false;
+    probeDocs();
+    if (!target()) fetchDiscovered();
+  }
   function setOpen(v) {
-    S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = !S.open; save();
+    S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = docked ? false : !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
-    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
+    if (S.open) { probeDocs(); chrome(); draw(); if (!target()) fetchDiscovered(); setTimeout(() => ta.focus(), 0); }
   }
   function newChat() { ctl?.abort(); S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
@@ -812,6 +871,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
       else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card && m.card.state === "open") BTConfig.open(m); }
+      else if (b.dataset.qprompt) {
+        if (!streaming && target()) {
+          if (b.dataset.qprompt === "inspect" && !docsErr && !S.ctx) { S.ctx = true; save(); chrome(); }
+          ta.value = t(b.dataset.qprompt === "inspect" ? "chat.quickInspect" : "chat.quickTool");
+          S.draft = ta.value; resize(); send();
+        }
+      }
+      else if (b.dataset.conn) { if (typeof BTConnect !== "undefined" && BTConnect) BTConnect.open(b.dataset.conn); }
+      else if (b.dataset.dload) { loadDiscoveredModel(b.dataset.dload); }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
         const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon
@@ -825,14 +893,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
         return;
       }
-      if (e.key !== "Escape" || !S.open) return;
+      if (e.key !== "Escape" || (!S.open && !docked)) return;
       if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
-      setOpen(false);
+      if (!docked && S.open) setOpen(false);
     });
     // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
     document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
     resize();
     probeDocs();
+    if (pendingDock) { pendingDock = false; setDocked(true); }
   }
   // a language switch: the drawer's words (data-i18n) were re-applied by BTI18N; the controls and the turns redraw from the state
   // held here, so the draft, the messages, the scroll and a reply still streaming stay as they are
@@ -841,7 +910,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard, applied,
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, setDocked, onUnlocked, state: () => S, sync, auth, change, apply: applyCard, applied,
     focus: m => log.querySelector(`[data-cf="${S.msgs.indexOf(m)}"]`)?.focus({ preventScroll: true }),
     card: () => [...S.msgs].reverse().find(m => m.card && m.card.state !== "saved" && m.card.p.paste !== "no-file") || null };
 })();
+if (typeof document !== "undefined" && BTChat) {
+  (globalThis.BTViews ??= {}).chat = { start() { BTChat.setDocked(true); }, stop() { BTChat.setDocked(false); }, unlocked() { BTChat.onUnlocked(); } };
+}

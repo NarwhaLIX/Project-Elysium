@@ -114,6 +114,12 @@ class Dialect:
         raise NotImplementedError
 
 
+_ARCH_ALIASES = {"hy_v4_flash": "hy4flash", "glm5-next": "glm5next"}
+
+
+def normalize_arch(arch: str | None) -> str | None:
+    """Canonicalize GGUF/pack architecture aliases to data/flags.toml model names."""
+    return _ARCH_ALIASES.get(arch, arch) if isinstance(arch, str) else arch
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
     and Qwen3.5's are both architecture qwen4exp: the pack's chat `protocol` (its metadata, CHAT_PROTOCOL_KEY)

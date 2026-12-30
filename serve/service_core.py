@@ -194,6 +194,7 @@ class ServiceCore:
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
+    arch: str | None = None                             # the model pack's architecture (from cfg["arch"])
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
     _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
