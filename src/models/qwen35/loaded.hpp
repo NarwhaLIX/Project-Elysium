@@ -103,6 +103,7 @@ private:
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     int experts_type_ = kernels::moe::kTypeNvfp4;
     core::ModelFile st_file_;            // opened when loading directly from raw HF .safetensors
+    std::shared_ptr<core::ShardFdCache> st_fd_cache_;
     std::unique_ptr<core::SafetensorsExpertSource> st_exp_;
     std::shared_ptr<core::ExpertTier> tier_;
     int pack_fd_ = -1;

@@ -197,6 +197,13 @@ void test_snapshot(const std::string& label, const std::string& path, size_t exp
         basalt::models::qwen35::plan_memory(ask, plan);
         check(plan.reason.empty() && plan.cards.size() == 1 && plan.cards[0].weights > 0,
               (label + ": --gpu-plan dry-run on raw HF safetensors dir (0 B CUDA alloc)").c_str());
+        if (label == "cado35") {
+            size_t n_t45 = 0, n_t47 = 0;
+            for (const auto& [nm, mt] : st.mapped_tensors()) {
+                if (mt.ggml_type == 45) ++n_t45; else if (mt.ggml_type == 47) ++n_t47;
+            }
+            check(n_t45 == 250 && n_t47 == 0, "cado35: all 250 NVFP4 dense tensors map to Type-45 NVFP4_PLANES (0 Type-47)");
+        }
         (void) geo;
     }
 #endif

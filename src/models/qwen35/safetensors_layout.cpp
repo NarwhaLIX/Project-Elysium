@@ -16,7 +16,7 @@ namespace basalt::models::qwen35 {
 namespace {
 
 using namespace basalt::core;
-constexpr uint32_t kGgmlF32 = 0, kGgmlBf16 = 30, kGgmlF8 = 44, kGgmlNvfp4Split = 47;
+constexpr uint32_t kGgmlF32 = 0, kGgmlBf16 = 30, kGgmlF8 = 44, kGgmlNvfp4Planes = 45, kGgmlNvfp4Split = 47;
 
 int ji(const Json& o, const char* k, int d = 0) { const Json* v = o.get(k); return v && v->is_number() ? (int) v->i64() : d; }
 float jf(const Json& o, const char* k, float d = 0.0f) { const Json* v = o.get(k); return v && v->is_number() ? (float) v->num() : d; }
@@ -107,7 +107,9 @@ void map_projection(const SafetensorsDir& dir, std::map<std::string, MappedTenso
     const bool is_fp8 = (rw->dtype == StDtype::F8_E4M3) || (dir.metadata_only() && !is_nvfp4 && (rsc || rsc_inv));
     if (is_nvfp4) {
         if (rw->shape.size() == 2) cols = rw->shape[1] * 2;
-        m.ggml_type = kGgmlNvfp4Split; m.hf_scale = sc_key; m.hf_scale_2 = rsc2 ? sc2_key : gs_key;
+        const bool fits_planes = rows > 0 && cols > 0 && (rows % 128ull) == 0 && (cols % 256ull) == 0;
+        m.ggml_type = fits_planes ? kGgmlNvfp4Planes : kGgmlNvfp4Split;
+        m.hf_scale = sc_key; m.hf_scale_2 = rsc2 ? sc2_key : gs_key;
         m.scale_2_reciprocal = (!rsc2 && rgs != nullptr); m.gguf_shape = {cols, rows};
         out[m.gguf_name] = m;
         out[gguf_base + ".scale"] = {gguf_base + ".scale", m.hf_scale_2, "", "", m.scale_2_reciprocal, kGgmlF32, {1}, StTransform::Identity, true, false};

@@ -198,6 +198,8 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
 }
 
 bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
+    struct PlanReset { core::LoadPlan &a, &b; std::shared_ptr<core::ShardFdCache>& c; ~PlanReset() { a = {}; b = {}; c.reset(); } }
+        plan_reset{plan_, stage_plan_, st_fd_cache_};
     const std::string& path = req.paths.front();
     if (core::is_safetensors_path(path) && (!st_file_.open(path, err) || !st_file_.register_gguf_view(err))) return false;
     if (req.vision && st_file_.source_kind() == core::ModelSourceKind::Safetensors) {
@@ -245,8 +247,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         err = "qwen35moe: one card and the pack's MTP drafter only";
         return false;
     }
-    plan_file_ = plan_.file(path);
-    if (moe_ && st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
+    const bool is_st = st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors() != nullptr;
+    if (is_st) { plan_file_ = stage_file_ = -1; st_fd_cache_ = std::make_shared<core::ShardFdCache>(st_file_.safetensors()->shard_paths()); }
+    else plan_file_ = plan_.file(path);
+    if (moe_ && is_st) {
         st_exp_ = std::make_unique<core::SafetensorsExpertSource>();
         if (!st_exp_->open(*st_file_.safetensors(), err)) return false;
         for (int l = 0; l < g.n_layers; ++l)
@@ -300,17 +304,26 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
-    if (st_file_.source_kind() == core::ModelSourceKind::Safetensors) {
-        const auto* st = st_file_.safetensors(); void* dh = embd.host; void* dd = embd_dev_; int did = embd.device;
-        plan_.after_reads([st, dh, dd, did](std::string& e) -> bool {
-            std::vector<uint8_t> raw; if (!st->read_tensor_bytes("token_embd.weight", raw, e)) return false;
-            if (dh) { std::memcpy(dh, raw.data(), raw.size()); return true; }
-            const core::OnDevice on(did); return cudaMemcpy(dd, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess || ((e = "token_embd upload failed"), false);
-        });
+    if (is_st) {
+        const auto* st = st_file_.safetensors(); const auto* mt = st->find_mapped("token_embd.weight");
+        int sidx = -1; uint64_t soff = 0;
+        if (mt && st->direct_shard_slice(*mt, embd_bytes, sidx, soff)) {
+            embd_it.file = plan_.file(st->shard_paths()[(size_t) sidx]); embd_it.off = soff; embd_it.bytes = embd_bytes;
+            plan_.add(embd_it);
+        } else {
+            void* dh = embd.host; void* dd = embd_dev_; int did = embd.device; auto cache = st_fd_cache_;
+            plan_.after_reads([st, mt, dh, dd, did, embd_bytes, cache](std::string& e) -> bool {
+                std::vector<uint8_t> raw;
+                if (!(mt ? st->read_mapped_tensor(*mt, raw, e, cache.get()) : st->read_tensor_bytes("token_embd.weight", raw, e))) return false;
+                if (raw.size() != embd_bytes) { e = "token_embd size mismatch"; return false; }
+                if (dh) { std::memcpy(dh, raw.data(), raw.size()); return true; }
+                const core::OnDevice on(did); return cudaMemcpy(dd, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess || ((e = "token_embd upload failed"), false);
+            });
+        }
     } else plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
     if (!moe_ && req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
-    stage_file_ = stage_plan_.file(path);
+    if (!is_st) stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
     const bool many = bounds_.size() > 2;
     {   // each card's weights in one block
@@ -460,6 +473,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (stage_.device >= 0 && !plan_stage_memory(stage_w, err)) return false;
     reads.append(plan_);
     if (stage_.device >= 0) reads.append(stage_plan_);
+    if (st_fd_cache_) { auto c = st_fd_cache_; reads.after_reads([c](std::string&) { c->close(); return true; }); }
     return true;
 }
 
@@ -860,19 +874,25 @@ void* Loaded::upload(const GgufFile& gg, const TensorInfo& t, std::string& err) 
 void Loaded::queue(const GgufFile& gg, const TensorInfo& t, void* dst) {
     int dev = 0;
     cudaGetDevice(&dev);
+    const uint64_t want = tensor_payload_bytes(t);
+    core::LoadItem it;
+    it.bytes = want; it.dev = dst; it.device = dev;
     if (st_file_.source_kind() == core::ModelSourceKind::Safetensors && st_file_.safetensors()) {
-        const auto* st = st_file_.safetensors(); const std::string name = t.name;
-        queue_to_->after_reads([st, name, dst, dev](std::string& e) -> bool {
-            std::vector<uint8_t> raw; if (!st->read_tensor_bytes(name, raw, e)) return false;
+        const auto* st = st_file_.safetensors(); const auto* mt = st->find_mapped(t.name);
+        int sidx = -1; uint64_t soff = 0;
+        if (mt && st->direct_shard_slice(*mt, want, sidx, soff)) {
+            it.file = queue_to_->file(st->shard_paths()[(size_t) sidx]); it.off = soff; queue_to_->add(it); return;
+        }
+        const std::string name = t.name; auto cache = st_fd_cache_;
+        queue_to_->after_reads([st, mt, name, dst, dev, want, cache](std::string& e) -> bool {
+            std::vector<uint8_t> raw;
+            if (!(mt ? st->read_mapped_tensor(*mt, raw, e, cache.get()) : st->read_tensor_bytes(name, raw, e))) return false;
+            if (raw.size() != want) { e = "safetensors: byte size mismatch for " + name; return false; }
             const core::OnDevice on(dev); return raw.empty() || cudaMemcpy(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess || ((e = "safetensors upload failed for " + name), false);
         }); return;
     }
-    core::LoadItem it;
     it.file = queue_to_ == &plan_ ? plan_file_ : stage_file_;
     it.off = gg.data_start() + t.offset;
-    it.bytes = tensor_payload_bytes(t);
-    it.dev = dst;
-    it.device = dev;
     queue_to_->add(it);
 }
 

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -119,7 +120,7 @@ struct MappedTensor {
     std::string hf_scale;
     std::string hf_scale_2;
     bool scale_2_reciprocal = false;   ///< true for compressed-tensors weight_global_scale (ws2 = 1/g)
-    uint32_t ggml_type = 0;            ///< F32=0, BF16=30, F8_E4M3=44, NVFP4_SPLIT=47
+    uint32_t ggml_type = 0;            ///< F32=0, BF16=30, F8_E4M3=44, NVFP4_PLANES=45, NVFP4_SPLIT=47
     std::vector<uint64_t> gguf_shape;  ///< fastest dimension first
     StTransform transform = StTransform::Identity;
     bool is_scale_tensor = false;      ///< synthetic F32 `.scale` sidecar tensor
@@ -155,6 +156,23 @@ void permute_gdn_cols(const uint8_t* in, uint8_t* out, int64_t rows, size_t row_
 
 /// Returns true when `path` is a Hugging Face safetensors directory or `.safetensors` file.
 bool is_safetensors_path(const std::string& path);
+
+/// RAII cache of lazily opened read-only shard file descriptors (owns shard paths by value).
+class ShardFdCache {
+public:
+    explicit ShardFdCache(std::vector<std::string> shard_paths);
+    ~ShardFdCache();
+    ShardFdCache(const ShardFdCache&) = delete;
+    ShardFdCache& operator=(const ShardFdCache&) = delete;
+    bool pread(int shard_idx, void* dst, uint64_t bytes, uint64_t offset, std::string& err);
+    void close();
+    size_t open_count() const;
+
+private:
+    mutable std::mutex mu_;
+    std::vector<std::string> shard_paths_;
+    std::vector<int> fds_;
+};
 
 class SafetensorsDir {
 public:
@@ -193,13 +211,18 @@ public:
     const std::map<std::string, MappedTensor>& mapped_tensors() const { return mapped_tensors_; }
 
     /// Raw bytes of a single HF tensor (reads only that tensor's byte range from its shard).
-    bool read_raw_bytes(const std::string& hf_name, std::vector<uint8_t>& out, std::string& err) const;
+    bool read_raw_bytes(const std::string& hf_name, std::vector<uint8_t>& out, std::string& err,
+                        ShardFdCache* fd_cache = nullptr) const;
 
     /// Read a scalar FP32 (or BF16/F16) value from a raw HF tensor (e.g. `weight_scale_2` / `weight_global_scale`).
     bool read_raw_scalar_f32(const std::string& hf_name, float& out, std::string& err) const;
 
     /// Generic reader for a MappedTensor entry applying exact float/FP8/NVFP4/GDN host transforms.
-    bool read_mapped_tensor(const MappedTensor& mt, std::vector<uint8_t>& out, std::string& err) const;
+    bool read_mapped_tensor(const MappedTensor& mt, std::vector<uint8_t>& out, std::string& err,
+                            ShardFdCache* fd_cache = nullptr) const;
+
+    /// Returns true with shard index and byte offset when `mt` can be streamed verbatim from disk via LoadItem.
+    bool direct_shard_slice(const MappedTensor& mt, uint64_t want_bytes, int& shard_idx, uint64_t& data_offset) const;
 
     /// Read a canonical-named tensor via the matched layout provider.
     bool read_tensor_bytes(const std::string& gguf_name, std::vector<uint8_t>& out, std::string& err) const;

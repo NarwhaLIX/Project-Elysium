@@ -18,7 +18,7 @@ namespace basalt::core {
 namespace fs = std::filesystem;
 
 namespace {
-constexpr uint32_t kGgmlF32 = 0, kGgmlBf16 = 30, kGgmlF8 = 44, kGgmlNvfp4Split = 47;
+constexpr uint32_t kGgmlF32 = 0, kGgmlBf16 = 30, kGgmlF8 = 44, kGgmlNvfp4Planes = 45, kGgmlNvfp4Split = 47;
 fs::path utf8_path(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
 std::string path_utf8(const fs::path& p) { const auto u = p.u8string(); return std::string(reinterpret_cast<const char*>(u.data()), u.size()); }
 std::string to_upper(std::string s) { for (char& c : s) c = (char) std::toupper((unsigned char) c); return s; }
@@ -171,6 +171,21 @@ bool scan_st_header(const char* p, const char* e, int shard_idx, uint64_t data_b
     }
 }
 
+bool tile_nvfp4_scales_in_reader(const uint8_t* raw_scales, int64_t rows, int64_t cols, uint8_t* tiled_out, std::string& err) {
+    if (rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 64) != 0) { err = "safetensors: NVFP4_PLANES requires rows % 128 == 0 and cols % 64 == 0"; return false; }
+    const int64_t groups = cols / 16, k_blocks = cols / 64;
+    for (int64_t r = 0; r < rows; ++r) {
+        const size_t src_row = (size_t) r * (size_t) groups;
+        const int64_t rb = (r / 128) * k_blocks, r_off = (r & 31) * 16 + ((r & 127) >> 5) * 4;
+        for (int64_t g = 0; g < groups; ++g) {
+            const uint8_t u = raw_scales[src_row + (size_t) g];
+            if ((u & 0x80u) != 0 || u == 0x7Fu) { err = "safetensors: invalid UE4M3 NVFP4 scale byte (sign bit or NaN)"; return false; }
+            tiled_out[(size_t) ((rb + (g / 4)) * 512 + r_off + (g & 3))] = u;
+        }
+    }
+    return true;
+}
+
 struct ProviderRegistry { std::mutex mu; std::vector<std::unique_ptr<SafetensorsLayoutProvider>> items; };
 ProviderRegistry& provider_registry() { static ProviderRegistry reg; return reg; }
 }  // namespace
@@ -250,6 +265,31 @@ bool is_safetensors_path(const std::string& path) {
         fs::exists(p / "tensors" / "model.safetensors.index.json", ec)) return true;
     for (const auto& entry : fs::directory_iterator(p, ec)) if (entry.path().extension() == ".safetensors") return true;
     return false;
+}
+
+ShardFdCache::ShardFdCache(std::vector<std::string> shard_paths)
+    : shard_paths_(std::move(shard_paths)), fds_(shard_paths_.size(), -1) {}
+ShardFdCache::~ShardFdCache() { close(); }
+void ShardFdCache::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int& fd : fds_) if (fd >= 0) { platform::close_fd(fd); fd = -1; }
+}
+size_t ShardFdCache::open_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0; for (int fd : fds_) if (fd >= 0) ++n;
+    return n;
+}
+bool ShardFdCache::pread(int shard_idx, void* dst, uint64_t bytes, uint64_t offset, std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (shard_idx < 0 || (size_t) shard_idx >= shard_paths_.size()) { err = "safetensors: shard index out of range"; return false; }
+    if (bytes == 0) return true;
+    int& fd = fds_[(size_t) shard_idx];
+    if (fd < 0) {
+        fd = platform::open_fd_utf8(shard_paths_[(size_t) shard_idx]);
+        if (fd < 0) { err = "cannot open shard " + shard_paths_[(size_t) shard_idx]; return false; }
+    }
+    if (!platform::pread_all(fd, dst, bytes, offset)) { err = "short read from shard " + shard_paths_[(size_t) shard_idx]; return false; }
+    return true;
 }
 
 bool SafetensorsDir::open(const std::string& path, std::string& err) {
@@ -365,16 +405,30 @@ bool SafetensorsDir::scan_shards(std::string& err) {
 const ShardTensor* SafetensorsDir::find_raw(std::string_view hf_name) const { return raw_tensors_.find(hf_name); }
 const MappedTensor* SafetensorsDir::find_mapped(const std::string& gguf_name) const { const auto it = mapped_tensors_.find(gguf_name); return it == mapped_tensors_.end() ? nullptr : &it->second; }
 
-bool SafetensorsDir::read_raw_bytes(const std::string& hf_name, std::vector<uint8_t>& out, std::string& err) const {
+bool SafetensorsDir::read_raw_bytes(const std::string& hf_name, std::vector<uint8_t>& out, std::string& err,
+                                    ShardFdCache* fd_cache) const {
     const ShardTensor* st = find_raw(hf_name);
     if (!st || st->shard_idx < 0 || (size_t) st->shard_idx >= shard_paths_.size()) { err = "safetensors: '" + hf_name + "' unavailable"; return false; }
     out.resize((size_t) st->nbytes); if (st->nbytes == 0) return true;
+    if (fd_cache) return fd_cache->pread(st->shard_idx, out.data(), st->nbytes, st->data_offset, err);
     const int fd = platform::open_fd_utf8(shard_paths_[(size_t) st->shard_idx]);
     if (fd < 0) { err = "cannot open shard " + shard_paths_[(size_t) st->shard_idx]; return false; }
     const bool ok = platform::pread_all(fd, out.data(), st->nbytes, st->data_offset);
     platform::close_fd(fd);
     if (!ok) err = "short read for tensor '" + hf_name + "'";
     return ok;
+}
+bool SafetensorsDir::direct_shard_slice(const MappedTensor& mt, uint64_t want_bytes, int& shard_idx, uint64_t& data_offset) const {
+    if (want_bytes == 0 || mt.is_scale_tensor || mt.unpack_fp8_to_bf16 || mt.transform != StTransform::Identity) return false;
+    if (mt.ggml_type != kGgmlBf16 && mt.ggml_type != kGgmlF32 && mt.ggml_type != kGgmlF8) return false;
+    const ShardTensor* raw = find_raw(mt.hf_weight);
+    if (!raw || raw->shard_idx < 0 || (size_t) raw->shard_idx >= shard_paths_.size() || raw->nbytes != want_bytes) return false;
+    const bool dtype_ok = (mt.ggml_type == kGgmlBf16 && raw->dtype == StDtype::BF16) ||
+                          (mt.ggml_type == kGgmlF32 && raw->dtype == StDtype::F32) ||
+                          (mt.ggml_type == kGgmlF8 && raw->dtype == StDtype::F8_E4M3);
+    if (!dtype_ok) return false;
+    shard_idx = raw->shard_idx; data_offset = raw->data_offset;
+    return true;
 }
 bool SafetensorsDir::read_raw_scalar_f32(const std::string& hf_name, float& out, std::string& err) const {
     const ShardTensor* st = find_raw(hf_name);
@@ -385,7 +439,8 @@ bool SafetensorsDir::read_raw_scalar_f32(const std::string& hf_name, float& out,
     return read_raw_bytes(hf_name, raw, err) && checked_convert_raw_to_f32(raw, st->dtype, 1, &out, hf_name, err);
 }
 
-bool SafetensorsDir::read_mapped_tensor(const MappedTensor& mt, std::vector<uint8_t>& out, std::string& err) const {
+bool SafetensorsDir::read_mapped_tensor(const MappedTensor& mt, std::vector<uint8_t>& out, std::string& err,
+                                        ShardFdCache* fd_cache) const {
     const std::string& gguf_name = mt.gguf_name;
     if (mt.is_scale_tensor) {
         const ShardTensor* st = find_raw(mt.hf_weight);
@@ -394,7 +449,7 @@ bool SafetensorsDir::read_mapped_tensor(const MappedTensor& mt, std::vector<uint
         if (n == 0 || n > (uint64_t) (std::numeric_limits<size_t>::max() / 4) || db == 0 || n > std::numeric_limits<uint64_t>::max() / (uint64_t) db || st->nbytes != n * (uint64_t) db) {
             err = "safetensors: invalid scale tensor '" + gguf_name + "'"; return false;
         }
-        std::vector<uint8_t> raw; if (!read_raw_bytes(mt.hf_weight, raw, err)) return false;
+        std::vector<uint8_t> raw; if (!read_raw_bytes(mt.hf_weight, raw, err, fd_cache)) return false;
         out.resize((size_t) n * 4); float* dst = reinterpret_cast<float*>(out.data());
         if (!checked_convert_raw_to_f32(raw, st->dtype, n, dst, gguf_name, err)) return false;
         if (mt.scale_2_reciprocal) for (uint64_t i = 0; i < n; ++i) dst[i] = dst[i] != 0.0f ? (float) (1.0 / (double) dst[i]) : 0.0f;
@@ -410,19 +465,39 @@ bool SafetensorsDir::read_mapped_tensor(const MappedTensor& mt, std::vector<uint
         else if (mt.transform == StTransform::GdnVCols) permute_gdn_cols(buf.data(), tmp.data(), rows, row_bytes, head_col_bytes, gdn_v_heads_, gdn_k_heads_);
         buf.swap(tmp);
     };
-    if (mt.ggml_type == kGgmlNvfp4Split) {
+    if (mt.ggml_type == kGgmlNvfp4Split || mt.ggml_type == kGgmlNvfp4Planes) {
+        if (mt.gguf_shape.size() != 2) { err = "safetensors: invalid NVFP4 shape for '" + gguf_name + "'"; return false; }
+        const uint64_t cols_u = mt.gguf_shape[0], rows_u = mt.gguf_shape[1];
+        const bool is_planes = mt.ggml_type == kGgmlNvfp4Planes;
+        if (rows_u == 0 || cols_u == 0 || rows_u > (uint64_t) std::numeric_limits<int64_t>::max() ||
+            cols_u > (uint64_t) std::numeric_limits<int64_t>::max() || (cols_u % 16ull) != 0 ||
+            (is_planes && ((rows_u % 128ull) != 0 || (cols_u % 64ull) != 0))) {
+            err = "safetensors: invalid NVFP4 dimensions for '" + gguf_name + "'"; return false;
+        }
+        const uint64_t half_cols = cols_u / 2ull, groups = cols_u / 16ull;
+        if (rows_u > (uint64_t) std::numeric_limits<size_t>::max() / half_cols) { err = "safetensors: NVFP4 size overflow for '" + gguf_name + "'"; return false; }
+        const uint64_t want_codes = rows_u * half_cols, want_scales = rows_u * groups;
+        if (want_codes > (uint64_t) std::numeric_limits<size_t>::max() - want_scales) { err = "safetensors: NVFP4 total overflow for '" + gguf_name + "'"; return false; }
+        const int64_t cols = (int64_t) cols_u, rows = (int64_t) rows_u;
+        const bool gdn_ok = gdn_k_heads_ > 0 && gdn_v_heads_ > 0 && (gdn_v_heads_ % gdn_k_heads_) == 0 && gdn_head_dim_ > 0;
+        const bool tr_ok = mt.transform == StTransform::Identity ||
+            (mt.transform == StTransform::GdnVRows && gdn_ok && first_v + (int64_t) gdn_v_heads_ * gdn_head_dim_ == rows) ||
+            (mt.transform == StTransform::GdnZRows && gdn_ok && (int64_t) gdn_v_heads_ * gdn_head_dim_ == rows) ||
+            (mt.transform == StTransform::GdnVCols && gdn_ok && (gdn_head_dim_ % 16) == 0 && (int64_t) gdn_v_heads_ * gdn_head_dim_ == cols);
+        if (!tr_ok) { err = "safetensors: invalid GDN bounds for NVFP4 tensor '" + gguf_name + "'"; return false; }
         std::vector<uint8_t> codes, scales;
-        if (!read_raw_bytes(mt.hf_weight, codes, err) || !read_raw_bytes(mt.hf_scale, scales, err)) return false;
-        const int64_t cols = (int64_t) mt.gguf_shape[0], rows = (int64_t) mt.gguf_shape[1];
-        apply_perm(codes, rows, (size_t) cols / 2, (size_t) gdn_head_dim_ / 2);
-        apply_perm(scales, rows, (size_t) cols / 16, (size_t) gdn_head_dim_ / 16);
-        out.resize(codes.size() + scales.size());
-        std::memcpy(out.data(), codes.data(), codes.size()); std::memcpy(out.data() + codes.size(), scales.data(), scales.size());
+        if (!read_raw_bytes(mt.hf_weight, codes, err, fd_cache) || !read_raw_bytes(mt.hf_scale, scales, err, fd_cache)) return false;
+        if (codes.size() != (size_t) want_codes || scales.size() != (size_t) want_scales) { err = "safetensors: NVFP4 codes/scales byte size mismatch for '" + gguf_name + "'"; return false; }
+        apply_perm(codes, rows, (size_t) half_cols, (size_t) (gdn_head_dim_ / 2));
+        apply_perm(scales, rows, (size_t) groups, (size_t) (gdn_head_dim_ / 16));
+        out.resize(codes.size() + scales.size()); std::memcpy(out.data(), codes.data(), codes.size());
+        if (is_planes) { if (!tile_nvfp4_scales_in_reader(scales.data(), rows, cols, out.data() + codes.size(), err)) { out.clear(); return false; } }
+        else std::memcpy(out.data() + codes.size(), scales.data(), scales.size());
         return true;
     }
     const ShardTensor* rw = find_raw(mt.hf_weight);
     if (!rw) { err = "safetensors: missing tensor '" + mt.hf_weight + "'"; return false; }
-    std::vector<uint8_t> raw; if (!read_raw_bytes(mt.hf_weight, raw, err)) return false;
+    std::vector<uint8_t> raw; if (!read_raw_bytes(mt.hf_weight, raw, err, fd_cache)) return false;
     if (mt.unpack_fp8_to_bf16) {
         if (mt.gguf_shape.size() < 2) { err = "safetensors: invalid FP8 tensor shape for '" + gguf_name + "'"; return false; }
         const uint64_t cols = mt.gguf_shape[0], rows = mt.gguf_shape[1];
@@ -439,7 +514,7 @@ bool SafetensorsDir::read_mapped_tensor(const MappedTensor& mt, std::vector<uint
                 sdb == 0 || sn > std::numeric_limits<uint64_t>::max() / (uint64_t) sdb || rs->nbytes != sn * (uint64_t) sdb) {
                 err = "safetensors: invalid FP8 scale tensor '" + mt.hf_scale + "'"; return false;
             }
-            std::vector<uint8_t> sraw; if (!read_raw_bytes(mt.hf_scale, sraw, err)) return false;
+            std::vector<uint8_t> sraw; if (!read_raw_bytes(mt.hf_scale, sraw, err, fd_cache)) return false;
             sf.resize((size_t) sn); if (!checked_convert_raw_to_f32(sraw, rs->dtype, sn, sf.data(), mt.hf_scale, err)) return false;
             sc_ptr = sf.data();
             if (sn == 1) { scale_mode = 0; }
