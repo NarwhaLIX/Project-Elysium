@@ -16,7 +16,7 @@ Project Elysium is a lossless-first local inference engine built on MIT-licensed
 
 - **Zero new precision debt.** `tools/check_lossless_purity.py` ratchets `tools/lossless_purity.allow` strictly downward:
   - Zero new `--use_fast_math` flags (baseline frozen at 2 CMake files / 3 hits).
-  - Zero new CUDA `__expf` calls (baseline frozen at 51 CUDA files).
+  - Zero new CUDA `__expf` calls (baseline frozen at 44 CUDA files).
   - **Zero `ELYSIUM_*` environment variables** (forbidden anywhere in production code).
   - Zero new `BASALT_*` or unallowlisted env-var reads (baseline frozen at 7 `BASALT_*` reads).
   - Every new precision-trading CLI flag must carry the `lossy-` prefix, default to OFF (or `f32`), emit a warning, and populate `INFO lossy=...` so `/health` fails closed (`serve/purity.py`).

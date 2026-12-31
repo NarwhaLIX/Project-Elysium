@@ -22,9 +22,10 @@ environment and installs a Python 3.12-3.14 where there is none.
 
 Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
 `basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
-`bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
-`docs/`, `pyproject.toml` and `uv.lock`, and the licences.
-They hold no CUDA libraries and no Python environment. Needs:
+`bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`, plus app-local cuBLAS runtime libraries below), `serve/`,
+`tools/` (what the server imports), `data/`, `docs/`, `pyproject.toml`, `uv.lock`, the root launcher (`START-HERE.bat` on Windows,
+`start-here.sh` on Linux), and the licences (`LICENSE`, `THIRD_PARTY_LICENSES`). Archives hold no display driver binaries, no
+`cudart` shared library (`cudart` is linked statically), and no pre-baked Python `.venv`. Needs:
 
 - An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
   580.95.05; NVIDIA publishes no Windows minimum since 13.0, so use a current driver there. The `windows-arm64` archive is built
@@ -32,14 +33,15 @@ They hold no CUDA libraries and no Python environment. Needs:
   CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), where the
-  system finds it: on Linux, the loader's path (`ldconfig` or `LD_LIBRARY_PATH`; a source build also looks in the folder
-  of the toolkit it was built with); on Windows, download a CUDA 13 `libcublas` zip from
-  `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/` (`windows-arm64/` on Arm64) and
-  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
-  that folder on `PATH`), or install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS
-  the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
-  On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
+- **No CUDA Toolkit installation is needed to run prebuilt release archives:** `tools/package_release.py --bundle-cublas-dir`
+  packs NVIDIA CUDA Toolkit EULA Attachment A cuBLAS runtime libraries strictly inside app-local `bin/` (`cublas64_13.dll` and
+  `cublasLt64_13.dll` on Windows; `libcublas.so.13` and `libcublasLt.so.13` on Linux), governed by the NVIDIA Attachment A notice
+  in `THIRD_PARTY_LICENSES`. On Windows, `bin\basalt.exe` loads the sibling DLLs directly; on Linux, `start-here.sh` and the
+  wrappers installed by `install.sh` prepend `<install_root>/bin` to `LD_LIBRARY_PATH` (when invoking `bin/basalt` manually from
+  an unpacked Linux archive without `install.sh`, prepend `$PWD/bin` to `LD_LIBRARY_PATH` or ensure system cuBLAS 13 is discoverable).
+  The CUDA runtime (`cudart`) is linked statically into the executables. Without cuBLAS the programs still start; `bin/basalt doctor`
+  and `bin/basalt serve` report if cuBLAS is missing.
+  On a Windows-on-Arm machine the x64 archive cannot load Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
   and refuses the sm_121 GPU: use `windows-arm64` there.
 - For v0.9.0 Windows archives and builds using the dynamic MSVC runtime, install the
   [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
@@ -50,17 +52,18 @@ They hold no CUDA libraries and no Python environment. Needs:
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
   container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
-  there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
-  installs a Python 3.12-3.14 when the machine has none:
+- The server's Python environment in `.venv` at the archive's top directory, which `bin/basalt serve` uses when present.
+  The 1-line installers (`tools/install.ps1` on Windows, `tools/install.sh` on Linux) download and SHA-256-verify the archive,
+  bootstrap pinned `uv 0.12.19` if absent, and run `uv sync --locked --inexact --no-dev` automatically (see [install](install.md)).
+  If you unpack an archive manually, run `START-HERE.bat` / `./start-here.sh` (requires `uv` on `PATH`) or sync by hand:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-uv sync
-bin/basalt doctor                            # the driver, the GPU, cuBLAS, FFmpeg and the Python packages, one line per problem
+uv sync --locked --inexact --no-dev
+./start-here.sh                              # or: LD_LIBRARY_PATH="$PWD/bin:$LD_LIBRARY_PATH" bin/basalt doctor
 ```
 
-Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
+Then pick a local model in the web UI or launch with `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
 
 ## Container image

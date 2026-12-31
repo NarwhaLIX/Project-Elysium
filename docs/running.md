@@ -11,6 +11,20 @@ A start refused for its settings (a KV floor, the context or the slots do not fi
 retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
 restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
 
+### Zero-arg picker and local model discovery
+
+Starting with no `--model` or `--config` (`bin/basalt serve --open`, or `START-HERE.bat` / `./start-here.sh`) brings up the server in idle picker mode (`GET /health` answers `200` with `"status": "idle"`). The chat-first web UI lists read-only discovered checkpoints from your Hugging Face cache and local `models/` folders (`GET /api/discovered`, with host paths redacted) and loads any ready model on click. From the terminal, list discovered models with `bin/basalt models` (`--all` to include checkpoints that need conversion or are incomplete, `--json` for machine-readable output, repeatable `--dir DIR` to scan extra folders), or launch a ready model directly by its short name (`bin/basalt serve <short-name>`).
+
+## Agent hookup (`basalt connect`)
+
+`bin/basalt connect [claude|codex|opencode|curl]` probes a running server's `/health` and `/v1/models` endpoints and configures local coding agents without hand-editing URLs or context limits:
+
+- **Print snippets (default):** `basalt connect claude`, `codex`, `opencode`, or `curl` outputs ready-to-paste environment exports, TOML/JSON config blocks, or HTTP calls (`--shell pwsh|bash` selects PowerShell 5.1 or Bash quoting).
+- **Atomic config merge (`--write` / `--dry-run`):** merges settings non-destructively into `~/.claude/settings.json`, `~/.codex/config.toml` (validated with `tomllib`, preserving `[mcp_servers]` and `[profiles]`), or `~/.config/opencode/opencode.json` using symlink-safe `0o600` atomic writes with a timestamped `.basalt-bak-*` backup. Add `--dry-run` to preview a secret-redacted unified diff without writing.
+- **Direct launch (`--exec`):** runs `claude` or `codex` with the local server wired via environment variables or `-c` overrides; pass extra tool arguments after `--` (for example `basalt connect claude --exec -- -p "hello"`).
+- **Live 2-call wire check (`--check`):** sends a protocol-native streaming `pong` prompt plus a `get_weather` tool-call test against `/v1/messages` (`claude`), `/v1/responses` (`codex`), or `/v1/chat/completions` (`opencode`/`curl`) and exits `0` only if both succeed.
+- **Targeting & output flags:** `--url URL` (default `http://127.0.0.1:8080`), `--port N`, `--model NAME`, `--api-key KEY`, `--shell pwsh|bash`, and `--json`. Omitting the target prints server status (`online`/`idle`/`offline`, active model, and context).
+
 ## External GPU ownership through unloading
 
 On Windows or Linux send `POST /pause` with `{"unload":true}`. New inference and load requests receive 503.
