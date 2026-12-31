@@ -21,6 +21,35 @@ _MG_L0_RELS = ("self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj", "s
                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 _PROBE_PREFIXES = ("embed.", "head.", "lm_head.", "model.embed_tokens.", "model.language_model.embed_tokens.",
                    "layers.0.", "model.layers.0.", "model.language_model.layers.0.")
+_Q35_ALLOWED_QMETHODS = frozenset({"fp8", "finegrained_fp8", "fbgemm_fp8", "modelopt", "compressed-tensors", "nvfp4"})
+_Q35_FLOAT_DTYPES = ("F32", "BF16", "F16")
+_Q35_BAD_SUFFIXES = (".qweight", ".qzeros", ".g_idx", ".q_weight", ".q_invperm", ".trellis", ".W_q",
+                     ".absmax", ".quant_map", ".SCB", ".indices", ".centroids", ".weight_zero_point")
+_Q35_VISION_PREFIXES = ("visual.", "model.visual.", "vision_tower.", "model.vision_tower.",
+                        "vision_adapter.", "model.vision_adapter.", "vision_projection.", "model.vision_projection.")
+_Q35_CT_LEAF_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized", "naive-quantized", "dense"})
+_Q35_L0_RELS = frozenset({"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+                          "linear_attn.out_proj", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
+                          "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"})
+
+
+def _is_vision_key(k: str) -> bool:
+    return k.startswith(_Q35_VISION_PREFIXES) or ".visual." in k
+
+
+def _bad_modelopt_algo(algo: str) -> bool:
+    a = algo.strip().upper()
+    if not a or a == "MIXED_PRECISION": return False
+    if "MX" in a or any(tok in a for tok in ("INT", "AWQ", "GPTQ", "NF4", "SQ")): return True
+    return not (a in ("NVFP4", "W4A16_NVFP4", "W4A8_NVFP4_FP8", "W8A16_FP8") or a.startswith("FP8"))
+
+
+def _bad_ct_format(fmt: object, *, allow_mixed: bool = False) -> bool:
+    if fmt is None: return False
+    if not isinstance(fmt, str): return True
+    f = fmt.strip().lower()
+    if not f or (allow_mixed and f == "mixed-precision"): return False
+    return ("mx" in f or "int" in f or f == "pack-quantized") or (f not in _Q35_CT_LEAF_FORMATS)
 
 
 @dataclass(frozen=True)
@@ -120,6 +149,106 @@ def _load_tensor_meta(shards: tuple[Path, ...], index_path: Path | None) -> tupl
         return {k: v for sp in shards for k, v in _read_st_header(sp).items() if k != "__metadata__" and isinstance(v, dict)}, False
     wm = (json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}) if index_path else {}
     return ({k: {} for k in wm} if isinstance(wm, dict) else {}), True
+
+
+def _check_qwen35_dense(root: Path, config: dict, text_cfg: dict, shards: tuple[Path, ...], index_path: Path | None) -> None:
+    def _reject(detail: str) -> None:
+        d = (detail[:160] + "...") if len(detail) > 160 else detail
+        raise ValueError(f"{root}: qwen35 direct .safetensors supports BF16/F16/F32, FP8, or NVFP4 checkpoints ({d}; convert with tools/convert/convert.py)")
+
+    qcs: list[dict] = []
+    for src in ((config,) if text_cfg is config else (config, text_cfg)):
+        if (qc_raw := src.get("quantization_config")) is not None:
+            if not isinstance(qc_raw, dict): _reject("invalid quantization_config")
+            qcs.append(qc_raw)
+    hq_path, hq = root / "hf_quant_config.json", None
+    try:
+        if hq_path.is_file():
+            if hq_path.stat().st_size > (4 << 20): raise ValueError("file exceeds 4 MiB")
+            hq = json.loads(hq_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e: raise ValueError(f"{root}: invalid hf_quant_config.json ({e})") from None
+    if hq is not None:
+        if not isinstance(hq, dict): raise ValueError(f"{root}: invalid hf_quant_config.json (expected JSON object)")
+        qcs.append(hq)
+        if (hq_q := hq.get("quantization")) is not None:
+            if not isinstance(hq_q, dict): raise ValueError(f"{root}: invalid hf_quant_config.json (expected quantization object)")
+            qcs.append(hq_q)
+    for qc in qcs:
+        if qc.get("load_in_4bit") or qc.get("load_in_8bit"): _reject("bitsandbytes 4/8-bit quantization is unsupported")
+        if (qm_raw := qc.get("quant_method")) is not None and not isinstance(qm_raw, str): _reject(f"invalid quant_method {qm_raw!r}")
+        qm = (qm_raw or "").strip().lower()
+        if qm and qm not in _Q35_ALLOWED_QMETHODS: _reject(f"unsupported quant_method {qm!r}")
+        if isinstance(fmt := qc.get("fmt"), str) and "e5m2" in fmt.lower(): _reject(f"unsupported FP8 format {fmt!r}")
+        if (qa_raw := qc.get("quant_algo")) is not None and (not isinstance(qa_raw, str) or _bad_modelopt_algo(qa_raw)):
+            _reject(f"unsupported quant_algo {qa_raw!r}")
+        if isinstance(ql := qc.get("quantized_layers"), dict):
+            for lk, v in ql.items():
+                if isinstance(lk, str) and _is_vision_key(lk): continue
+                la_raw = v.get("quant_algo") if isinstance(v, dict) else v
+                if la_raw is not None and (not isinstance(la_raw, str) or _bad_modelopt_algo(la_raw)):
+                    _reject(f"unsupported quantized_layers algo {la_raw!r}")
+        if qm == "compressed-tensors" or "config_groups" in qc:
+            cgroups = qc.get("config_groups")
+            if _bad_ct_format(qc.get("format"), allow_mixed=isinstance(cgroups, dict) and bool(cgroups)):
+                _reject(f"unsupported compressed-tensors format {qc.get('format')!r}")
+            if isinstance(cgroups, dict):
+                for grp in cgroups.values():
+                    if not isinstance(grp, dict): _reject(f"invalid compressed-tensors group {grp!r}")
+                    tgts = grp.get("targets")
+                    if isinstance(tgts, list) and tgts and all(isinstance(t, str) and not t.startswith("re:") and _is_vision_key(t) for t in tgts):
+                        continue
+                    if _bad_ct_format(grp.get("format"), allow_mixed=False):
+                        _reject(f"unsupported compressed-tensors group format {grp.get('format')!r}")
+                    if isinstance(w := grp.get("weights"), dict):
+                        wt_raw, nb, gs, sd_raw = w.get("type"), w.get("num_bits"), w.get("group_size"), w.get("scale_dtype")
+                        if wt_raw is not None and (not isinstance(wt_raw, str) or (wt_raw.strip().lower() and wt_raw.strip().lower() != "float")):
+                            _reject(f"unsupported compressed-tensors weight type {wt_raw!r}")
+                        if nb is not None and (isinstance(nb, bool) or nb not in (4, 8)): _reject(f"unsupported compressed-tensors num_bits {nb!r}")
+                        if isinstance(gs, bool) or (nb == 4 and gs not in (None, 16)): _reject(f"unsupported compressed-tensors group_size {gs!r}")
+                        if sd_raw is not None and not isinstance(sd_raw, str): _reject(f"invalid compressed-tensors scale_dtype {sd_raw!r}")
+                        sd = (sd_raw or "").strip().lower()
+                        if bool(w.get("is_mx")) or any(tok in sd for tok in ("e8m0", "mx", "uint", "u8", "int", "i8")) or (nb == 4 and sd and "e4m3" not in sd):
+                            _reject("unsupported compressed-tensors MX/INT weight scale configuration")
+    if not (shards or index_path is not None): return
+    meta, mo = _load_tensor_meta(shards, index_path)
+    if not meta: return
+    for k in meta:
+        if isinstance(k, str) and not _is_vision_key(k) and (k.endswith(_Q35_BAD_SUFFIXES) or ".quant_state." in k):
+            _reject(f"unsupported quantized tensor '{k}'")
+    pfx = "model.language_model." if any(isinstance(k, str) and k.startswith("model.language_model.") for k in meta) else "model."
+    lpfx, has_lm_head = f"{pfx}layers.", ("lm_head.weight" in meta or "lm_head.weight_packed" in meta)
+    bases, seen_b = [f"{pfx}embed_tokens", "lm_head"], {f"{pfx}embed_tokens", "lm_head"}
+    for k in meta:
+        if isinstance(k, str) and k.startswith(lpfx):
+            b = k[:-7] if k.endswith(".weight") else (k[:-14] if k.endswith(".weight_packed") else "")
+            if b and b not in seen_b:
+                idx, sep, rel = b[len(lpfx):].partition(".")
+                if sep and idx.isdigit() and rel in _Q35_L0_RELS: seen_b.add(b); bases.append(b)
+    for b in bases:
+        is_embed, has_packed = (b == f"{pfx}embed_tokens"), (f"{b}.weight_packed" in meta)
+        strict = not b.startswith(lpfx) or b.startswith(f"{lpfx}0.")
+        w = meta[f"{b}.weight"] if f"{b}.weight" in meta else meta.get(f"{b}.weight_packed")
+        ws, ws_inv = meta.get(f"{b}.weight_scale"), meta.get(f"{b}.weight_scale_inv")
+        ws2 = meta[f"{b}.weight_scale_2"] if f"{b}.weight_scale_2" in meta else meta.get(f"{b}.weight_global_scale")
+        if w is None: continue
+        if mo:
+            if is_embed and (has_packed or (ws is not None and ws2 is not None)): _reject(f"quantized NVFP4 '{b}' is unsupported")
+            if has_packed and (ws is None or ws2 is None): _reject(f"'{b}.weight_packed' is missing NVFP4 weight_scale/weight_scale_2")
+            continue
+        if not w or (dt := w.get("dtype")) in _Q35_FLOAT_DTYPES: continue
+        if dt == "F8_E4M3":
+            sc = ws if ws is not None else ws_inv
+            if sc is None:
+                if not (b.endswith((".linear_attn.in_proj_a", ".linear_attn.in_proj_b")) or (is_embed and has_lm_head)):
+                    _reject(f"'{b}' F8_E4M3 weight is missing weight_scale/weight_scale_inv")
+            elif (sc or strict) and sc.get("dtype") not in _Q35_FLOAT_DTYPES:
+                _reject(f"'{b}' FP8 scale dtype {sc.get('dtype')!r} is unsupported")
+        elif dt == "U8":
+            if is_embed: _reject(f"quantized U8 '{b}' is unsupported")
+            if ws is None or ws2 is None or ((ws or strict) and ws.get("dtype") != "F8_E4M3") or ((ws2 or strict) and ws2.get("dtype") not in _Q35_FLOAT_DTYPES):
+                _reject(f"'{b}' U8 weight is not valid NVFP4 (requires F8_E4M3 weight_scale and float weight_scale_2/weight_global_scale)")
+        else:
+            _reject(f"'{b}' weight dtype {dt!r} is unsupported")
 
 
 def _check_qwen35moe_experts(root: Path, shards: tuple[Path, ...], index_path: Path | None) -> None:
@@ -286,10 +415,11 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
     arch, text_cfg = _detect_arch(config)
     shards, index_path = _discover_shards(root)
     if arch in ("qwen35", "qwen35moe"):
-        if arch == "qwen35moe" and (shards or index_path is not None):
-            _check_qwen35moe_experts(root, shards, index_path)
-        elif shards:
-            _read_st_header(shards[0])
+        if arch == "qwen35moe":
+            if shards or index_path is not None:
+                _check_qwen35moe_experts(root, shards, index_path)
+        else:
+            _check_qwen35_dense(root, config, text_cfg, shards, index_path)
         return HfLayout(arch=arch, pre="qwen35", text_config=text_cfg, shards=shards, index_path=index_path, allow_ignore_merges=False, compat_subdir_fallback=True)
     if arch == "museglimmer":
         if shards or index_path is not None: _check_museglimmer_nvfp4(root, config, shards, index_path)

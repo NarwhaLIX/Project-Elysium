@@ -706,6 +706,210 @@ class SafetensorsServeTests(unittest.TestCase):
         self.assertEqual(len(layout.shards), 30)
         self.assertLessEqual(spy.call_count, 2)
 
+    def test_qwen35_dense_preflight_pass_cases_and_30_shard_probe(self):
+        from serve.engine.safetensors_dir import safetensors_dir_problem
+        from serve.models import hf_layouts
+
+        def _t(dtype: str, shape: list[int] | None = None) -> dict:
+            return {"dtype": dtype, "shape": shape or [16, 16], "data_offsets": [0, 0]}
+
+        def _nv4(b: str, *, packed: bool = False, gs: bool = False, s2: str = "F32") -> dict:
+            ws = "weight_packed" if packed else "weight"
+            s2k = "weight_global_scale" if gs else "weight_scale_2"
+            return {f"{b}.{ws}": _t("U8"), f"{b}.weight_scale": _t("F8_E4M3"), f"{b}.{s2k}": _t(s2, [1])}
+
+        def _assert_ok(name: str, cfg: dict, hdr: dict, *, hq: dict | None = None) -> None:
+            d = _write_hf_dir(self.dir / name, config=cfg, tokenizer=_make_tokenizer_json(), shard_hdr=hdr)
+            if hq is not None:
+                (d / "hf_quant_config.json").write_text(json.dumps(hq), encoding="utf-8")
+            self.assertEqual(model_file_problems([self._setting(d)]), [], name)
+            self.assertEqual(modelfile.model_config(modelfile.ModelSpec(str(d)), str(self.engine_bin))["arch"], "qwen35")
+
+        vlm_dense = {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "vocab_size": 290}}
+        # 1. Empty synthetic header + raw BF16/F16/F32 (including VLM prefix + layer-0 self_attn)
+        _assert_ok("q35d_empty", DENSE_CFG, {})
+        for dt in ("BF16", "F16", "F32"):
+            hdr = {
+                "model.language_model.embed_tokens.weight": _t(dt), "lm_head.weight": _t(dt),
+                "model.language_model.layers.0.self_attn.q_proj.weight": _t(dt),
+                "model.language_model.layers.0.mlp.gate_proj.weight": _t(dt),
+            }
+            _assert_ok(f"q35d_raw_{dt}", vlm_dense, hdr)
+
+        # 2. Valid FP8 (weight_scale_inv F32, compressed-tensors float-quantized BF16, unscaled in_proj_a & untied embed)
+        fp8_hdr = {
+            "model.embed_tokens.weight": _t("F8_E4M3"),
+            "lm_head.weight": _t("F8_E4M3"), "lm_head.weight_scale_inv": _t("F32", [1]),
+            "model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3"), "model.layers.0.mlp.gate_proj.weight_scale_inv": _t("F32", [1]),
+            "model.layers.0.linear_attn.in_proj_a.weight": _t("F8_E4M3"),
+        }
+        _assert_ok("q35d_fp8", {**DENSE_CFG, "quantization_config": {"quant_method": "fp8"}}, fp8_hdr)
+        ct_fp8_cfg = {**DENSE_CFG, "quantization_config": {
+            "quant_method": "compressed-tensors", "format": "float-quantized",
+            "config_groups": {"g0": {"format": "float-quantized", "weights": {"type": "float", "num_bits": 8}}},
+        }}
+        _assert_ok("q35d_ct_fp8", ct_fp8_cfg, {
+            "model.embed_tokens.weight": _t("BF16"),
+            "model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3"), "model.layers.0.mlp.gate_proj.weight_scale": _t("BF16", [1]),
+        })
+
+        # 3. Valid ModelOpt NVFP4 (NVFP4, W4A16_NVFP4, W4A8_NVFP4_FP8, W8A16_FP8, MIXED_PRECISION + vision MXFP8)
+        nv4_hdr = {
+            "model.language_model.embed_tokens.weight": _t("BF16"),
+            **_nv4("lm_head"), **_nv4("model.language_model.layers.0.mlp.gate_proj"),
+            **_nv4("model.language_model.layers.0.linear_attn.in_proj_a"),
+            **_nv4("model.language_model.layers.0.linear_attn.in_proj_b"),
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": _t("F8_E4M3"),
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale": _t("F32", [1]),
+            "model.visual.blocks.0.attn.qkv.weight": _t("F8_E4M3"),
+            "model.visual.blocks.0.attn.qkv.weight_scale": _t("F8_E8M0"),
+        }
+        for algo in ("NVFP4", "W4A16_NVFP4", "W4A8_NVFP4_FP8"):
+            _assert_ok(f"q35d_mo_{algo}", {**vlm_dense, "quantization_config": {"quant_method": "modelopt", "quant_algo": algo}}, nv4_hdr)
+        _assert_ok("q35d_mo_w8", {**DENSE_CFG, "quantization_config": {"quant_method": "modelopt", "quant_algo": "W8A16_FP8"}}, fp8_hdr,
+                   hq={"quantization": {"quant_algo": "W8A16_FP8"}})
+        # MIXED_PRECISION VLM with dict quantized_layers AND vision-only MXFP8 config_groups entry must pass
+        _assert_ok("q35d_mo_mixed", {**vlm_dense, "quantization_config": {
+            "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.gate_proj": {"quant_algo": "W4A16_NVFP4"},
+                "model.language_model.layers.0.linear_attn.in_proj_qkv": "FP8",
+                "model.visual.blocks.0.attn.qkv": "MXFP8",
+            },
+            "config_groups": {
+                "g_vis": {"format": "mxfp8-quantized", "targets": ["model.visual.blocks.0.attn.qkv"],
+                          "weights": {"type": "float", "num_bits": 8, "is_mx": True, "scale_dtype": "torch.uint8"}},
+                "g_txt": {"format": "nvfp4-pack-quantized", "targets": ["model.language_model.layers.0.mlp.gate_proj"],
+                          "weights": {"type": "float", "num_bits": 4, "group_size": 16, "scale_dtype": "torch.float8_e4m3fn"}},
+            },
+        }}, nv4_hdr)
+
+        # 4. Valid compressed-tensors NVFP4 + mixed-precision (FP8 + NVFP4 groups)
+        ct_nv4_hdr = {"model.embed_tokens.weight": _t("BF16"), **_nv4("model.layers.0.mlp.gate_proj", packed=True, gs=True, s2="F16")}
+        _assert_ok("q35d_ct_nv4", {**DENSE_CFG, "quantization_config": {
+            "quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized",
+            "config_groups": {"g0": {"format": "nvfp4-pack-quantized", "weights": {"type": "float", "num_bits": 4, "group_size": 16, "scale_dtype": "torch.float8_e4m3fn"}}},
+        }}, ct_nv4_hdr)
+        _assert_ok("q35d_ct_mixed", {**DENSE_CFG, "quantization_config": {
+            "quant_method": "compressed-tensors", "format": "mixed-precision",
+            "config_groups": {
+                "g_fp8": {"format": "float-quantized", "weights": {"type": "float", "num_bits": 8}},
+                "g_nv4": {"format": "nvfp4-pack-quantized", "weights": {"type": "float", "num_bits": 4, "group_size": 16}},
+            },
+        }}, {**ct_nv4_hdr, "model.layers.0.linear_attn.in_proj_qkv.weight": _t("F8_E4M3"), "model.layers.0.linear_attn.in_proj_qkv.weight_scale": _t("F32", [1])})
+
+        # 5. 30-shard indexed dense qwen35 probes <= 2 shards (shard 1 embed/layers.0 + shard 30 lm_head)
+        d30 = _write_hf_dir(self.dir / "q35d_30", config=DENSE_CFG, tokenizer=_make_tokenizer_json(), shard=False)
+        wm = {}
+        for i in range(1, 31):
+            sname = f"model-{i:05d}-of-00030.safetensors"
+            shdr = ({"model.embed_tokens.weight": _t("BF16"), "model.layers.0.mlp.gate_proj.weight": _t("BF16")} if i == 1 else
+                    {"lm_head.weight": _t("BF16")} if i == 30 else {f"model.layers.{i}.mlp.gate_proj.weight": _t("BF16")})
+            (d30 / sname).write_bytes(_pack_st_hdr(shdr))
+            for k in shdr: wm[k] = sname
+        (d30 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
+        with mock.patch.object(hf_layouts, "_read_st_header", wraps=hf_layouts._read_st_header) as spy:
+            prob, layout = safetensors_dir_problem(str(d30), return_layout=True)
+        self.assertIsNone(prob)
+        self.assertEqual(len(layout.shards), 30)
+        self.assertLessEqual(spy.call_count, 2)
+
+    def test_qwen35_dense_preflight_rejections(self):
+        def _t(dtype, shape: list[int] | None = None) -> dict:
+            return {"dtype": dtype, "shape": shape or [16, 16], "data_offsets": [0, 0]}
+
+        def _assert_reject(name: str, cfg: dict, hdr: dict | None = None, *, hq_text: str | None = None,
+                           index_wm: dict | None = None, expect_convert: bool = True) -> None:
+            d = _write_hf_dir(self.dir / name, config=cfg, tokenizer=_make_tokenizer_json(),
+                              shard=(index_wm is None), shard_hdr=(hdr if hdr is not None else {}))
+            if hq_text is not None: (d / "hf_quant_config.json").write_text(hq_text, encoding="utf-8")
+            if index_wm is not None: (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index_wm}), encoding="utf-8")
+            probs = model_file_problems([self._setting(d)])
+            self.assertEqual(len(probs), 1, name)
+            (self.assertIn if expect_convert else self.assertNotIn)("convert.py", probs[0], name)
+            with self.assertRaises(ValueError, msg=name) as cm:
+                modelfile.model_config(modelfile.ModelSpec(str(d)), str(self.engine_bin))
+            (self.assertIn if expect_convert else self.assertNotIn)("convert.py", str(cm.exception), name)
+
+        # 1. quant_method, load_in_4/8bit, fp8 e5m2, & nested text_config quantization_config rejections
+        for qm in ("awq", "gptq", "bitsandbytes", "bnb", "exl2", "exl3", "hqq", "mxfp4", "mxfp8", "vptq", 123):
+            with self.subTest(qm=qm): _assert_reject(f"rej_qm_{qm}", {**DENSE_CFG, "quantization_config": {"quant_method": qm}})
+        _assert_reject("rej_bnb_4bit", {**DENSE_CFG, "quantization_config": {"load_in_4bit": True}})
+        _assert_reject("rej_bnb_8bit", {**DENSE_CFG, "quantization_config": {"load_in_8bit": True}})
+        _assert_reject("rej_fp8_e5m2", {**DENSE_CFG, "quantization_config": {"quant_method": "fp8", "fmt": "e5m2"}})
+        _assert_reject("rej_tc_awq", {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "vocab_size": 290, "quantization_config": {"quant_method": "awq"}}})
+
+        # 2. ModelOpt quant_algo, text-layer MIXED_PRECISION, & hf_quant_config.json (MXFP4, corrupt, non-object, >4 MiB)
+        for algo in ("MXFP4", "MXFP8", "W4A8_MXFP4_FP8", "INT4_AWQ", "INT8_SQ", "W4A16_AWQ", "W4A16"):
+            with self.subTest(algo=algo): _assert_reject(f"rej_mo_{algo}", {**DENSE_CFG, "quantization_config": {"quant_method": "modelopt", "quant_algo": algo}})
+        _assert_reject("rej_mo_text_mx", {**DENSE_CFG, "quantization_config": {
+            "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"model.language_model.layers.0.mlp.gate_proj": {"quant_algo": "MXFP8"}},
+        }})
+        _assert_reject("rej_hq_mx4", DENSE_CFG, hq_text=json.dumps({"quantization": {"quant_algo": "MXFP4"}}))
+        _assert_reject("rej_hq_corrupt", DENSE_CFG, hq_text="{bad json", expect_convert=False)
+        _assert_reject("rej_hq_list", DENSE_CFG, hq_text="[]", expect_convert=False)
+        _assert_reject("rej_hq_badq", DENSE_CFG, hq_text=json.dumps({"quantization": "MXFP4"}), expect_convert=False)
+        _assert_reject("rej_hq_big", DENSE_CFG, hq_text="{" + " " * (4 << 20) + "}", expect_convert=False)
+
+        # 3. compressed-tensors rejections
+        ct_cases = [
+            ("pack", {"format": "pack-quantized"}), ("int_fmt", {"format": "int-quantized"}), ("mx4_fmt", {"format": "mxfp4-pack-quantized"}),
+            ("mix_empty", {"format": "mixed-precision"}), ("mix_nondict", {"format": "mixed-precision", "config_groups": {"g": "mxfp4-pack-quantized"}}),
+            ("mix_mx4", {"format": "mixed-precision", "config_groups": {"g": {"format": "mxfp4-pack-quantized"}}}),
+            ("mix_mx8", {"format": "mixed-precision", "config_groups": {"g": {"format": "mxfp8-quantized"}}}),
+            ("wt_int", {"format": "naive-quantized", "config_groups": {"g": {"weights": {"type": "int", "num_bits": 8}}}}),
+            ("is_mx", {"format": "float-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": 8, "is_mx": True}}}}),
+            ("gs32", {"format": "nvfp4-pack-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": 4, "group_size": 32}}}}),
+            ("gs_bool", {"format": "nvfp4-pack-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": 4, "group_size": True}}}}),
+            ("sd_u8", {"format": "float-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": 8, "scale_dtype": "torch.uint8"}}}}),
+            ("nb_bool", {"format": "float-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": True}}}}),
+            ("sd_e8m0", {"format": "nvfp4-pack-quantized", "config_groups": {"g": {"weights": {"type": "float", "num_bits": 4, "group_size": 16, "scale_dtype": "torch.float8_e8m0fnu"}}}}),
+        ]
+        for tag, qc in ct_cases:
+            with self.subTest(ct=tag): _assert_reject(f"rej_ct_{tag}", {**DENSE_CFG, "quantization_config": {"quant_method": "compressed-tensors", **qc}})
+
+        # 4. Stripped-config tensor-level rejections (bad suffixes, dtypes, unhashable dtype, layer-3 self_attn, scales, embed)
+        bad_suffix_keys = [
+            ("qweight", "model.layers.0.mlp.gate_proj.qweight"), ("qzeros", "model.layers.0.mlp.up_proj.qzeros"),
+            ("g_idx", "model.layers.0.mlp.down_proj.g_idx"), ("q_weight", "model.layers.0.linear_attn.in_proj_qkv.q_weight"),
+            ("q_invperm", "model.layers.0.linear_attn.out_proj.q_invperm"), ("trellis", "model.layers.0.self_attn.q_proj.trellis"),
+            ("W_q", "model.layers.0.self_attn.k_proj.W_q"), ("absmax", "model.layers.0.self_attn.v_proj.weight.absmax"),
+            ("qmap", "model.layers.0.self_attn.o_proj.weight.quant_map"),
+            ("qstate", "model.layers.0.mlp.gate_proj.weight.quant_state.bitsandbytes__nf4"), ("SCB", "lm_head.SCB"),
+            ("indices", "model.layers.0.mlp.gate_proj.indices"), ("centroids", "model.layers.0.mlp.gate_proj.centroids"),
+            ("zp", "model.layers.0.mlp.gate_proj.weight_zero_point"), ("l3_qweight", "model.layers.3.self_attn.q_proj.qweight"),
+        ]
+        for tag, key in bad_suffix_keys:
+            with self.subTest(bad_key=tag): _assert_reject(f"rej_suf_{tag}", DENSE_CFG, {key: _t("I32")})
+
+        tensor_cases = [
+            ("u8_unscaled", {"model.layers.0.mlp.gate_proj.weight": _t("U8")}),
+            ("mxfp4_u8_e8m0", {"model.layers.0.linear_attn.in_proj_qkv.weight": _t("U8"), "model.layers.0.linear_attn.in_proj_qkv.weight_scale": _t("F8_E8M0")}),
+            ("u8_embed_nv4", {"model.embed_tokens.weight": _t("U8"), "model.embed_tokens.weight_scale": _t("F8_E4M3"), "model.embed_tokens.weight_scale_2": _t("F32", [1])}),
+            ("i32_w", {"model.layers.0.self_attn.q_proj.weight": _t("I32")}), ("i8_w", {"model.layers.0.mlp.up_proj.weight": _t("I8")}),
+            ("e5m2_w", {"model.layers.0.mlp.gate_proj.weight": _t("F8_E5M2")}),
+            ("unhashable_dt", {"model.layers.0.mlp.gate_proj.weight": _t(["BF16"])}),
+            ("l3_self_attn_i8", {"model.layers.0.mlp.gate_proj.weight": _t("BF16"), "model.layers.3.self_attn.q_proj.weight": _t("I8")}),
+            ("fp8_unscaled_mlp", {"model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3")}),
+            ("fp8_unscaled_lm", {"lm_head.weight": _t("F8_E4M3")}), ("fp8_unscaled_tied_emb", {"model.embed_tokens.weight": _t("F8_E4M3")}),
+            ("fp8_scale_e8m0", {"model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3"), "model.layers.0.mlp.gate_proj.weight_scale": _t("F8_E8M0")}),
+            ("fp8_scale_u8", {"model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3"), "model.layers.0.mlp.gate_proj.weight_scale": _t("U8")}),
+            ("fp8_scale_i8", {"model.layers.0.mlp.gate_proj.weight": _t("F8_E4M3"), "model.layers.0.mlp.gate_proj.weight_scale_inv": _t("I8")}),
+        ]
+        for tag, hdr in tensor_cases:
+            with self.subTest(tensor=tag): _assert_reject(f"rej_t_{tag}", DENSE_CFG, hdr)
+
+        # 5. Metadata-only rejections: weight_packed missing dual scales + ModelOpt NVFP4 embed_tokens
+        _assert_reject("rej_mo_packed_noscale", DENSE_CFG, index_wm={
+            "model.layers.0.mlp.gate_proj.weight_packed": "missing.safetensors",
+            "model.layers.0.mlp.gate_proj.weight_scale": "missing.safetensors",
+        })
+        _assert_reject("rej_mo_nv4_embed", DENSE_CFG, index_wm={
+            "model.embed_tokens.weight": "missing.safetensors", "model.embed_tokens.weight_scale": "missing.safetensors",
+            "model.embed_tokens.weight_scale_2": "missing.safetensors",
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

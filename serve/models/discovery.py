@@ -103,7 +103,8 @@ def _pick_hf_snapshot(repo_dir: Path) -> Path | None:
     except (OSError, UnicodeDecodeError):
         pass
     try:
-        entries = list(os.scandir(snaps))
+        with os.scandir(snaps) as it:
+            entries = list(it)
     except OSError:
         return None
     ranked = []
@@ -121,18 +122,71 @@ def _rough_hf_size(snap: Path) -> int:
     total = 0
     for folder in (snap, snap / "tensors"):
         try:
-            for ent in os.scandir(folder):
-                if ent.name.endswith(".safetensors"):
-                    try: total += os.stat(ent.path).st_size
-                    except OSError: pass
+            with os.scandir(folder) as it:
+                for ent in it:
+                    if ent.name.endswith(".safetensors"):
+                        try: total += os.stat(ent.path).st_size
+                        except OSError: pass
         except OSError: continue
     return total
 
 
-def _classify_hf_dir(snap: Path, name: str, short_name: str, cards: list[dict], ram_bytes: int | None) -> DiscoveredModel:
-    cfg = None
+def _looks_like_hf_dir(path: Path) -> bool:
+    """True when `path` looks like an HF checkpoint directory (not an arbitrary folder with config.json)."""
     try:
-        raw_cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
+        cfg_path = path / "config.json"
+        if not cfg_path.is_file():
+            return False
+    except OSError:
+        return False
+    for rel in ("model.safetensors.index.json", "tensors/model.safetensors.index.json"):
+        try:
+            if (path / rel).is_file():
+                return True
+        except OSError:
+            continue
+    for sub in (path, path / "tensors"):
+        try:
+            with os.scandir(sub) as it:
+                for e in it:
+                    try:
+                        if e.name.endswith(".safetensors") and e.is_file():
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    try:
+        if cfg_path.stat().st_size > (4 << 20):
+            return False
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    tc = raw.get("text_config")
+    if isinstance(tc, dict) and tc:
+        return True
+    if isinstance(raw.get("model_type"), str) and raw["model_type"].strip():
+        return True
+    arch = raw.get("architectures")
+    return isinstance(arch, list) and any(isinstance(a, str) and a.strip() for a in arch)
+
+
+def _classify_hf_dir(snap: Path, name: str, short_name: str, cards: list[dict], ram_bytes: int | None) -> DiscoveredModel:
+    real = os.path.realpath(str(snap))
+    oid = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
+    cfg, cfg_path, too_big = None, snap / "config.json", False
+    try:
+        too_big = cfg_path.is_file() and cfg_path.stat().st_size > (4 << 20)
+    except OSError:
+        pass
+    if too_big:
+        sz = _rough_hf_size(snap)
+        return DiscoveredModel(oid, name, short_name, "direct-hf", "unknown", round(sz / (1 << 30), 2),
+                               estimate_fit(sz, cards, ram_bytes), "incomplete", f"{short_name}: config.json exceeds 4 MiB", real)
+    try:
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg = raw_cfg if isinstance(raw_cfg, dict) else None
     except (OSError, ValueError):
         pass
@@ -160,12 +214,12 @@ def _classify_hf_dir(snap: Path, name: str, short_name: str, cards: list[dict], 
                 size_bytes, status, reason = sum(os.stat(p).st_size for p in layout.shards), "ready", ""
         except (OSError, ValueError, KeyError, TypeError) as e:
             reason = str(e)
-            status, size_bytes = ("needs_convert" if any(h in reason for h in _NEEDS_CONVERT_HINTS) else "incomplete"), _rough_hf_size(snap)
+            hint = _redact_paths(reason, (str(snap), real), "")
+            status, size_bytes = ("needs_convert" if any(h in hint for h in _NEEDS_CONVERT_HINTS) else "incomplete"), _rough_hf_size(snap)
     else:
         reason = prob or "missing or unreadable config.json"
-        status, size_bytes = ("needs_convert" if any(h in reason for h in _NEEDS_CONVERT_HINTS) else "incomplete"), _rough_hf_size(snap)
-    real = os.path.realpath(str(snap))
-    oid = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
+        hint = _redact_paths(reason, (str(snap), real), "")
+        status, size_bytes = ("needs_convert" if any(h in hint for h in _NEEDS_CONVERT_HINTS) else "incomplete"), _rough_hf_size(snap)
     clean_reason = _redact_paths(reason, (str(snap), real), short_name)
     return DiscoveredModel(oid, name, short_name, "direct-hf", arch, round(size_bytes / (1 << 30), 2),
                            estimate_fit(size_bytes, cards, ram_bytes), status, clean_reason, real)
@@ -222,7 +276,9 @@ def discover_models(*, extra_dirs=(), environ: dict[str, str] | None = None, inc
     found: dict[str, DiscoveredModel] = {}
     if include_hf:
         for hub in hf_cache_roots(environ):
-            try: entries = sorted(os.scandir(hub), key=lambda e: e.name)
+            try:
+                with os.scandir(hub) as it:
+                    entries = sorted(it, key=lambda e: e.name)
             except OSError: continue
             for ent in entries:
                 try:
@@ -233,8 +289,19 @@ def discover_models(*, extra_dirs=(), environ: dict[str, str] | None = None, inc
                 except OSError:
                     continue
     for folder in local_model_roots(extra_dirs, include_defaults=include_default_local):
-        try: entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        try:
+            if _looks_like_hf_dir(folder):
+                label = folder.name or "model"
+                item = _classify_hf_dir(folder, label, label, cards, ram_bytes)
+                found.setdefault(item.id, item)
+                continue
+        except OSError:
+            continue
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
         except OSError: continue
+        subdirs: list[tuple[str, Path]] = []
         for ent in entries:
             try:
                 if ent.name.startswith("."):
@@ -243,12 +310,33 @@ def discover_models(*, extra_dirs=(), environ: dict[str, str] | None = None, inc
                 if ent.is_file() and ent.name.endswith(".basalt") and not _CONT_BASALT_RE.search(ent.name):
                     item = _classify_basalt(p, cards, ram_bytes)
                     found.setdefault(item.id, item)
-                elif ent.is_dir() and (p / "config.json").is_file():
-                    item = _classify_hf_dir(p, ent.name, ent.name, cards, ram_bytes)
-                    if item.status == "ready":
+                elif ent.is_dir():
+                    if _looks_like_hf_dir(p):
+                        item = _classify_hf_dir(p, ent.name, ent.name, cards, ram_bytes)
                         found.setdefault(item.id, item)
+                    else:
+                        subdirs.append((ent.name, p))
             except OSError:
                 continue
+        folder_key = os.path.normcase(str(folder))
+        for org, p in subdirs:
+            try:
+                if os.path.normcase(os.path.realpath(str(p))) == folder_key:
+                    continue
+                with os.scandir(p) as sub_it:
+                    subs = sorted(sub_it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for sub in subs:
+                try:
+                    if sub.name.startswith("."):
+                        continue
+                    if sub.is_dir() and _looks_like_hf_dir(sp := Path(sub.path)):
+                        rel = f"{org}/{sub.name}"
+                        item = _classify_hf_dir(sp, rel, rel, cards, ram_bytes)
+                        found.setdefault(item.id, item)
+                except OSError:
+                    continue
     rank = {"ready": 0, "needs_convert": 1, "incomplete": 2}
     return sorted(found.values(), key=lambda m: (rank.get(m.status, 3), m.short_name.lower(), m.id))
 
@@ -383,12 +471,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps([{**m.to_public_dict(), "path": m.path} for m in shown], indent=2))
     elif not shown:
-        print("No local models found. Point --dir at a folder or download a checkpoint into the Hugging Face cache.")
+        if not args.all and models:
+            print(f"No ready local models found ({len(models)} non-ready; run `basalt models --all` for details).")
+        else:
+            print("No local models found. Point --dir at a folder or download a checkpoint into the Hugging Face cache.")
     else:
-        rows = [("NAME", "FORMAT", "ARCH", "SIZE", "FIT", "STATUS")] + [
-            (m.short_name, m.format, m.arch, f"{m.size_gib:.1f} GiB" if m.size_gib > 0 else "-", m.fit, m.status) for m in shown]
-        widths = [max(len(r[i]) for r in rows) for i in range(6)]
-        print("\n".join("  ".join(r[i].ljust(widths[i]) for i in range(6)).rstrip() for r in rows))
+        if args.all:
+            rows = [("NAME", "FORMAT", "ARCH", "SIZE", "FIT", "STATUS", "REASON")] + [
+                (m.short_name, m.format, m.arch, f"{m.size_gib:.1f} GiB" if m.size_gib > 0 else "-",
+                 m.fit, m.status, " ".join(m.reason.split())) for m in shown]
+        else:
+            rows = [("NAME", "FORMAT", "ARCH", "SIZE", "FIT", "STATUS")] + [
+                (m.short_name, m.format, m.arch, f"{m.size_gib:.1f} GiB" if m.size_gib > 0 else "-",
+                 m.fit, m.status) for m in shown]
+        ncols = len(rows[0])
+        widths = [max(len(r[i]) for r in rows) for i in range(ncols)]
+        print("\n".join("  ".join(r[i].ljust(widths[i]) for i in range(ncols)).rstrip() for r in rows))
     return 0
 
 

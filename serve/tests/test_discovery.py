@@ -1,7 +1,10 @@
 """UX-1 & UX-2 tests: read-only HF/.basalt discovery, short-name resolution, idle picker, & dynamic model loader."""
 from __future__ import annotations
 
+import contextlib
+import gc
 import http.client
+import io
 import json
 import os
 import subprocess
@@ -10,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -110,6 +114,8 @@ class DiscoveryTests(unittest.TestCase):
         (self.local / "Split-02.basalt").write_bytes(mf_mod.build_header(1, 1, pid, mf_mod.HEADER_BYTES, [], version=mf_mod.VERSION))
         _make_hf_dir(self.local / "LocalHF", shard_bytes=256)
         _make_hf_dir(self.local / "LocalMetaOnly", with_shard=False)
+        (self.local / "NotAModel").mkdir()
+        (self.local / "NotAModel" / "config.json").write_text(json.dumps({"host": "127.0.0.1", "port": 8080}), encoding="utf-8")
 
         items = discovery.discover_models(
             extra_dirs=[self.local], environ={"HF_HUB_CACHE": str(self.hub)},
@@ -125,7 +131,9 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("Split", by_name)
         self.assertNotIn("Split-02", by_name)
         self.assertIn("LocalHF", by_name)
-        self.assertNotIn("LocalMetaOnly", by_name)
+        self.assertEqual(by_name["LocalMetaOnly"].status, "incomplete")
+        self.assertIn("metadata only", by_name["LocalMetaOnly"].reason)
+        self.assertNotIn("NotAModel", by_name)
         self.assertNotIn("path", by_name["acme/Qwen35-Good"].to_public_dict())
 
         with mock.patch.object(discovery, "safetensors_dir_problem", side_effect=OSError("broken link")):
@@ -208,6 +216,153 @@ class DiscoveryTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-m", "serve.models.discovery", "--dir", str(u_dir)],
                               capture_output=True, env=env, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+    def test_local_nonready_cli_reason_direct_root_and_two_level_org_repo(self):
+        # 1. Non-ready local HF checkpoints (Llama + dense qwen3_5 AWQ) stay discovered with redacted reason
+        only_nr = self.root / "only_nr"
+        _make_hf_dir(only_nr / "LlamaLocal", arch="llama")
+        awq = _make_hf_dir(only_nr / "Qwen35-AWQ", arch="qwen3_5")
+        (awq / "config.json").write_text(json.dumps({
+            "model_type": "qwen3_5", "vocab_size": 32, "quantization_config": {"quant_method": "awq"},
+        }), encoding="utf-8")
+        nr_items = discovery.discover_models(extra_dirs=[only_nr], include_hf=False, include_default_local=False, cards=[], ram_bytes=None)
+        nr_by = {m.short_name: m for m in nr_items}
+        for nm in ("LlamaLocal", "Qwen35-AWQ"):
+            self.assertEqual(nr_by[nm].status, "needs_convert")
+            self.assertTrue(nr_by[nm].reason)
+            self.assertNotIn(self.root.name, nr_by[nm].reason)
+
+        def _run_cli(argv: list[str]) -> str:
+            buf = io.StringIO()
+            with mock.patch.object(discovery, "hf_cache_roots", return_value=[]), \
+                 mock.patch.object(discovery, "local_model_roots",
+                                   side_effect=lambda extra=(), **kw: discovery._dedup_existing_dirs([Path(d) for d in extra])), \
+                 contextlib.redirect_stdout(buf):
+                self.assertEqual(discovery.main(argv), 0)
+            return buf.getvalue()
+
+        out_nr = _run_cli(["--dir", str(only_nr)])
+        self.assertIn("2 non-ready; run `basalt models --all` for details", out_nr)
+        out_all = _run_cli(["--dir", str(only_nr), "--all"])
+        self.assertIn("REASON", out_all.splitlines()[0])
+        self.assertIn("Qwen35-AWQ", out_all)
+        self.assertIn("convert.py", out_all)
+        self.assertNotIn(self.root.name, out_all)
+
+        # Mix ready + non-ready: default hides non-ready and omits REASON; --all shows REASON and trims ready rows
+        _make_hf_dir(only_nr / "ReadyQ35", arch="qwen3_5")
+        out_def = _run_cli(["--dir", str(only_nr)])
+        self.assertIn("ReadyQ35", out_def)
+        self.assertNotIn("Qwen35-AWQ", out_def)
+        self.assertNotIn("REASON", out_def.splitlines()[0])
+        out_mix = _run_cli(["--dir", str(only_nr), "--all"])
+        ready_line = next(ln for ln in out_mix.splitlines() if ln.startswith("ReadyQ35"))
+        self.assertEqual(ready_line, ready_line.rstrip())
+
+        # 2. Direct --dir <checkpoint_dir> (ready & needs_convert), dedup with parent, and no descent into tensors/
+        direct_ok = _make_hf_dir(self.root / "DirectReady", arch="qwen3_5")
+        (direct_ok / "tensors").mkdir()
+        _make_hf_dir(direct_ok / "tensors" / "Nested", arch="qwen3_5")
+        d_items = discovery.discover_models(extra_dirs=[direct_ok, awq], include_hf=False, include_default_local=False, cards=[], ram_bytes=None)
+        d_by = {m.short_name: m for m in d_items}
+        self.assertEqual(set(d_by), {"DirectReady", "Qwen35-AWQ"})
+        self.assertEqual((d_by["DirectReady"].status, d_by["Qwen35-AWQ"].status), ("ready", "needs_convert"))
+        dedup = discovery.discover_models(extra_dirs=[only_nr, awq], include_hf=False, include_default_local=False, cards=[], ram_bytes=None)
+        self.assertEqual(sum(1 for m in dedup if Path(m.path).resolve() == awq.resolve()), 1)
+
+        # 3. 2-level org/repo folders, short-name resolution, depth-3/non-model/level-2-.basalt ignore, & Pass-1 priority
+        sub = _make_hf_dir(self.local / "acme" / "Qwen35-Sub", arch="qwen3_5")
+        (self.local / "acme" / "app").mkdir(parents=True)
+        (self.local / "acme" / "app" / "config.json").write_text(json.dumps({"port": 8080}), encoding="utf-8")
+        _make_hf_dir(self.local / "deep" / "mid" / "TooDeep", arch="qwen3_5")
+        (self.local / "old").mkdir()
+        (self.local / "old" / "Archived.basalt").write_bytes(b"BASALTMF")
+        z_lvl1 = _make_hf_dir(self.local / "ZModel", arch="qwen3_5")
+        a_loop = self.local / "a_loop"
+        a_loop.mkdir()
+        _make_hf_dir(a_loop / "ShouldSkip", arch="qwen3_5")
+        a_alias = self.local / "a_alias"
+        alias_z = _make_hf_dir(a_alias / "ZModel", arch="qwen3_5")
+        real_rp = os.path.realpath
+        loop_key = os.path.normcase(real_rp(str(a_loop)))
+        alias_key = os.path.normcase(real_rp(str(alias_z)))
+
+        def _fake_realpath(p):
+            rp = real_rp(p)
+            key = os.path.normcase(rp)
+            if key == loop_key:
+                return real_rp(str(self.local))
+            if key == alias_key:
+                return real_rp(str(z_lvl1))
+            return rp
+
+        with mock.patch.object(os.path, "realpath", side_effect=_fake_realpath):
+            l2 = discovery.discover_models(extra_dirs=[self.local], include_hf=False, include_default_local=False, cards=[], ram_bytes=None)
+        l2_by = {m.short_name: m for m in l2}
+        self.assertEqual(set(l2_by), {"acme/Qwen35-Sub", "ZModel"})
+        self.assertEqual(l2_by["acme/Qwen35-Sub"].status, "ready")
+        no_hub = {"HF_HUB_CACHE": str(self.root / "no_hub")}
+        for ref in ("acme/Qwen35-Sub", "Qwen35-Sub"):
+            got_p, got_alias = discovery.resolve_model_ref(ref, extra_dirs=[self.local], environ=no_hub, include_default_local=False)
+            self.assertEqual((Path(got_p).resolve(), got_alias), (sub.resolve(), "acme/Qwen35-Sub"))
+        with self.assertRaisesRegex(ValueError, "needs_convert"):
+            discovery.resolve_model_ref("Qwen35-AWQ", extra_dirs=[only_nr], environ=no_hub, include_default_local=False)
+
+    def test_oserror_isolation_bom_config_and_zero_resource_warnings(self):
+        # 1. Per-entry PermissionError during _looks_like_hf_dir still finds a sibling valid shard
+        probe_dir = self.root / "perm_probe"
+        probe_dir.mkdir()
+        (probe_dir / "config.json").write_text(json.dumps({"host": "localhost"}), encoding="utf-8")
+        bad_ent = SimpleNamespace(name="bad.safetensors", is_file=mock.Mock(side_effect=PermissionError("denied")))
+        good_ent = SimpleNamespace(name="model.safetensors", is_file=lambda: True)
+
+        class _FakeScan:
+            def __enter__(self): return iter([bad_ent, good_ent])
+            def __exit__(self, *_a): return False
+
+        with mock.patch.object(os, "scandir", return_value=_FakeScan()):
+            self.assertTrue(discovery._looks_like_hf_dir(probe_dir))
+
+        # 2. Unreadable local root does not crash discover_models (verified via hit counter with realpath)
+        unreadable = self.root / "no_read"
+        unreadable.mkdir()
+        real_scandir = os.scandir
+        unreadable_key = os.path.normcase(os.path.realpath(str(unreadable)))
+        denied = [0]
+
+        def _deny_root(p):
+            if os.path.normcase(os.path.realpath(str(p))) == unreadable_key:
+                denied[0] += 1
+                raise PermissionError("access denied")
+            return real_scandir(p)
+
+        with mock.patch.object(os, "scandir", side_effect=_deny_root):
+            self.assertEqual(discovery.discover_models(extra_dirs=[unreadable], include_hf=False,
+                                                       include_default_local=False, cards=[], ram_bytes=None), [])
+        self.assertGreaterEqual(denied[0], 1)
+
+        # 3. UTF-8 BOM config.json + oversized >4 MiB config.json with shard -> incomplete (never needs_convert)
+        bom_dir = self.local / "BomModel"
+        bom_dir.mkdir()
+        (bom_dir / "config.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"model_type": "qwen3_5", "vocab_size": 32}).encode("utf-8"))
+        (bom_dir / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}), encoding="utf-8")
+        self.assertTrue(discovery._looks_like_hf_dir(bom_dir))
+        big_dir = _make_hf_dir(self.local / "requires_big_cfg", arch="qwen3_5")
+        (big_dir / "config.json").write_bytes(b"{" + b" " * (4 << 20) + b"}")
+
+        # 4. Zero ResourceWarnings emitted across HF cache + local root + direct root + level-2 scans
+        _make_hf_dir(self.hub / "models--acme--WarnCheck" / "snapshots" / "rev1")
+        _make_hf_dir(self.local / "org" / "SubModel")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            items = discovery.discover_models(extra_dirs=[self.local, bom_dir], environ={"HF_HUB_CACHE": str(self.hub)},
+                                              include_default_local=False, cards=[], ram_bytes=None)
+            gc.collect()
+        by_name = {m.short_name: m for m in items}
+        self.assertEqual(by_name["BomModel"].status, "incomplete")
+        self.assertEqual(by_name["requires_big_cfg"].status, "incomplete")
+        self.assertIn("exceeds 4 MiB", by_name["requires_big_cfg"].reason)
+        self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
 
 
 class IdleAndDynamicLoaderTests(unittest.TestCase):
