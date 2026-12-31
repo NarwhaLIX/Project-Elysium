@@ -417,7 +417,8 @@ bool SafetensorsDir::scan_shards(std::string& err) {
             if (sz > 0 && !f.read(txt->data(), sz)) { err = root_ + ": failed to read index"; return false; }
             std::set<std::string> shard_names;
             if (!scan_st_header(txt->data(), txt->data() + txt->size(), -1, 0, 0, nullptr, &shard_names, err) || shard_names.empty()) {
-                if (err.empty()) err = root_ + ": empty weight_map"; return false;
+                if (err.empty()) err = root_ + ": empty weight_map";
+                return false;
             }
             const fs::path base_dir = index_path.parent_path();
             size_t n_exist = 0; std::string first_missing;

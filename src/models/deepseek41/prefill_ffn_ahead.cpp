@@ -657,7 +657,6 @@ void PrefillFfnImpl::stop_prefetch() {
 
 void PrefillFfnImpl::prefetch_loop(int nl) {
     for (int l = 0; l < nl; ++l) {
-        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const std::vector<int>& list = pf_list_[(size_t) l];
         for (size_t i0 = 0; i0 < list.size();) {
             const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;

@@ -365,6 +365,7 @@ void test_residency_invariance_and_cli() {
         basalt::program::GpuModes gpu_modes() const override { return {}; }
         basalt::model::TokenNames token_names() const override { return {}; }
         PreTokenizer pretokenizer() const override { return {}; }
+        using basalt::model::ModelAdapter::tool_form;
         basalt::program::grammar::ToolForm tool_form() const override { return {}; }
     } stub;
     basalt::program::CommonOptions def, on, rej;

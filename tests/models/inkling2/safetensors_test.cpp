@@ -248,8 +248,8 @@ void test_convert_py_parity() {
     const auto* gg_sec = ref.find("gguf"); const Json* rt = ref.meta().get("tensors");
     const std::vector<bool> swa = {true, false, true};
     bool f32_eq = gg_sec && rt;
-    for (const std::string& nm : {"blk.0.attn_norm.weight", "blk.0.attn_k_conv.weight", "blk.1.attn_k_conv.weight",
-                                  "blk.1.loop_msg_query.weight", "blk.1.ffn_gate_inp.weight"}) {
+    for (const char* nm : {"blk.0.attn_norm.weight", "blk.0.attn_k_conv.weight", "blk.1.attn_k_conv.weight",
+                           "blk.1.loop_msg_query.weight", "blk.1.ffn_gate_inp.weight"}) {
         const Json* ti = rt->get(nm); std::vector<uint8_t> want((size_t) ti->get("bytes")->u64()), got(want.size());
         if (!read_range_at(FileRange(gg_sec->path, gg_sec->offset + ti->get("offset")->u64(), want.size()), 0, want.data(), want.size(), err) ||
             !ik::read_st_f32_tensor(st, swa, 1, 2, H, CONV, nm, want.size() / 4, reinterpret_cast<float*>(got.data()), err) || got != want) f32_eq = false;

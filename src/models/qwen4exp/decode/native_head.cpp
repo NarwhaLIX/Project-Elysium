@@ -225,7 +225,8 @@ bool NativeHead::load_safetensors(const SafetensorsDir& dir, const ModelFile& mf
     const uint64_t bytes = use_i8 ? basalt::kernels::w8a8_plane_bytes(n_out, (int) n_in) : rb * (uint64_t) n_out;
     void *buf = nullptr, *scr = nullptr;
     if (cudaMalloc(&buf, bytes) != cudaSuccess || cudaMalloc(&scr, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
-        if (buf) cudaFree(buf); (void) cudaGetLastError(); err = "native head: no room for safetensors head"; return false;
+        if (buf) cudaFree(buf);
+        (void) cudaGetLastError(); err = "native head: no room for safetensors head"; return false;
     }
     auto sc = use_i8 ? std::make_shared<std::vector<float>>((size_t) n_out) : std::shared_ptr<std::vector<float>>();
     SafetensorsLoadBatch batch("qwen4exp-head");

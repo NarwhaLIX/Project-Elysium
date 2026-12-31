@@ -127,9 +127,9 @@ jobs:
           true
       - name: Web UI tests
         run: |
-          node serve/tests/test_web_logs.cjs
-          node serve/tests/test_web_monitor.cjs
-          node serve/tests/test_web_config.cjs
+          for f in serve/tests/test_web_*.cjs; do
+            node "$f"
+          done
 
   # One job for every build of the plan: the whole engine ('all') or one model alone (-DBASALT_MODELS). Every build
   # configures, builds and tests alike, and restores the full build's compiler cache; only a full build on main saves one.

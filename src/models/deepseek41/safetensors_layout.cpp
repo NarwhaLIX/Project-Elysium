@@ -314,7 +314,8 @@ bool read_st_dense_tensor(const SafetensorsDir& dir, const std::string& gguf_nam
         if (dot == std::string::npos || !parse_nonneg_int(std::string_view(gguf_name).substr(4, dot - 4), l) ||
             !read_f32_vec(dir, "layers." + std::to_string(l) + ".engram.q_weight", q, err) ||
             !read_f32_vec(dir, "layers." + std::to_string(l) + ".engram.k_weight", k, err) || q.size() != k.size() || q.size() * 4ull != expected_bytes) {
-            if (err.empty()) err = "deepseek41: bad engram_gate"; return false;
+            if (err.empty()) err = "deepseek41: bad engram_gate";
+            return false;
         }
         auto* dst = reinterpret_cast<float*>(out);
         for (size_t i = 0; i < q.size(); ++i) { dst[i] = q[i] * k[i]; if (!std::isfinite(dst[i])) { err = "deepseek41: non-finite engram_gate"; return false; } }
@@ -340,7 +341,8 @@ bool read_st_dense_tensor(const SafetensorsDir& dir, const std::string& gguf_nam
         }
         std::vector<uint8_t> codes, scales;
         if (!dir.read_raw_bytes(hf, codes, err) || !dir.read_raw_bytes(shf, scales, err) || codes.size() != ur * uc || scales.size() != sc_r * sc_c) {
-            if (err.empty()) err = "deepseek41: FP8 byte read mismatch " + hf; return false;
+            if (err.empty()) err = "deepseek41: FP8 byte read mismatch " + hf;
+            return false;
         }
         const int64_t r = (int64_t) ur, c = (int64_t) uc;
         if (ggml_type == (int) kTypeMxfp8) return (uc % 128ull == 0 && ur * (uc / 128ull) * 132ull == expected_bytes) ? fp8_block_to_mxfp8(codes.data(), scales.data(), r, c, out, err) : (err = "deepseek41: MXFP8 size mismatch", false);

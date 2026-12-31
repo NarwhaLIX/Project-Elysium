@@ -185,7 +185,8 @@ void fill_view(const ParsedGeo& g, bool mlp_nv, VirtualGguf& view) {
              {"embedding_scale", g.embed_scale}, {"attention.layer_norm_rms_epsilon", g.rms_eps}, {"rope.freq_base", g.rope_full},
              {"rope.freq_base_swa", g.rope_swa}, {"rope.partial_rotary_factor", g.partial_rotary}, {"final_logit_softcapping", g.softcap}}) M[A + k] = mv_f(v);
     MetaValue swa, toks; swa.type = toks.type = MetaType::ARRAY; swa.elem = MetaType::BOOL; swa.count = (uint64_t) g.n_layers; toks.elem = MetaType::STRING; toks.count = (uint64_t) g.n_vocab;
-    for (bool b : g.swa) swa.items.push_back(mv_b(b)); M[A + "attention.sliding_window_pattern"] = std::move(swa); M["tokenizer.ggml.tokens"] = std::move(toks);
+    for (bool b : g.swa) swa.items.push_back(mv_b(b));
+    M[A + "attention.sliding_window_pattern"] = std::move(swa); M["tokenizer.ggml.tokens"] = std::move(toks);
     if (g.moe) { M[A + "expert_count"] = mv_u((uint32_t) g.n_expert); M[A + "expert_used_count"] = mv_u((uint32_t) g.n_used); M[A + "expert_feed_forward_length"] = mv_u((uint32_t) g.n_ff_exp); }
     const uint64_t E = (uint64_t) g.h, V = (uint64_t) g.n_vocab, FFP = (uint64_t) (mlp_nv ? g.ff : pad128(g.ff));
     const uint32_t mt = mlp_nv ? kTypeNvfp4Planes : kTypeF8;

@@ -70,7 +70,8 @@ bool read_fp8_rows(const SafetensorsDir& dir, StShardCache& cache, const std::st
         }
         if (is_f && (ws->shape.empty() || (ws->shape.size() == 1 && ws->shape[0] == 1) || (ws->shape.size() == 2 && ws->shape[0] == 1 && ws->shape[1] == 1))) {
             float s = 0.0f; if (!dir.read_raw_scalar_f32(base + ".weight_scale", s, err) || !std::isfinite(s)) return false;
-            for (size_t i = 0; i < n; ++i) out[i] = f8_e4m3_to_f32(codes[i]) * s; return true;
+            for (size_t i = 0; i < n; ++i) out[i] = f8_e4m3_to_f32(codes[i]) * s;
+            return true;
         }
         if (is_f && ((ws->shape.size() == 1 && (int64_t) ws->shape[0] == tr) || (ws->shape.size() == 2 && (int64_t) ws->shape[0] == tr && ws->shape[1] == 1))) {
             std::vector<float> sc((size_t) rn); if (!read_float_slice(cache, *ws, (uint64_t) r0, (uint64_t) rn, sc.data(), err)) return false;
