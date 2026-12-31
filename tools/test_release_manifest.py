@@ -71,3 +71,36 @@ def test_stray_file_missing_sidecar_and_empty_folder(tmp_path):
     empty.mkdir()
     with pytest.raises(ValueError, match="no files"):
         rm.manifest("v1.2.3", SHA, empty, meta, 580)
+
+
+def test_prerelease_tag_mismatch_os_extension_and_duplicate_platform(tmp_path):
+    # Pre-release tag v0.11.0-rc1 passes cleanly
+    a, meta = tmp_path / "rc_a", tmp_path / "rc_m"
+    a.mkdir(); meta.mkdir()
+    (a / "basalt-v0.11.0-rc1-linux-x64.tar.gz").write_bytes(b"l")
+    (a / "basalt-v0.11.0-rc1-windows-x64.zip").write_bytes(b"w")
+    (meta / "linux-x64.json").write_text('{"cuda_version": "13.0.2"}')
+    (meta / "windows-x64.json").write_text('{"cuda_version": "13.0.2"}')
+    m = rm.manifest("v0.11.0-rc1", SHA, a, meta, 580)
+    assert m["version"] == "0.11.0-rc1" and m["tag"] == "v0.11.0-rc1"
+    assert [x["platform"] for x in m["assets"]] == ["linux-x64", "windows-x64"]
+
+    # Mismatched archive tag raises ValueError
+    with pytest.raises(ValueError, match="does not match --tag"):
+        rm.manifest("v0.11.0", SHA, a, meta, 580)
+
+    # Wrong OS extension (linux-*.zip and windows-*.tar.gz) raises ValueError
+    for fname in ("basalt-v0.11.0-linux-x64.zip", "basalt-v0.11.0-windows-x64.tar.gz"):
+        bad_ext = tmp_path / f"bad_{fname}"
+        bad_ext.mkdir()
+        (bad_ext / fname).write_bytes(b"x")
+        with pytest.raises(ValueError, match="extension"):
+            rm.manifest("v0.11.0", SHA, bad_ext, meta, 580)
+
+    # Duplicate platform (.tar.gz + .zip for linux-x64) raises ValueError matching "duplicate"
+    dup = tmp_path / "dup"
+    dup.mkdir()
+    (dup / "basalt-v0.11.0-linux-x64.tar.gz").write_bytes(b"1")
+    (dup / "basalt-v0.11.0-linux-x64.zip").write_bytes(b"2")
+    with pytest.raises(ValueError, match="duplicate"):
+        rm.manifest("v0.11.0", SHA, dup, meta, 580)

@@ -98,7 +98,7 @@ const BTBar = (function () {
                        "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
 
   function fetchDiscovered(force = false) {
-    if (typeof fetch !== "function" || discLoading || (discFetched && !force)) return;
+    if (typeof fetch !== "function" || discLoading) return;
     discLoading = true;
     const p = fetch(force ? "api/discovered?refresh=1" : "api/discovered", { cache: "no-store", headers: key() ? { Authorization: `Bearer ${key()}` } : {} });
     if (!p || typeof p.then !== "function") { discLoading = false; return; }
@@ -119,10 +119,21 @@ const BTBar = (function () {
       .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
   }
 
+  function precisionInfo(ps) {
+    const eng = (M && M.engine) || {}, mdl = model();
+    const engKnown = typeof eng.lossy === "string" && eng.lossy.trim() !== "" && (!mdl || !eng.model || mdl === eng.model);
+    const engFast = engKnown ? eng.lossy.trim().split(/[,;\s]+/).includes("--lossy-fp4-prefill") : null;
+    const psKnown = !!(ps && Array.isArray(ps.active_lossy_flags) && ps.purity !== "loading" && ps.purity !== "starting" && ps.purity !== "unverified");
+    const psFast = psKnown ? ps.active_lossy_flags.includes("--lossy-fp4-prefill") : null;
+    return { isFast: engFast !== null ? engFast : Boolean(psFast), knownFast: engFast !== null && psFast !== null && engFast === psFast ? engFast : null };
+  }
+
   function setPrecision(mode) {
     if (precPending || typeof fetch !== "function") return;
     const mdl = model();
     if (!mdl) return;
+    const { knownFast } = precisionInfo(currentPuritySummary());
+    if (knownFast !== null && (mode === "fast") === knownFast) { open = null; precErr = ""; render(); return; }
     precPending = mode; precErr = ""; render();
     fetch("api/precision", {
       method: "POST",
@@ -324,15 +335,15 @@ const BTBar = (function () {
   }
   function purityPop(v, ps) {
     const eng = (M && M.engine) || {}, mdl = model(), supported = !!eng.precision_supported, diag = !!eng.diag_w4a16_prefill;
-    const flags = ps.active_lossy_flags || [], isFast = flags.includes("--lossy-fp4-prefill");
+    const flags = ps.active_lossy_flags || [], { isFast } = precisionInfo(ps);
     const reqBusy = v.busy || (mdl && rowBusy({ id: mdl }, v.live || {})) || !!precPending;
     const dis = !mdl || !supported || reqBusy;
     const why = !mdl ? t("chat.noModel") : diag ? t("quick.precDiagBlocked") : !supported ? t("quick.precUnsupported")
       : reqBusy ? t("models.requestRunningOrQueued") : "";
     const meta = `purity=${ps.purity} · certified=${ps.lossless_certified ? "true" : "false"}` + (flags.length ? ` · flags=${flags.join(", ")}` : "");
     return pp(" pur r", `<div class="pur-h">${esc(t("quick.precision"))}</div><div class="pur-grid">`
-      + `<button type="button" class="pur-card${!isFast ? " on" : ""}" data-k="prec:lossless" data-act="prec" data-id="lossless"${dis ? " disabled" : ""}><b>${esc(t("purity.losslessPill"))}</b><span>${esc(t("purity.losslessDesc"))}</span></button>`
-      + `<button type="button" class="pur-card warn${isFast ? " on" : ""}" data-k="prec:fast" data-act="prec" data-id="fast"${dis ? " disabled" : ""}><b>${esc(t("purity.fastPill"))}</b><span>${esc(t("purity.fastDesc"))}</span></button>`
+      + `<button type="button" class="pur-card${!isFast ? " on" : ""}" data-k="prec:lossless" data-act="prec" data-id="lossless" aria-pressed="${!isFast}"${dis ? " disabled" : ""}><b>${esc(t("purity.losslessPill"))}</b><span>${esc(t("purity.losslessDesc"))}</span></button>`
+      + `<button type="button" class="pur-card warn${isFast ? " on" : ""}" data-k="prec:fast" data-act="prec" data-id="fast" aria-pressed="${isFast}"${dis ? " disabled" : ""}><b>${esc(t("purity.fastPill"))}</b><span>${esc(t("purity.fastDesc"))}</span></button>`
       + `</div>${why ? `<div class="pur-meta">${esc(why)}</div>` : ""}${precErr ? `<div class="pur-err">${esc(precErr)}</div>` : ""}`
       + `<div class="pur-meta">${esc(meta)}</div>`, t("quick.precision"), "dialog");
   }
@@ -411,7 +422,7 @@ const BTBar = (function () {
     const el = e.target.closest("[data-dd],[data-lang],[data-act]");
     if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
-    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; if (open === "model") fetchDiscovered(true); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; if (open === "model") fetchDiscovered(false); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
     // a language pick closes the menu like any other pick; the switch then redraws the console in place
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act, id = el.dataset.id;

@@ -44,6 +44,18 @@ def _align(n: int) -> int:
     return (n + SECTION_ALIGN - 1) // SECTION_ALIGN * SECTION_ALIGN
 
 
+def _unpack_header(head: bytes, path: str) -> tuple:
+    if len(head) < HEADER.size:
+        raise ValueError(f"{path}: truncated .basalt file ({len(head)} bytes; need at least {HEADER.size})")
+    hdr = HEADER.unpack_from(head, 0)
+    magic, _version, n, _file_bytes, part, extra, _, _pack_id = hdr
+    if magic == MAGIC:
+        part_bytes = extra * PART.size if part == 0 else 0
+        if n > MAX_SECTIONS or HEADER.size + n * ENTRY.size + part_bytes > len(head):
+            raise ValueError(f"{path}: truncated .basalt header table")
+    return hdr
+
+
 class Stream:
     """A part of `add_parts` produced on the fly: `size` bytes yielded by the iterable `chunks`."""
 
@@ -222,7 +234,7 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         raise FileNotFoundError(src)
     with open(path, "r+b") as f:
         head = f.read(HEADER_BYTES)
-        magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
+        magic, version, n, file_bytes, _part, _extra, _, _pid = _unpack_header(head, path)
         if n + 1 > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
         if os.path.getsize(path) != file_bytes:
@@ -291,7 +303,7 @@ def undo_append(path: str, undo_dir: str) -> None:
         old_meta = u.read()
     if len(head) != HEADER_BYTES:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
+    magic, version, n, file_bytes, *_rest = _unpack_header(head, undo_dir)
     if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     old_sections: dict[str, tuple[int, int, bytes]] = {}
@@ -337,7 +349,7 @@ class ModelFile:
         self.path = path
         label = os.path.basename(path)
         head = _read_head(path)
-        magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
+        magic, version, n, file_bytes, part, extra, _, pack_id = _unpack_header(head, path)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
         if version not in versions:
@@ -362,7 +374,7 @@ class ModelFile:
                 raise ValueError(f"{name}: missing")
             if os.path.getsize(where) < HEADER_BYTES:
                 raise ValueError(f"{name}: not this pack")
-            h = HEADER.unpack_from(_read_head(where), 0)
+            h = _unpack_header(_read_head(where), name)
             if h[0] != MAGIC or h[1] != VERSION or h[4] != i or h[5] != extra or h[7] != pack_id or pid != pack_id \
                     or h[3] != size:
                 raise ValueError(f"{name}: not this pack")
@@ -615,7 +627,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     first = os.path.join(folder, stem + FIRST_SUFFIX)
     journal = os.path.join(folder, stem + ".split")
     head = _read_head(path)
-    magic, version, n, file_bytes, part, extra, _, _pid = HEADER.unpack_from(head, 0)
+    magic, version, n, file_bytes, part, extra, _, _pid = _unpack_header(head, path)
     if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or part != 0:
         raise ValueError(f"{path}: not part 1 of a version {VERSION} pack")
     entries = []

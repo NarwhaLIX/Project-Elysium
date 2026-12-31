@@ -94,7 +94,7 @@ class RouterStatus:
         swap = self.swap_status()
         ps = aggregate_purity(self, svc, swap)
         live_state = (m.get("live") or {}).get("state")
-        if live_state in ("loading", "unloaded") and ps["purity"] != "lossy":
+        if live_state in ("loading", "unloaded") and ps["purity"] not in ("lossy", "loading"):
             ps = {**ps, "purity": "loading" if live_state == "loading" else "unverified", "lossless_certified": False}
         arch = normalize_arch(getattr(svc, "arch", None))
         diag_w4a16 = any(

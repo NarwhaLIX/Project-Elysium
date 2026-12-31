@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import socket
+from urllib.parse import urlsplit
 
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
@@ -360,3 +361,17 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
                              + ("" if wildcard else " (no wildcards)"))
         out.append(x)
     return out
+
+
+def send_spa_redirect(handler, path: str) -> bool:
+    """Redirect trailing-slash SPA routes (/console/, /api-monitor/) to canonical slashless relative paths."""
+    split = urlsplit(handler.path)
+    if not split.path.endswith("/"):
+        return False
+    n_slash = len(split.path) - len(split.path.rstrip("/"))
+    loc = ("../" * n_slash) + path.lstrip("/") + (f"?{split.query}" if split.query else "")
+    handler.send_response(308)
+    handler.send_header("Location", loc)
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+    return True

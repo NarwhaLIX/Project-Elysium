@@ -26,39 +26,66 @@ def _is_readable_file(path: Path) -> bool:
         return False
 
 
-def safetensors_dir_problem(path: str) -> str | None:
+def _valid_json_file_fast(p: Path, *, markers: tuple[bytes, ...] = ()) -> bool:
+    try:
+        size = p.stat().st_size
+        if size <= 0: return False
+        if size <= 256 << 10: return isinstance(json.loads(p.read_text(encoding="utf-8-sig")), dict)
+        with open(p, "rb") as f:
+            head = f.read(4096)
+            f.seek(max(0, size - 4096))
+            tail = f.read(4096)
+        head = head[3:] if head.startswith(b"\xef\xbb\xbf") else head
+        return head.lstrip().startswith(b"{") and tail.rstrip().endswith(b"}") and (not markers or any(m in head for m in markers))
+    except (OSError, ValueError):
+        return False
+
+
+def safetensors_dir_problem(path: str, *, return_layout: bool = False):
     """Validate an HF .safetensors checkpoint directory for preflight (`start_checks` / `doctor`)."""
+    ret = (lambda prob, lay=None: (prob, lay)) if return_layout else (lambda prob, lay=None: prob)
     root = Path(path)
     try:
         list(os.scandir(root))
     except OSError as e:
-        return f"{path} is a directory that cannot be read ({e.strerror or e})"
+        return ret(f"{path} is a directory that cannot be read ({e.strerror or e})")
     cfg_path = root / "config.json"
     if not cfg_path.is_file() or not _is_readable_file(cfg_path):
-        return f"{path} is a directory without a readable config.json (not a Hugging Face safetensors checkpoint)"
+        return ret(f"{path} is a directory without a readable config.json (not a Hugging Face safetensors checkpoint)")
     try:
         config = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        return f"{path} is a directory with an invalid config.json ({e})"
+        return ret(f"{path} is a directory with an invalid config.json ({e})")
     if not isinstance(config, dict):
-        return f"{path} is a directory whose config.json is not a JSON object"
+        return ret(f"{path} is a directory whose config.json is not a JSON object")
     try:
         layout = resolve_hf_layout(root, config)
-    except ValueError as e:
-        return str(e)
+    except (OSError, ValueError) as e:
+        return ret(str(e))
     tok = tokenizer_path_for(root, layout)
     if tok is None or not _is_readable_file(tok):
         alts = ([*(["tiktoken.model"] if layout.tiktoken_fallback else []),
                  *(["tokenizer-compat/tokenizer.json"] if layout.compat_subdir_fallback else [])])
         hint = f" (or {' / '.join(alts)})" if alts else ""
-        return f"{path} is a directory without a readable tokenizer.json{hint}"
-    if tok.name == "tiktoken.model" and not ((root / "tokenizer_config.json").is_file() and _is_readable_file(root / "tokenizer_config.json")):
-        return f"{path} is a directory with tiktoken.model but no readable tokenizer_config.json"
+        return ret(f"{path} is a directory without a readable tokenizer.json{hint}", layout)
+    if tok.suffix == ".json" and not _valid_json_file_fast(tok, markers=(b'"version"', b'"model"', b'"added_tokens"')):
+        return ret(f"{path} is a directory with an invalid {tok.name}", layout)
+    if tok.name == "tiktoken.model":
+        try:
+            tok_nonempty = tok.stat().st_size > 0
+        except OSError:
+            tok_nonempty = False
+        if not tok_nonempty:
+            return ret(f"{path} is a directory with an empty tiktoken.model", layout)
+        tcfg = root / "tokenizer_config.json"
+        if not (tcfg.is_file() and _valid_json_file_fast(tcfg, markers=())):
+            return ret(f"{path} is a directory with tiktoken.model but no readable tokenizer_config.json", layout)
     if layout.shards:
-        return None if all(_is_readable_file(s) for s in layout.shards) else f"{path} is a directory with unreadable .safetensors shard(s)"
+        return ret(None if all(_is_readable_file(s) for s in layout.shards)
+                   else f"{path} is a directory with unreadable .safetensors shard(s)", layout)
     if layout.index_path is not None:
-        return None if _is_readable_file(layout.index_path) else f"{path} is a directory with an unreadable {layout.index_path.name}"
-    return f"{path} is a directory without *.safetensors shards or model.safetensors.index.json"
+        return ret(f"{path}: metadata only (0 .safetensors shards on disk)", layout)
+    return ret(f"{path} is a directory without *.safetensors shards or model.safetensors.index.json", layout)
 
 
 def _hf_sampling(root: Path) -> dict:

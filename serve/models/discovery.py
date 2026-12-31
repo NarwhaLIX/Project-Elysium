@@ -1,7 +1,7 @@
 """Read-only local Hugging Face cache & .basalt model discovery, short-name CLI resolution, and `basalt models`."""
 from __future__ import annotations
 
-import argparse, difflib, hashlib, json, os, re, sys, threading, time
+import argparse, difflib, hashlib, json, os, re, struct, sys, threading, time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,14 +140,19 @@ def _classify_hf_dir(snap: Path, name: str, short_name: str, cards: list[dict], 
     arch = next((v.strip() for v in (tc.get("model_type"), (cfg or {}).get("model_type")) if isinstance(v, str) and v.strip()), None)
     if not arch and isinstance(cfg, dict) and isinstance(cfg.get("architectures"), list) and cfg["architectures"]:
         arch = str(cfg["architectures"][0])
-    arch, size_bytes = arch or "unknown", 0
+    arch, size_bytes, prob, layout = arch or "unknown", 0, None, None
     try:
-        prob = safetensors_dir_problem(str(snap))
+        try:
+            res = safetensors_dir_problem(str(snap), return_layout=True)
+        except TypeError:
+            res = safetensors_dir_problem(str(snap))
+        prob, layout = res if isinstance(res, tuple) else (res, None)
     except (OSError, ValueError, KeyError, TypeError) as e:
         prob = str(e)
-    if prob is None and cfg is not None:
+    if prob is None and (layout is not None or cfg is not None):
         try:
-            layout = resolve_hf_layout(snap, cfg)
+            if layout is None:
+                layout = resolve_hf_layout(snap, cfg)
             arch = layout.arch
             if not layout.shards:
                 status, reason = "incomplete", "metadata only (0 .safetensors shards on disk)"
@@ -182,11 +187,19 @@ def _classify_basalt(path: Path, cards: list[dict], ram_bytes: int | None) -> Di
             sys.path.insert(0, td)
         try:
             from model_file import ModelFile
-            got = (json.loads(ModelFile(str(path)).read("meta")).get("gguf_kv") or {}).get("general.architecture")
-            if isinstance(got, str) and got.strip():
-                arch = got.strip()
-        except Exception:  # noqa: BLE001
-            pass
+            mf = ModelFile(str(path))
+        except (OSError, ValueError, struct.error) as e:
+            status, reason = "incomplete", str(e)
+        else:
+            if "meta" in mf.sections:
+                try:
+                    meta = json.loads(mf.read("meta"))
+                    kv = meta.get("gguf_kv") if isinstance(meta, dict) else None
+                    got = kv.get("general.architecture") if isinstance(kv, dict) else None
+                    if isinstance(got, str) and got.strip():
+                        arch = got.strip()
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
     stem = path.name[:-len("-01.basalt")] if path.name.endswith("-01.basalt") else path.stem
     oid = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
     clean_reason = _redact_paths(reason, (str(path), real), stem)
@@ -247,25 +260,45 @@ class DiscoveryRegistry:
                  include_hf: bool = True, include_default_local: bool = True):
         self._extra_dirs, self._ttl_s, self._environ = tuple(extra_dirs or ()), ttl_s, environ
         self._include_hf, self._include_default_local = include_hf, include_default_local
-        self._lock, self._entries, self._at = threading.Lock(), None, 0.0
+        self._cond, self._entries, self._at, self._flight = threading.Condition(), None, 0.0, None
 
     def snapshot(self, *, force: bool = False) -> list[DiscoveredModel]:
-        with self._lock:
+        with self._cond:
             if not force and self._entries is not None and (time.monotonic() - self._at) < self._ttl_s:
                 return list(self._entries.values())
-        items = discover_models(extra_dirs=self._extra_dirs, environ=self._environ,
-                                include_hf=self._include_hf, include_default_local=self._include_default_local)
-        fresh = {m.id: m for m in items}
-        with self._lock:
+            if self._flight is not None:
+                flight = self._flight
+                self._cond.wait_for(lambda: flight["done"])
+                if flight["err"] is not None:
+                    raise flight["err"]
+                return list(flight["items"])
+            flight = {"done": False, "items": None, "err": None}
+            self._flight = flight
+        try:
+            items = discover_models(extra_dirs=self._extra_dirs, environ=self._environ,
+                                    include_hf=self._include_hf, include_default_local=self._include_default_local)
+            fresh = {m.id: m for m in items}
+        except BaseException as e:
+            with self._cond:
+                flight["err"], flight["done"] = e, True
+                if self._flight is flight:
+                    self._flight = None
+                self._cond.notify_all()
+            raise
+        with self._cond:
             self._entries, self._at = fresh, time.monotonic()
+            flight["items"], flight["done"] = list(fresh.values()), True
+            if self._flight is flight:
+                self._flight = None
+            self._cond.notify_all()
             return list(fresh.values())
 
     def lookup(self, model_id: str) -> DiscoveredModel | None:
-        with self._lock:
+        with self._cond:
             entries = self._entries
         if entries is None:
             self.snapshot(force=False)
-            with self._lock:
+            with self._cond:
                 entries = self._entries or {}
         return entries.get(model_id)
 
@@ -335,6 +368,11 @@ def resolve_cli_argv(argv: list[str], *, extra_dirs=(), environ: dict[str, str] 
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
     ap = argparse.ArgumentParser(prog="basalt models", description="Discover local Hugging Face and .basalt models.")
     ap.add_argument("--all", action="store_true", help="Include models that need conversion or are incomplete.")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print discovered models as JSON.")

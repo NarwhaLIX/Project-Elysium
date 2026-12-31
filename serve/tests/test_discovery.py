@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +13,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import model_file as mf_mod
 
 from serve import config, handler, router_ux, server, start_checks
 from serve.engine.mock import MockEngine
@@ -98,8 +105,9 @@ class DiscoveryTests(unittest.TestCase):
             (rb / "snapshots").mkdir(parents=True)
         _make_hf_dir(self.hub / "models--meta--ZeroShards" / "snapshots" / "s0", with_shard=False)
         _make_hf_dir(self.hub / "models--other--LlamaOld" / "snapshots" / "s1", arch="llama")
-        (self.local / "Split-01.basalt").write_bytes(b"a" * 1000)
-        (self.local / "Split-02.basalt").write_bytes(b"b" * 2000)
+        pid = b"\x11" * 32
+        (self.local / "Split-01.basalt").write_bytes(mf_mod.build_header(0, 1, pid, mf_mod.HEADER_BYTES, [], [mf_mod.HEADER_BYTES], version=mf_mod.VERSION))
+        (self.local / "Split-02.basalt").write_bytes(mf_mod.build_header(1, 1, pid, mf_mod.HEADER_BYTES, [], version=mf_mod.VERSION))
         _make_hf_dir(self.local / "LocalHF", shard_bytes=256)
         _make_hf_dir(self.local / "LocalMetaOnly", with_shard=False)
 
@@ -152,6 +160,54 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(discovery.resolve_cli_argv(bypass, environ=env, include_default_local=False), bypass)
         missing = str(self.root / "gone.basalt")
         self.assertEqual(discovery.resolve_cli_argv(["--model", missing], environ=env, include_default_local=False), ["--model", missing])
+
+    def test_corrupt_basalt_hf_singleflight_and_cp1252_cli(self):
+        # P2-16: 0-byte, 32-byte, garbage .basalt, corrupt dense shard-0, and invalid tokenizer.json -> incomplete
+        (self.local / "Zero.basalt").write_bytes(b"")
+        (self.local / "Short.basalt").write_bytes(b"BASALTMF" + b"\x00" * 24)
+        (self.local / "Garbage.basalt").write_bytes(b"not-a-basalt-file" * 10)
+        bad_shard = _make_hf_dir(self.hub / "models--bad--CorruptShard" / "snapshots" / "s1")
+        (bad_shard / "model.safetensors").write_bytes(b"\xff\xff")
+        bad_tok = _make_hf_dir(self.hub / "models--bad--CorruptTok" / "snapshots" / "s1")
+        (bad_tok / "tokenizer.json").write_text("{broken json", encoding="utf-8")
+        items = discovery.discover_models(extra_dirs=[self.local], environ={"HF_HUB_CACHE": str(self.hub)},
+                                          include_default_local=False, cards=[], ram_bytes=None)
+        by_name = {m.short_name: m for m in items}
+        for nm in ("Zero", "Short", "Garbage", "bad/CorruptShard", "bad/CorruptTok"):
+            self.assertEqual(by_name[nm].status, "incomplete", nm)
+
+        # P2-27: 4 concurrent DiscoveryRegistry.snapshot() calls invoke discover_models ONCE + recover after error
+        reg = discovery.DiscoveryRegistry(extra_dirs=[self.local], environ={"HF_HUB_CACHE": str(self.hub)},
+                                          include_default_local=False, ttl_s=60.0)
+        calls, gate, entered = [0], threading.Event(), threading.Event()
+        def slow_discover(**_kw):
+            calls[0] += 1
+            entered.set()
+            gate.wait(5)
+            return [by_name["Zero"]]
+        with mock.patch.object(discovery, "discover_models", side_effect=slow_discover):
+            out = []
+            ts = [threading.Thread(target=lambda: out.append(reg.snapshot())) for _ in range(4)]
+            [t.start() for t in ts]
+            self.assertTrue(entered.wait(5))
+            time.sleep(0.05)
+            gate.set()
+            [t.join(5) for t in ts]
+        self.assertEqual((calls[0], len(out)), (1, 4))
+        reg_err = discovery.DiscoveryRegistry(include_hf=False, include_default_local=False)
+        with mock.patch.object(discovery, "discover_models", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                reg_err.snapshot()
+        with mock.patch.object(discovery, "discover_models", return_value=[]):
+            self.assertEqual(reg_err.snapshot(), [])
+
+        # P1-09: discovery.main exits 0 under redirected cp1252 stdout with CJK/emoji model name
+        u_dir = self.root / "u_models"
+        _make_hf_dir(u_dir / "模型_🚀")
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0", "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+        proc = subprocess.run([sys.executable, "-m", "serve.models.discovery", "--dir", str(u_dir)],
+                              capture_output=True, env=env, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
 
 
 class IdleAndDynamicLoaderTests(unittest.TestCase):

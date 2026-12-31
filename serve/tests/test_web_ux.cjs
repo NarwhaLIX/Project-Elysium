@@ -48,6 +48,12 @@ const quick = require("../web/quick-config.js");
   const s64 = conn.buildSnippets({ apiRoot: "http://127.0.0.1:8080", model: "qwen", ctx: 65536, apiKeyNeeded: false, shell: "bash" });
   assert.ok(!s64.claude.code.includes("CLAUDE_CODE_SIMPLE"), "CLAUDE_CODE_SIMPLE omitted when ctx > 40960");
   assert.ok(s64.claude.code.includes("'basalt-local'"));
+  assert.equal(s64.claude.cli, "basalt connect claude --exec");
+  assert.equal(s64.codex.cli, "basalt connect codex --exec");
+  // P2-26: non-default port / host passes quoted --url in CLI one-liners
+  const s9090 = conn.buildSnippets({ apiRoot: "http://127.0.0.1:9090", model: "qwen", ctx: 65536, apiKeyNeeded: false, shell: "bash" });
+  assert.equal(s9090.claude.cli, "basalt connect claude --url 'http://127.0.0.1:9090' --exec");
+  assert.equal(s9090.codex.cli, "basalt connect codex --url 'http://127.0.0.1:9090' --exec");
 
   // Verify requests: protocol-native headers & disabled thinking across all 3 protocols
   const vClaude = conn.buildVerifyRequest("claude", "/llm", "qwen", "sk-secret-raw");
@@ -199,6 +205,23 @@ const quick = require("../web/quick-config.js");
   );
   assert.deepEqual(w, { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] });
   assert.equal(bench.worstPurity(null, null), null);
+
+  // P2-03: share.fitText edge cases (empty, <=0, fits, surrogate emoji truncation, tiny maxW) + LTR & long clamping
+  const mockX = { measureText: s => ({ width: Array.from(String(s)).length * 10 }) };
+  assert.equal(share.fitText(mockX, "", 100), "");
+  assert.equal(share.fitText(mockX, "abc", 0), "");
+  assert.equal(share.fitText(mockX, "abc", 5), "");
+  assert.equal(share.fitText(mockX, "abc", 30), "abc");
+  assert.equal(share.fitText(mockX, "🚀🔥✨🌟", 30), "🚀🔥\u2026");
+  const cLong = makeCanvas();
+  share.drawBest(cLong, {
+    model: "M".repeat(200), dec: 100, pre: 2000, gpu: "G".repeat(200), cpu: "C".repeat(200),
+    date: "1 Jan 2026", build: "B".repeat(200),
+    purity: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--flag-" + "x".repeat(160)] },
+  });
+  assert.equal(cLong.getContext("2d").direction, "ltr");
+  assert.ok(cLong.texts.some(s => s.startsWith("M") && s.endsWith("\u2026")));
+  assert.ok(cLong.texts.some(s => s.startsWith("LOSSY:") && s.endsWith("\u2026")));
 }
 
 // ---- 3. topbar.js: PS5-03 co-resident purity_summary badge + .brand data-view="chat" + Connect button ----
@@ -249,6 +272,48 @@ const quick = require("../web/quick-config.js");
 
   ctx.BTBar.setPage("console");
   assert.ok(bar.innerHTML.includes('data-act="chat"'), "chat drawer button shown on console view");
+
+  // P2-25 & P2-27: topbar dropdown uses non-forcing api/discovered; single-model idempotent precision fires 0 POSTs;
+  // co-resident split-brain delegates safely to backend without locking out!
+  let clickFn = null;
+  const fetches = [];
+  const bar2 = { innerHTML: "", addEventListener(k, f) { if (k === "click") clickFn = f; }, contains: () => false, querySelector: () => null };
+  const ctx2 = {
+    document: { addEventListener() {}, activeElement: null },
+    window: { addEventListener() {} }, location: { host: "127.0.0.1:8080" },
+    CSS: { escape: x => x }, BTLock: { key: () => "" }, console,
+    BTI18N: { t: k => en.strings[k] || k, names: { en: "English" }, lang: "en", onChange() {} },
+    fetch: (url, opts) => { fetches.push({ url, method: (opts && opts.method) || "GET", body: opts && opts.body }); return Promise.resolve({ ok: true, json: async () => ({ models: [] }) }); },
+  };
+  vm.runInNewContext(web("topbar.js") + "\nglobalThis.BTBar = BTBar;", ctx2);
+  ctx2.BTBar.init(bar2, "chat");
+  ctx2.BTBar.update({
+    live: { state: "idle", slots: {} },
+    engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true },
+    models: [{ id: "A", status: { value: "loaded" } }],
+    purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+  });
+  const clickEl = el => clickFn({ target: { closest: () => el } });
+  const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
+  (async () => {
+    clickEl({ dataset: { dd: "model" }, getAttribute: () => null }); await flush();
+    clickEl({ dataset: { dd: "model" }, getAttribute: () => null });
+    clickEl({ dataset: { dd: "model" }, getAttribute: () => null }); await flush();
+    assert.deepEqual(fetches.filter(f => f.url.startsWith("api/discovered")).map(f => f.url), ["api/discovered", "api/discovered"]);
+    clickEl({ dataset: { dd: "purity" }, getAttribute: () => null });
+    assert.ok(bar2.innerHTML.includes('aria-pressed="true"') && bar2.innerHTML.includes('aria-pressed="false"'));
+    clickEl({ dataset: { act: "prec", id: "lossless" }, getAttribute: () => null });
+    assert.equal(fetches.filter(f => f.url === "api/precision").length, 0);
+    for (const [st, mode, wantN] of [
+      [{ engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true }, models: [{ id: "A", status: { value: "loaded" } }, { id: "B", status: { value: "loaded" } }], purity_summary: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] } }, "lossless", 1],
+      [{ engine: { model: "A", lossy: "", purity: "unverified", precision_supported: true }, models: [{ id: "A", status: { value: "loaded" } }], purity_summary: { purity: "unverified", lossless_certified: false, active_lossy_flags: [] } }, "lossless", 2],
+      [{ engine: { model: "A", lossy: "--lossy-fp4-prefill", purity: "lossy", precision_supported: true }, models: [{ id: "A", asleep: true, status: { value: "loaded" } }, { id: "B", status: { value: "loaded" } }], purity_summary: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] } }, "fast", 3],
+    ]) {
+      ctx2.BTBar.update({ live: { state: "idle", slots: {} }, ...st });
+      clickEl({ dataset: { act: "prec", id: mode }, getAttribute: () => null }); await flush();
+      assert.equal(fetches.filter(f => f.url === "api/precision").length, wantN);
+    }
+  })().catch(e => { console.error(e); process.exit(1); });
 }
 
 // ---- 4. quick-config.js: JSONC strip, idle hardware_static guard, target fallback, gpu-mode co-update ----
@@ -288,6 +353,37 @@ const quick = require("../web/quick-config.js");
   assert.ok(css.includes("body.locked.chat-page #chat.docked"), "lock screen hides docked chat");
   assert.ok(css.includes("body.chat-page.cfg-on:has(#chat.docked) .cfgm"), "settings modal padding override present");
   assert.ok(css.includes("body.chat-page.cfg-on:has(#chat.docked) .price.ask"), "confirm modal position override present");
+}
+
+// ---- 6. P2-07 (app.js), P2-25 (quick-config.js), P2-29 & P3-09(2) (chat.js) ----
+{
+  const appSrc = web("app.js");
+  assert.ok(appSrc.includes('(models.length === 0 && !(M.startup && M.startup.state === "starting"))'), "app.js handles 0-model idle");
+
+  let qcClick = null;
+  const qcPosts = [], qcEl = { innerHTML: "", hidden: false, addEventListener(k, f) { if (k === "click") qcClick = f; } };
+  let curM = { live: { state: "idle", slots: { total: 1, active: 0 } }, engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true },
+               models: [{ id: "A", status: { value: "loaded" } }], purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] } };
+  const qcCtx = { document: {}, BTI18N: { t: k => k, onChange() {} }, BTChat: { auth: () => ({}) }, BTBar: { snapshot: () => curM, model: () => "A" },
+                  fetch: async (url, opts) => { qcPosts.push({ url, body: opts.body }); return { ok: true, json: async () => ({}) }; } };
+  vm.runInNewContext(web("quick-config.js") + "\nglobalThis.BTQuickConfig = BTQuickConfig;", qcCtx);
+  const fCtx = { file: { revision: "r1", text: "{}", why: "" }, draft: "{}" };
+  qcCtx.BTQuickConfig.bind(qcEl, () => fCtx); qcCtx.BTQuickConfig.render(qcEl, fCtx);
+  const qcBtn = m => ({ target: { closest: () => ({ dataset: { qprec: m }, getAttribute: () => null, hasAttribute: () => false }) } });
+  (async () => {
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
+    qcClick(qcBtn("lossless")); assert.equal(qcPosts.length, 0);
+    curM = { ...curM, purity_summary: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] } };
+    qcClick(qcBtn("lossless")); await flush();
+    curM = { ...curM, engine: { model: "A", lossy: "", purity: "unverified", precision_supported: true }, purity_summary: { purity: "unverified", lossless_certified: false, active_lossy_flags: [] } };
+    qcClick(qcBtn("lossless")); await flush();
+    assert.equal(qcPosts.length, 2, "quick-config split-brain & unverified delegate to backend");
+  })().catch(e => { console.error(e); process.exit(1); });
+
+  const chatSrc = web("chat.js");
+  assert.ok(chatSrc.includes('d.format === "direct-hf" || d.format === "safetensors"'), "chat.js labels direct-hf as Direct-HF");
+  assert.ok(chatSrc.includes('<div class="er" role="alert">${chatEsc(discError.msg)}</div>'), "chat.js renders discError alert");
+  assert.ok(chatSrc.includes("if (target()) discError = null;"), "chat.js clears discError once a model loads");
 }
 
 console.log("Web UX tests: passed");

@@ -140,6 +140,8 @@ $parent = Split-Path -Parent $fullInstall
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 $tmp = Join-Path $parent ('.elysium-install-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tmp) | Out-Null
+$preserveTmp = $false; $movedOld = $false; $installSucceeded = $false
+$backup = Join-Path $tmp 'prev'
 try {
     $zipPath = Join-Path $tmp $assetName
     Write-Host "[Project Elysium] Downloading $assetName..."
@@ -164,23 +166,26 @@ try {
     if ($cbMaj -ne $ltMaj) { throw "Staged cuBLAS major mismatch: $($cb[0].Name) vs $($lt[0].Name)." }
 
     # 4. Atomic swap preserving user config
-    $backup = Join-Path $tmp 'prev'
-    $hadPrev = Test-Path -LiteralPath $fullInstall
-    if ($hadPrev) {
+    $prevItem = Get-Item -LiteralPath $fullInstall -Force -ErrorAction SilentlyContinue
+    if ($null -ne $prevItem) {
+        if (-not $prevItem.PSIsContainer -or ($prevItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to replace non-directory or reparse point at $fullInstall."
+        }
         foreach ($cfg in @('basalt_config.json', 'basalt_config.prev.json')) {
             $srcCfg = Join-Path $fullInstall $cfg
-            if (Test-Path -LiteralPath $srcCfg -PathType Leaf) { Copy-Item -LiteralPath $srcCfg -Destination (Join-Path $stagedRoot $cfg) -Force }
+            $cfgItem = Get-Item -LiteralPath $srcCfg -Force -ErrorAction SilentlyContinue
+            if ($null -ne $cfgItem -and -not $cfgItem.PSIsContainer -and -not ($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Copy-Item -LiteralPath $srcCfg -Destination (Join-Path $stagedRoot $cfg) -Force
+            }
         }
-        Move-Item -LiteralPath $fullInstall -Destination $backup
-    }
-    try {
-        Move-Item -LiteralPath $stagedRoot -Destination $fullInstall
-    } catch {
-        if ($hadPrev -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $fullInstall)) {
-            Move-Item -LiteralPath $backup -Destination $fullInstall -ErrorAction SilentlyContinue
+        try {
+            [IO.Directory]::Move($fullInstall, $backup)
+        } catch {
+            throw "Cannot replace $fullInstall because a file is in use; stop running basalt processes and close shells inside $fullInstall before upgrading: $($_.Exception.Message)"
         }
-        throw
+        $movedOld = $true
     }
+    [IO.Directory]::Move($stagedRoot, $fullInstall)
 
     # 5. Pinned SHA-256-verified uv 0.12.19 bootstrap (zero remote script piping)
     $uvCmd = Get-Command uv -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
@@ -212,8 +217,32 @@ try {
         if ($null -ne $prevUvEnv) { $env:UV_PROJECT_ENVIRONMENT = $prevUvEnv }
         if ($null -ne $prevVenv) { $env:VIRTUAL_ENV = $prevVenv }
     }
+    $installSucceeded = $true
 } finally {
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($movedOld -and -not $installSucceeded) {
+        if (Test-Path -LiteralPath $fullInstall) {
+            $failedDir = Join-Path $tmp 'failed'
+            for ($i = 0; $i -lt 3; $i++) {
+                try { [IO.Directory]::Move($fullInstall, $failedDir); break } catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (Test-Path -LiteralPath $fullInstall) {
+                Remove-Item -LiteralPath $fullInstall -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $restored = $false
+        if (Test-Path -LiteralPath $backup) {
+            for ($i = 0; $i -lt 3; $i++) {
+                try { [IO.Directory]::Move($backup, $fullInstall); $restored = $true; break } catch { Start-Sleep -Milliseconds 250 }
+            }
+        }
+        if (-not $restored) {
+            $preserveTmp = $true
+            Write-Warning "Rollback failed; previous installation preserved at $backup"
+        }
+    }
+    if (-not $preserveTmp) {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 6. User PATH update (zero admin) & doctor check

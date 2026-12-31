@@ -21,6 +21,7 @@ function buildSnippets({ apiRoot, model, ctx, apiKeyNeeded, shell }) {
   const mdl = connClean(model || "basalt"), maxCtx = Math.max(1024, Number(ctx) || 32768);
   const maxOut = Math.max(4096, Math.min(32768, Math.floor(maxCtx / 8)));
   const token = apiKeyNeeded ? "<YOUR_API_KEY>" : "basalt-local", sh = shell === "pwsh" ? "pwsh" : "bash";
+  const urlArg = root !== "http://127.0.0.1:8080" ? " --url " + (sh === "pwsh" ? quotePwsh(root) : quoteBash(root)) : "";
   const fmtEnv = pairs => pairs.map(([k, v]) => sh === "pwsh" ? `$env:${k} = ${quotePwsh(v)}` : `export ${k}=${quoteBash(v)}`).join("\n");
 
   const claudePairs = [
@@ -31,7 +32,7 @@ function buildSnippets({ apiRoot, model, ctx, apiKeyNeeded, shell }) {
     ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"], ["DISABLE_AUTOUPDATER", "1"], ["DISABLE_TELEMETRY", "1"],
   ];
   if (maxCtx <= 40960) claudePairs.push(["CLAUDE_CODE_SIMPLE", "1"]);
-  const claude = { code: fmtEnv(claudePairs), cli: "basalt connect claude --exec" };
+  const claude = { code: fmtEnv(claudePairs), cli: `basalt connect claude${urlArg} --exec` };
 
   const codexToml = [
     `model = ${JSON.stringify(mdl)}`, 'model_provider = "basalt"',
@@ -40,7 +41,7 @@ function buildSnippets({ apiRoot, model, ctx, apiKeyNeeded, shell }) {
     'wire_api = "responses"', 'env_key = "OPENAI_API_KEY"', "stream_idle_timeout_ms = 600000",
     "", "[model_providers.basalt.capabilities]", 'remote_compaction = "unsupported"',
   ].join("\n");
-  const codex = { code: codexToml, env: fmtEnv([["OPENAI_API_KEY", token]]), cli: "basalt connect codex --exec" };
+  const codex = { code: codexToml, env: fmtEnv([["OPENAI_API_KEY", token]]), cli: `basalt connect codex${urlArg} --exec` };
 
   const chatBody = JSON.stringify({ model: mdl, messages: [{ role: "user", content: "Hello" }] });
   const openaiCode = sh === "pwsh"

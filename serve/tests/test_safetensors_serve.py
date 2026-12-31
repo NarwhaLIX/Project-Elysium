@@ -155,7 +155,7 @@ class SafetensorsServeTests(unittest.TestCase):
         self.assertEqual(model_file_problems([self._setting(ok_dir)]), [])
 
         ok_compat = _write_hf_dir(self.dir / "compat", config=DENSE_CFG, tokenizer=_make_tokenizer_json(),
-                                  compat_tokenizer=True, shard=False, index=True)
+                                  compat_tokenizer=True, shard=True, index=False)
         self.assertEqual(model_file_problems([self._setting(ok_compat)]), [])
 
         empty = self.dir / "empty"
@@ -666,7 +666,45 @@ class SafetensorsServeTests(unittest.TestCase):
         d_meta = _write_hf_dir(self.dir / "q35m_meta", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(), shard=False)
         wm = {k: "model-00001-of-00001.safetensors" for k in _q35moe_nvfp4_hdr()}
         (d_meta / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
-        self.assertEqual(model_file_problems([self._setting(d_meta)]), [])
+        probs_meta = model_file_problems([self._setting(d_meta)])
+        self.assertEqual(len(probs_meta), 1)
+        self.assertIn("metadata only", probs_meta[0])
+
+    def test_modelfile_truncated_corrupt_hf_and_30_shard_indexed_probe(self):
+        td = str(Path(__file__).resolve().parents[2] / "tools")
+        if td not in sys.path: sys.path.insert(0, td)
+        from model_file import HEADER, MAGIC, ModelFile
+        from serve.engine.safetensors_dir import safetensors_dir_problem
+        from serve.models import hf_layouts
+
+        for name, data in (("z.basalt", b""), ("s.basalt", b"BASALTMF" + b"\x00" * 24),
+                           ("t.basalt", HEADER.pack(MAGIC, 2, 5, 64, 0, 0, b"\0" * 6, b"\0" * 32))):
+            p = self.dir / name; p.write_bytes(data)
+            with self.assertRaises(ValueError, msg=name): ModelFile(str(p))
+
+        d_corrupt = _write_hf_dir(self.dir / "dense_bad_st", config=DENSE_CFG, tokenizer=_make_tokenizer_json())
+        (d_corrupt / "model-00001-of-00001.safetensors").write_bytes(b"\x01\x02")
+        self.assertIsNotNone(safetensors_dir_problem(str(d_corrupt)))
+
+        d_badtok = _write_hf_dir(self.dir / "dense_bad_tok", config=DENSE_CFG, tokenizer=_make_tokenizer_json())
+        (d_badtok / "tokenizer.json").write_text("{not valid", encoding="utf-8")
+        self.assertIn("invalid tokenizer.json", safetensors_dir_problem(str(d_badtok)) or "")
+        (d_badtok / "tokenizer.json").write_bytes(b"NOT_JSON" + b" " * (300 << 10))
+        self.assertIn("invalid tokenizer.json", safetensors_dir_problem(str(d_badtok)) or "")
+
+        d30 = _write_hf_dir(self.dir / "q35m_30", config=MOE_VLM_CFG, tokenizer=_make_tokenizer_json(), shard=False)
+        l0_hdr, wm = _q35moe_nvfp4_hdr(), {}
+        for i in range(1, 31):
+            sname = f"model-{i:05d}-of-00030.safetensors"
+            shdr = l0_hdr if i == 1 else {f"model.language_model.layers.{i}.mlp.gate.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 0]}}
+            (d30 / sname).write_bytes(_pack_st_hdr(shdr))
+            for k in shdr: wm[k] = sname
+        (d30 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
+        with mock.patch.object(hf_layouts, "_read_st_header", wraps=hf_layouts._read_st_header) as spy:
+            prob, layout = safetensors_dir_problem(str(d30), return_layout=True)
+        self.assertIsNone(prob)
+        self.assertEqual(len(layout.shards), 30)
+        self.assertLessEqual(spy.call_count, 2)
 
 
 if __name__ == "__main__":

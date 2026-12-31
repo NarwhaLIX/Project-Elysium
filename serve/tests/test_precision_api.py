@@ -384,6 +384,41 @@ class PrecisionHttpAndLifecycle(unittest.TestCase):
         idle_port = self._serve(idle_r)
         self.assertEqual(_http(idle_port, "POST", "/api/precision", {"mode": "fast"}, _own_headers(idle_port))[0], 404)
 
+    def test_idempotent_toggle_skips_reload_swap_and_parked_eviction_and_unverified_reloads(self):
+        svc_a, eng_a = _make_svc("A", arch="qwen35moe", loaded=True)
+        svc_b, eng_b = _make_svc("B", arch="qwen35moe", loaded=True)
+        svc_a.gpu_indices, svc_b.gpu_indices = [0], [1]
+        r = Router([svc_a, svc_b], cache_mib=4096)
+        r.active[svc_a] = None
+        eng_b.asleep = True
+        r.cache.add(svc_b, 512)
+        swap_seen = []
+        orig_notify = r.cv.notify_all
+        def watch_notify():
+            if r.swap is not None:
+                swap_seen.append(dict(r.swap))
+            return orig_notify()
+        r.cv.notify_all = watch_notify
+        port = self._serve(r)
+        # 1. Idempotent lossless on already-lossless loaded A: 200, 0 unload/restart, 0 swap transition
+        c, b = _http(port, "POST", "/api/precision", {"model": "A", "mode": "lossless"}, _own_headers(port))
+        self.assertEqual((c, eng_a.unload_calls, eng_a.restart_calls, swap_seen), (200, 0, 0, []))
+        self.assertTrue(b["purity"]["lossless_certified"])
+        # 2. Idempotent lossless on parked B: 200, 0 parked eviction, 0 swap transition
+        c_b, _ = _http(port, "POST", "/api/precision", {"model": "B", "mode": "lossless"}, _own_headers(port))
+        self.assertEqual((c_b, eng_b.discard_calls, swap_seen), (200, 0, []))
+        self.assertIn(svc_b, r.cache)
+        # 3. Loaded engine with unverified/missing info["lossy"] must NOT short-circuit on lossless
+        eng_a.info = {}
+        c_u, _ = _http(port, "POST", "/api/precision", {"model": "A", "mode": "lossless"}, _own_headers(port))
+        self.assertEqual((c_u, eng_a.unload_calls, eng_a.restart_calls), (200, 1, 1))
+        self.assertTrue(len(swap_seen) >= 1)
+        # 4. Non-idempotent fast on parked B still obeys park_lock -> fifo and evicts cleanly
+        c_bf, _ = _http(port, "POST", "/api/precision", {"model": "B", "mode": "fast"}, _own_headers(port))
+        self.assertEqual(c_bf, 200)
+        self.assertNotIn(svc_b, r.cache)
+        self.assertIn("--lossy-fp4-prefill", eng_b.spawn[1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,8 @@ _Q4_SHAPES = {(2560, 24, 48, 128, 640, 320), (2048, 16, 32, 256, 512, 320), (204
 _MAX_HEADER_BYTES = 256 << 20
 _MG_L0_RELS = ("self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+_PROBE_PREFIXES = ("embed.", "head.", "lm_head.", "model.embed_tokens.", "model.language_model.embed_tokens.",
+                   "layers.0.", "model.layers.0.", "model.language_model.layers.0.")
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,23 @@ def _read_st_header(path: Path) -> dict:
 
 def _load_tensor_meta(shards: tuple[Path, ...], index_path: Path | None) -> tuple[dict, bool]:
     if shards:
+        if index_path is not None:
+            wm = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}
+            if isinstance(wm, dict) and wm:
+                meta = {k: {} for k in wm}
+                base = index_path.parent
+                by_rel = {sp.relative_to(base).as_posix(): sp for sp in shards if sp.is_relative_to(base)}
+                probe, seen = [], set()
+                for k, v in wm.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.startswith(_PROBE_PREFIXES):
+                        sp = by_rel.get(Path(v).as_posix())
+                        if sp is not None and sp not in seen:
+                            seen.add(sp); probe.append(sp)
+                for sp in (probe or [shards[0]]):
+                    for k, v in _read_st_header(sp).items():
+                        if k != "__metadata__" and isinstance(v, dict):
+                            meta[k] = v
+                return meta, False
         return {k: v for sp in shards for k, v in _read_st_header(sp).items() if k != "__metadata__" and isinstance(v, dict)}, False
     wm = (json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}) if index_path else {}
     return ({k: {} for k in wm} if isinstance(wm, dict) else {}), True
@@ -269,6 +288,8 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
     if arch in ("qwen35", "qwen35moe"):
         if arch == "qwen35moe" and (shards or index_path is not None):
             _check_qwen35moe_experts(root, shards, index_path)
+        elif shards:
+            _read_st_header(shards[0])
         return HfLayout(arch=arch, pre="qwen35", text_config=text_cfg, shards=shards, index_path=index_path, allow_ignore_merges=False, compat_subdir_fallback=True)
     if arch == "museglimmer":
         if shards or index_path is not None: _check_museglimmer_nvfp4(root, config, shards, index_path)
@@ -276,6 +297,8 @@ def resolve_hf_layout(root: Path, config: dict) -> HfLayout:
                         allow_ignore_merges=True, expected_split_regex=MUSEGLIMMER_SPLIT, compat_subdir_fallback=False)
     if arch == "inkling2":
         _check_inkling2(root, text_cfg)
+        if shards:
+            _read_st_header(shards[0])
         uv = int(text_cfg.get("unpadded_vocab_size") or text_cfg.get("vocab_size") or 0)
         return HfLayout(arch="inkling2", pre="inkling2", text_config=text_cfg, shards=shards, index_path=index_path,
                         allow_ignore_merges=True, expected_split_regex=MUSEGLIMMER_SPLIT, compat_subdir_fallback=False, unpadded_vocab_size=uv)

@@ -82,8 +82,9 @@ def probe_server(url: str, api_key: str | None = None, timeout: float = 2.0) -> 
         m = next((r for r in rows if isinstance(r, dict) and r.get("id") == chosen), rows[0])
         ctx = int(m.get("context_length") or (m.get("meta") or {}).get("n_ctx") or 0) if isinstance(m, dict) else 0
     h = health if isinstance(health, dict) else {}
+    idle = h.get("status") == "idle" and chosen is None
     return {"online": online, "health_code": h_code, "models_code": m_code, "status": h.get("status", "offline"),
-            "model": chosen or "basalt", "context": ctx if ctx > 0 else DEFAULT_CTX,
+            "model": None if idle else (chosen or "basalt"), "context": 0 if idle else (ctx if ctx > 0 else DEFAULT_CTX),
             "api_key_required": bool(h.get("api_key")), "purity": h.get("purity"),
             "lossless_certified": bool(h.get("lossless_certified")), "models": ids}
 
@@ -277,11 +278,11 @@ def _wire_headers(target: str, api_key: str | None) -> dict[str, str]:
 def _stream_pong_check(target: str, base: str, model: str, api_key: str | None, timeout: float = 30.0) -> dict:
     prompt = "Reply with exactly one word: pong"
     ep, payload = (
-        (f"{base}/v1/messages", {"model": model, "max_tokens": 256, "stream": True, "messages": [{"role": "user", "content": prompt}]}) if target == "claude"
-        else (f"{base}/v1/responses", {"model": model, "stream": True, "max_output_tokens": 256, "input": prompt}) if target == "codex"
-        else (f"{base}/v1/chat/completions", {"model": model, "max_tokens": 256, "stream": True, "messages": [{"role": "user", "content": prompt}]}))
+        (f"{base}/v1/messages", {"model": model, "max_tokens": 256, "stream": True, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": prompt}]}) if target == "claude"
+        else (f"{base}/v1/responses", {"model": model, "stream": True, "max_output_tokens": 256, "reasoning": {"effort": "none"}, "input": prompt}) if target == "codex"
+        else (f"{base}/v1/chat/completions", {"model": model, "max_tokens": 256, "stream": True, "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": prompt}]}))
     req = urllib.request.Request(ep, data=json.dumps(payload).encode("utf-8"), headers=_wire_headers(target, api_key), method="POST")
-    t0, t_first, pieces, chunks, usage_tokens = time.perf_counter(), None, [], 0, 0
+    t0, t_first, pieces, chunks, usage_tokens, server_tps = time.perf_counter(), None, [], 0, 0, 0.0
     try:
         with _opener(ep).open(req, timeout=timeout) as resp:
             status = resp.status
@@ -291,27 +292,52 @@ def _stream_pong_check(target: str, base: str, model: str, api_key: str | None, 
                 try: ev = json.loads(body)
                 except ValueError: continue
                 if not isinstance(ev, dict): continue
-                txt = ""
+                tm = ev.get("timings") if isinstance(ev.get("timings"), dict) else (ev.get("response") or {}).get("timings") if isinstance(ev.get("response"), dict) else None
+                if isinstance(tm, dict):
+                    tps = tm.get("predicted_per_second")
+                    if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps > 0:
+                        server_tps = float(tps)
+                txt, any_tok = "", False
                 if target == "claude":
-                    if ev.get("type") == "content_block_delta" and (ev.get("delta") or {}).get("type") == "text_delta": txt = str((ev.get("delta") or {}).get("text") or "")
+                    dl = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+                    if ev.get("type") == "content_block_delta":
+                        if dl.get("type") == "text_delta": txt = str(dl.get("text") or ""); any_tok = bool(txt)
+                        elif dl.get("type") == "thinking_delta": any_tok = bool(dl.get("thinking"))
                     elif ev.get("type") == "message_delta": usage_tokens = int((ev.get("usage") or {}).get("output_tokens") or usage_tokens)
                 elif target == "codex":
-                    if ev.get("type") == "response.output_text.delta": txt = str(ev.get("delta") or "")
-                    elif ev.get("type") == "response.completed": usage_tokens = int(((ev.get("response") or {}).get("usage") or {}).get("output_tokens") or usage_tokens)
+                    et = ev.get("type")
+                    if et == "response.output_text.delta": txt = str(ev.get("delta") or ""); any_tok = bool(txt)
+                    elif et in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"): any_tok = bool(ev.get("delta"))
+                    elif et == "response.completed": usage_tokens = int(((ev.get("response") or {}).get("usage") or {}).get("output_tokens") or usage_tokens)
                 else:
                     ch = (ev.get("choices") or [{}])[0]
-                    txt = str((ch.get("delta") or {}).get("content") or "") if isinstance(ch, dict) else ""
+                    dl = (ch.get("delta") or {}) if isinstance(ch, dict) else {}
+                    txt = str(dl.get("content") or "")
+                    any_tok = bool(txt or dl.get("reasoning_content") or dl.get("reasoning"))
                     if isinstance(ev.get("usage"), dict): usage_tokens = int(ev["usage"].get("completion_tokens") or usage_tokens)
-                if txt:
+                if any_tok:
                     t_first = time.perf_counter() if t_first is None else t_first
-                    pieces.append(txt); chunks += 1
+                    chunks += 1
+                if txt: pieces.append(txt)
         t_end = time.perf_counter()
-    except (urllib.error.HTTPError, OSError, ValueError) as e:
-        return {"ok": False, "status": getattr(e, "code", 0), "text": "", "ttft_ms": None, "tok_s": None, "error": str(e)}
+    except urllib.error.HTTPError as e:
+        raw = e.read(1 << 16).decode("utf-8", "replace")
+        msg = raw.strip()
+        try:
+            doc = json.loads(raw)
+            if isinstance(doc, dict):
+                err = doc.get("error")
+                msg = (err.get("message") if isinstance(err, dict) else err) or msg
+        except ValueError: pass
+        return {"ok": False, "status": e.code, "text": "", "ttft_ms": None, "tok_s": None, "error": str(msg or e)}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "status": 0, "text": "", "ttft_ms": None, "tok_s": None, "error": str(e)}
     text = "".join(pieces).strip()
     ttft_ms = round(((t_first if t_first is not None else t_end) - t0) * 1000.0, 1)
     toks = usage_tokens if usage_tokens > 0 else chunks
-    tok_s = round(toks / max(t_end - (t_first if t_first is not None else t0), 1e-4), 1) if toks > 0 else 0.0
+    tok_s = (round(server_tps, 1) if server_tps > 0 else
+             round((toks - 1) / (t_end - t_first), 1) if toks > 1 and t_first is not None and (t_end - t_first) >= 0.005 else
+             round(toks / max(t_end - t0, 1e-4), 1) if toks > 0 else 0.0)
     ok = status == 200 and "pong" in text.lower()
     return {"ok": ok, "status": status, "text": text, "ttft_ms": ttft_ms, "tok_s": tok_s, "error": "" if ok else f"expected 'pong' in assistant text, got {text!r}"}
 
@@ -369,6 +395,9 @@ def config_path_for(target: str, home: Path | None = None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try: stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception: pass  # noqa: BLE001
     raw = list(sys.argv[1:] if argv is None else argv)
     own, extra = (raw[:raw.index("--")], raw[raw.index("--") + 1:]) if "--" in raw else (raw, [])
     ap = argparse.ArgumentParser(prog="basalt connect", description="Connect CLI coding agents to a local Basalt server.")
@@ -386,24 +415,30 @@ def main(argv: list[str] | None = None) -> int:
     try: base_url = validate_url(args.url or (f"http://127.0.0.1:{args.port}" if args.port else DEFAULT_URL))
     except ValueError as e: print(f"basalt connect: error: {e}", file=sys.stderr); return 2
     info = probe_server(base_url, args.api_key)
-    model, context = args.model or info["model"], info["context"]
+    status = info.get("status")
+    gen_model = args.model or info.get("model") or "basalt"
+    gen_ctx = info["context"] if (info.get("context") or 0) > 0 else DEFAULT_CTX
     if args.target is None:
         if args.do_check: args.target = "curl"
         elif args.do_write or args.do_exec: print("basalt connect: error: name a target (claude, codex, opencode, curl)", file=sys.stderr); return 2
         else:
-            st = f"online ({info['status']}, model={model}, ctx={context})" if info["online"] else "offline"
+            st = ("offline" if not info["online"] else
+                  "online (idle, no model loaded)" if status == "idle" and not info.get("model") else
+                  f"online ({status or 'ok'}, model={gen_model}, ctx={gen_ctx})")
             print(json.dumps({"url": base_url, **info}, indent=2) if args.as_json else f"Server {base_url}: {st}\nRun: basalt connect [claude|codex|opencode|curl]")
             return 0
     if args.do_check:
-        res = run_check(args.target, base_url, model, args.api_key)
+        res = run_check(args.target, base_url, gen_model, args.api_key)
         p, tc = res["stream_pong"], res["tool_call"]
+        ttft_s = "n/a" if p["ttft_ms"] is None else f"{p['ttft_ms']} ms"
+        tps_s = "n/a" if p["tok_s"] is None else f"{p['tok_s']} tok/s"
         print(json.dumps(res, indent=2) if args.as_json else
-              f"[{args.target}] stream pong: {'PASS' if p['ok'] else 'FAIL'} (ttft={p['ttft_ms']} ms, {p['tok_s']} tok/s)" + (f" -- {p['error']}" if p["error"] else "")
+              f"[{args.target}] stream pong: {'PASS' if p['ok'] else 'FAIL'} (ttft={ttft_s}, {tps_s})" + (f" -- {p['error']}" if p["error"] else "")
               + f"\n[{args.target}] tool call:   {'PASS' if tc['ok'] else 'FAIL'} (tool={tc['tool']}, city={tc['city']})" + (f" -- {tc['error']}" if tc["error"] else ""))
         return 0 if res["ok"] else 1
     if args.do_exec:
         if not (exe := _find_tool(args.target)): print(f"basalt connect: error: {args.target!r} executable not found on PATH", file=sys.stderr); return 1
-        try: cmd, extra_env = build_exec_invocation(args.target, base_url, model, context, args.api_key, extra, exe)
+        try: cmd, extra_env = build_exec_invocation(args.target, base_url, gen_model, gen_ctx, args.api_key, extra, exe)
         except ValueError as e: print(f"basalt connect: error: {e}", file=sys.stderr); return 2
         return subprocess.call(cmd, env={**os.environ, **extra_env})
     if args.do_write:
@@ -411,22 +446,22 @@ def main(argv: list[str] | None = None) -> int:
             dest = config_path_for(args.target)
             real = dest.resolve(strict=False) if dest.is_symlink() else dest
             old = real.read_text(encoding="utf-8") if real.exists() else None
-            new_text = (merge_claude_settings(old, claude_env(base_url, model, context, args.api_key)) if args.target == "claude"
-                        else merge_codex_toml(old, base_url, model, context) if args.target == "codex"
-                        else merge_opencode_json(old, base_url, model, context, args.api_key))
+            new_text = (merge_claude_settings(old, claude_env(base_url, gen_model, gen_ctx, args.api_key)) if args.target == "claude"
+                        else merge_codex_toml(old, base_url, gen_model, gen_ctx) if args.target == "codex"
+                        else merge_opencode_json(old, base_url, gen_model, gen_ctx, args.api_key))
             res = atomic_write_config(dest, new_text, dry_run=args.dry_run, secrets=(args.api_key,) if args.api_key else ())
         except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
             print(f"basalt connect: error: {e}", file=sys.stderr); return 1
         print(json.dumps(res, indent=2) if args.as_json else
               f"{res['action']}: {res['path']}" + (f" (backup: {res['backup']})" if res["backup"] else "") + (f"\n{res['diff']}" if args.dry_run and res["diff"] else ""))
         return 0
-    if args.target == "claude": print(_format_env_exports(claude_env(base_url, model, context, args.api_key), args.shell))
+    if args.target == "claude": print(_format_env_exports(claude_env(base_url, gen_model, gen_ctx, args.api_key), args.shell))
     elif args.target == "codex":
-        top, block = codex_toml_block(base_url, model, context)
+        top, block = codex_toml_block(base_url, gen_model, gen_ctx)
         print(_format_env_exports({"OPENAI_API_KEY": args.api_key or "basalt-local"}, args.shell)
               + "\n\n# ~/.codex/config.toml\n" + "\n".join(f"{k} = {top[k]}" for k in _CODEX_TOP_KEYS) + "\n\n" + block, end="")
-    elif args.target == "opencode": print(merge_opencode_json(None, base_url, model, context, args.api_key), end="")
-    else: print(_curl_snippets(base_url, model, args.api_key, args.shell))
+    elif args.target == "opencode": print(merge_opencode_json(None, base_url, gen_model, gen_ctx, args.api_key), end="")
+    else: print(_curl_snippets(base_url, gen_model, args.api_key, args.shell))
     return 0
 
 

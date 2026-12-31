@@ -118,11 +118,14 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
 
   function precisionState(M) {
     const eng = (M && M.engine) || {}, ps = (M && M.purity_summary) || {}, live = (M && M.live) || {};
-    const flags = Array.isArray(ps.active_lossy_flags) ? ps.active_lossy_flags : [];
-    const model = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || eng.model || "";
+    const mdl = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || eng.model || "";
     const active = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
-    const fast = flags.includes("--lossy-fp4-prefill") || (typeof eng.lossy === "string" && eng.lossy.includes("--lossy-fp4-prefill"));
-    return { model, fast, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
+    const engKnown = typeof eng.lossy === "string" && eng.lossy.trim() !== "" && (!mdl || !eng.model || mdl === eng.model);
+    const engFast = engKnown ? eng.lossy.trim().split(/[,;\s]+/).includes("--lossy-fp4-prefill") : null;
+    const psKnown = !!(ps && Array.isArray(ps.active_lossy_flags) && ps.purity !== "loading" && ps.purity !== "starting" && ps.purity !== "unverified");
+    const psFast = psKnown ? ps.active_lossy_flags.includes("--lossy-fp4-prefill") : null;
+    const knownFast = engFast !== null && psFast !== null && engFast === psFast ? engFast : null;
+    return { model: mdl, fast: engFast !== null ? engFast : Boolean(psFast), knownFast, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
   }
 
   function render(el, ctx) {
@@ -173,7 +176,7 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
 
   async function applyPrecision(mode, el, ctx) {
     const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null, pr = precisionState(M);
-    if (!pr.model || busyPrec) return;
+    if (!pr.model || busyPrec || (pr.knownFast !== null && (mode === "fast") === pr.knownFast)) return;
     busyPrec = true; precMsg = t("ui.loadingEllipsis"); precBad = false; render(el, ctx);
     try {
       const hdr = { "Content-Type": "application/json", ...(typeof BTChat !== "undefined" && BTChat ? BTChat.auth() : {}) };

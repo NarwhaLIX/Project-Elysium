@@ -23,11 +23,27 @@ function purityStampSpec(p){
  if(tier==="unverified-upstream")return{text:"EXACT DEFAULTS \u00b7 UNVERIFIED ARCH",fg:"#CBD5E1",bg:"rgba(148,163,184,.14)",stroke:"rgba(148,163,184,.45)"};
  return{text:"UNVERIFIED PURITY",fg:"#F5C36B",bg:"rgba(245,158,11,.16)",stroke:"rgba(245,195,107,.55)"};
 }
+function fitText(x, text, maxW) {
+ const s = String(text ?? "");
+ if (!s || maxW <= 0) return "";
+ if (x.measureText(s).width <= maxW) return s;
+ const ell = "\u2026";
+ if (x.measureText(ell).width > maxW) return "";
+ const chars = Array.from(s);
+ let lo = 0, hi = chars.length;
+ while (lo < hi) {
+  const mid = (lo + hi + 1) >> 1;
+  if (x.measureText(chars.slice(0, mid).join("") + ell).width <= maxW) lo = mid;
+  else hi = mid - 1;
+ }
+ return chars.slice(0, lo).join("") + ell;
+}
 function drawPurityStamp(x,L,y,p){
  const s=purityStampSpec(p);
  x.font='600 14px "Geist Mono"';
- const tw=x.measureText(s.text).width,pw=Math.min(tw+24,1040),ph=28,r=6;
+ const txt=fitText(x,s.text,1016),pw=Math.min(x.measureText(txt).width+24,1040),ph=28,r=6;
  x.save();
+ x.direction="ltr";
  x.beginPath();
  x.moveTo(L+r,y);x.lineTo(L+pw-r,y);x.quadraticCurveTo(L+pw,y,L+pw,y+r);
  x.lineTo(L+pw,y+ph-r);x.quadraticCurveTo(L+pw,y+ph,L+pw-r,y+ph);
@@ -36,7 +52,7 @@ function drawPurityStamp(x,L,y,p){
  x.fillStyle=s.bg;x.fill();
  x.strokeStyle=s.stroke;x.lineWidth=1.2;x.stroke();
  x.fillStyle=s.fg;x.textBaseline="alphabetic";x.textAlign="left";
- x.fillText(s.text,L+12,y+19);
+ x.fillText(txt,L+12,y+19);
  x.restore();
 }
 const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3,0]],[[0,2]],[[0,1],[3,2]],[[0,1]],[[3,1]],[[2,1]],[[3,2]],null];
@@ -91,11 +107,12 @@ function drawBench(c,d){
  const W=1200,H=630,x=c.getContext("2d");
  cardTerrain(c);
  const L=72;
+ x.direction="ltr";
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
  x.font='700 58px Geist';x.fillText("Project Elysium",L+84,115);
- x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
- x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
+ x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(fitText(x,d.model,W-2*L),L,196);
+ x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(fitText(x,d.gpu,W-2*L),L,232);
  drawPurityStamp(x,L,248,d.purity||null);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
  const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill (16K)"]];
@@ -106,7 +123,7 @@ function drawBench(c,d){
   x.font='500 24px "Geist Mono"';x.fillStyle="#E9ECEE";x.textAlign="right";x.fillText(n(r.tps,id==="prefill"?0:1),L+390,y);x.textAlign="left";
   x.font='400 24px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",L+404,y);});
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
- x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
+ x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(fitText(x,d.build?`${d.date}  \u00b7  ${d.build}`:d.date,W-2*L-170),L,592);
  x.textAlign="right";x.fillText("Project Elysium",W-L,592);x.textAlign="left";
 }
 
@@ -115,25 +132,26 @@ function drawBest(c,d){
  cardTerrain(c);
  // text (left zone)
  const L=72;
+ x.direction="ltr";
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
  x.font='700 58px Geist';x.fillText("Project Elysium",L+84,115);x.fillStyle="#E9ECEE";
- x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
+ x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(fitText(x,d.model,W-2*L),L,214);
  drawPurityStamp(x,L,236,d.purity||null);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
   const w=x.measureText(val).width;x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",sx+w+12,398)};
  stat(L,"Best decode",d.dec == null ? "-" : d.dec.toLocaleString("en-US"));
  stat(L+450,"Best prefill",d.pre == null ? "-" : d.pre.toLocaleString("en-US"));
- x.font='500 24px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,488);
- x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";if(d.cpu)x.fillText(d.cpu,L,522);
+ x.font='500 24px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(fitText(x,d.gpu,W-2*L),L,488);
+ x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";if(d.cpu)x.fillText(fitText(x,d.cpu,W-2*L),L,522);
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
- x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
+ x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(fitText(x,d.build?`${d.date}  \u00b7  ${d.build}`:d.date,W-2*L-170),L,592);
  x.textAlign="right";x.fillText("Project Elysium",W-L,592);x.textAlign="left";
 }
 
 const drawCard=(c,d)=>d.bench?drawBench(c,d):drawBest(c,d);
-if (typeof module !== "undefined") module.exports = { ramp, purityStampSpec, drawPurityStamp, drawBest, drawBench, drawCard };
+if (typeof module !== "undefined") module.exports = { ramp, fitText, purityStampSpec, drawPurityStamp, drawBest, drawBench, drawCard };
 
 const BTShare = (typeof document === "undefined") ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);

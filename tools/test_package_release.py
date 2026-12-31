@@ -281,6 +281,11 @@ def test_release_workflow_manifest_and_ci_plan_contracts(tmp_path):
     assert re.search(r'^  CUDA_VERSION: "[0-9]+\.[0-9]+', yml, re.M)
     assert "--bundle-cublas-dir" in yml
     assert "dist/* release.json tools/install.ps1 tools/install.sh" in yml
+    sign_block = re.search(r'if \[ -n "\$SIGN_KEY" \]; then(.*?)\n          fi', yml, re.S)
+    assert sign_block is not None
+    sb = sign_block.group(1)
+    assert "apt-get update" in sb and "--no-install-recommends minisign" in sb
+    assert "umask 077" in sb and "trap 'rm -f \"$RUNNER_TEMP/sign.key\"' EXIT INT TERM" in sb
     bash = _find_bash()
     if bash:
         m = re.search(r"- name: Package\n(?:[^\n]*\n){1,4}?        run: \|\n((?:          [^\n]*\n)+)", yml)

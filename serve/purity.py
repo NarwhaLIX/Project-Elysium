@@ -126,8 +126,11 @@ def health_payload(router: Any, shared: Any, retry_after_s: int) -> tuple[int, d
     purity = aggregate_purity(router, shown, swap)
     loaded = bool(shown.loaded())
     loading = bool(shown.loading)
-    if (loading or not loaded) and purity["purity"] != "lossy":
-        purity = {**purity, "purity": "loading" if loading else "unverified", "lossless_certified": False}
+    replicas_fn = getattr(router, "replicas_for", None)
+    group = (replicas_fn(shown) or (shown,)) if callable(replicas_fn) else (shown,)
+    any_loading = loading or any(bool(getattr(r, "loading", False)) for r in group)
+    if (any_loading or not loaded) and purity["purity"] not in ("lossy", "loading"):
+        purity = {**purity, "purity": "loading" if any_loading else "unverified", "lossless_certified": False}
     body = {
         "status": "ok",
         "max_context": shown.engine.max_context,

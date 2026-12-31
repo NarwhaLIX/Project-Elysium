@@ -1,6 +1,7 @@
 """GET /metrics and GET /api/logs - what the stats page reads - and the telemetry behind /metrics' hardware."""
 import collections
 import ctypes
+import http.client
 import json
 import os
 import stat
@@ -74,6 +75,32 @@ class Http(unittest.TestCase):
         self.assertEqual(self.call(path, body)[0], 200)
 
     # --- /metrics
+    def test_trailing_slash_spa_redirects(self):
+        port = self.httpd.server_address[1]
+        for req_path, want_loc in (
+            ("/console/?a=1", "../console?a=1"),
+            ("/api-monitor/?id=42", "../api-monitor?id=42"),
+            ("/console///", "../../../console"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request("GET", req_path)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 308, req_path)
+                self.assertEqual(resp.getheader("Location"), want_loc, req_path)
+            finally:
+                conn.close()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/console")
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertIn(b"<!doctype html>", body.lower())
+        finally:
+            conn.close()
+
     def test_the_contract(self):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)

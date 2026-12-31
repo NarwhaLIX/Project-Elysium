@@ -8,6 +8,7 @@ import time
 from serve.config import engine_flags_of, parse_settings
 from serve.flag_table import load as load_flag_table
 from serve.models import normalize_arch
+from serve.purity import parse_lossy_flags
 from serve.service_core import Outcome
 
 LOSSY_FP4_ARCHS = frozenset(load_flag_table()["engine"]["lossy-fp4-prefill"]["flag"]["models"])
@@ -56,6 +57,21 @@ def _clear_purity_info(engine) -> None:
     if isinstance(info, dict):
         info.pop("lossy", None)
         info.pop("purity", None)
+
+
+def _replica_is_fast(engine) -> bool | None:
+    sp = getattr(engine, "spawn", None)
+    if isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list):
+        return "--lossy-fp4-prefill" in sp[1]
+    return bool(engine.lossy_fp4_prefill) if hasattr(engine, "lossy_fp4_prefill") else None
+
+
+def _loaded_replica_matches_fast(engine, fast: bool) -> bool:
+    info = getattr(engine, "info", None)
+    raw = info.get("lossy") if isinstance(info, dict) else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return False
+    return ("--lossy-fp4-prefill" in parse_lossy_flags(raw)) is fast
 
 
 class RouterUx:
@@ -127,17 +143,39 @@ class RouterUx:
             if self.busy[svc] > 0 or any(t.svc is svc for t in self.queue):
                 return Outcome("busy", "a request is running or queued for this model")
             self._unloading = svc
-            self.swap = {"svc": svc, "from": svc.model, "victims": [svc], "phase": "precision", "since": time.time()}
             self.cv.notify_all()
         try:
-            # Step 1: evict parked replicas strictly under park_lock BEFORE acquiring any r.fifo.
+            # Phase 1: idle probe & idempotency check (NO park_lock, NO self.swap flash).
+            held_fifo: list = []
+            try:
+                for r in replicas:
+                    if not r.fifo.acquire(blocking=False):
+                        return Outcome("busy", "a request is running or queued")
+                    held_fifo.append(r)
+                for r in replicas:
+                    with r.status_lock:
+                        if r.live_reqs or r.status.get("busy") or r.status.get("queued"):
+                            return Outcome("busy", "a request is running or queued")
+                if (all(_replica_is_fast(r.engine) is fast for r in replicas)
+                        and all(_loaded_replica_matches_fast(r.engine, fast) for r in replicas if r.loaded())):
+                    for r in replicas:
+                        if not r.loaded(): _clear_purity_info(r.engine)
+                    return "ok"
+            finally:
+                for r in reversed(held_fifo): r.fifo.release()
+            # Phase 2: mutating swap — strict park_lock -> r.fifo -> ctl lock order.
+            with self.cv:
+                if self.stopping or self.slept or self._sleep_control or self.paused:
+                    return Outcome("busy", "server is stopping")
+                self.swap = {"svc": svc, "from": svc.model, "victims": [svc], "phase": "precision", "since": time.time()}
+                self.cv.notify_all()
             if self.cache is not None:
                 with self.park_lock:
                     self.prune()
                     for r in replicas:
                         if r in self.cache:
                             self._evict(r, "precision change")
-            held_fifo: list = []
+            held_fifo = []
             held_ctl: dict[int, object] = {}
             try:
                 for r in replicas:

@@ -230,8 +230,10 @@ jobs:
           python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
           cat release.json
           if [ -n "$SIGN_KEY" ]; then
-            sudo apt-get install -y minisign
-            printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+            trap 'rm -f "$RUNNER_TEMP/sign.key"' EXIT INT TERM
+            ( umask 077; rm -f "$RUNNER_TEMP/sign.key"; printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key" )
             minisign -S -s "$RUNNER_TEMP/sign.key" -m release.json -x release.json.minisig -t "project-elysium $TAG"
             rm -f "$RUNNER_TEMP/sign.key"
             echo "MANIFEST_SIGNED=1" >> "$GITHUB_ENV"

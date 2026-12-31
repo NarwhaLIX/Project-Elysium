@@ -13,10 +13,28 @@ BIN_DIR="$HOME/.local/bin"
 NO_PATH=0
 DRY_RUN=0
 TMP_DIR=""
+BACKUP=""
+HAD_PREV=0
+SWAPPED=0
+INSTALL_DONE=0
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
-cleanup() { if [ -n "${TMP_DIR:-}" ]; then rm -rf -- "$TMP_DIR"; fi; }
+cleanup() {
+  trap '' INT TERM
+  if [ "$INSTALL_DONE" -eq 0 ] && [ "$SWAPPED" -eq 1 ] && [ "$HAD_PREV" -eq 1 ] && [ -n "$BACKUP" ] && [ -e "$BACKUP" ]; then
+    if [ -e "$INSTALL_DIR" ]; then
+      mv -- "$INSTALL_DIR" "$TMP_DIR/failed" 2>/dev/null || rm -rf -- "$INSTALL_DIR" 2>/dev/null || true
+    fi
+    if [ -e "$INSTALL_DIR" ] || ! mv -- "$BACKUP" "$INSTALL_DIR"; then
+      printf 'install.sh: WARNING: rollback failed; backup preserved at %s\n' "$BACKUP" >&2
+      return 0
+    fi
+  fi
+  if [ -n "${TMP_DIR:-}" ]; then rm -rf -- "$TMP_DIR" 2>/dev/null || true; fi
+}
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -188,17 +206,15 @@ done
 [ "$cb_count" -eq 1 ] && [ "$lt_count" -eq 1 ] && [ "$cb_maj" = "$lt_maj" ] || die "staged release must include matching app-local bin/libcublas.so.<M> and bin/libcublasLt.so.<M>"
 
 # 5. Atomic swap preserving user config
-BACKUP="$TMP_DIR/prev"; HAD_PREV=0
+BACKUP="$TMP_DIR/prev"; HAD_PREV=0; SWAPPED=0
+if [ -L "$INSTALL_DIR" ] || { [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; }; then die "refusing to replace non-directory or symlink at $INSTALL_DIR"; fi
 if [ -e "$INSTALL_DIR" ]; then
   for cfg in basalt_config.json basalt_config.prev.json; do
     if [ -f "$INSTALL_DIR/$cfg" ] && [ ! -L "$INSTALL_DIR/$cfg" ]; then cp -p -- "$INSTALL_DIR/$cfg" "$STAGED_ROOT/$cfg"; fi
   done
-  mv -- "$INSTALL_DIR" "$BACKUP"; HAD_PREV=1
+  mv -- "$INSTALL_DIR" "$BACKUP"; HAD_PREV=1; SWAPPED=1
 fi
-if ! mv -- "$STAGED_ROOT" "$INSTALL_DIR"; then
-  if [ "$HAD_PREV" -eq 1 ] && [ -e "$BACKUP" ] && [ ! -e "$INSTALL_DIR" ]; then mv -- "$BACKUP" "$INSTALL_DIR" || true; fi
-  die "failed to install into $INSTALL_DIR"
-fi
+mv -- "$STAGED_ROOT" "$INSTALL_DIR" || die "failed to install into $INSTALL_DIR"
 
 # 6. Pinned SHA-256-verified uv 0.12.19 bootstrap (zero remote script piping)
 if command -v uv >/dev/null 2>&1; then
@@ -225,7 +241,8 @@ printf '[Project Elysium] Syncing Python server environment (.venv)...\n'
 
 # 7. Safe shell-escaped app-local cuBLAS dynamic-loader wrappers & doctor check
 write_wrapper() {
-  local name="$1" target="$2" dst="$BIN_DIR/$name"
+  local name="$1" target="$2"
+  local dst="$BIN_DIR/$name"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'BASE=%q\n' "$INSTALL_DIR"
@@ -240,6 +257,9 @@ if [ "$NO_PATH" -eq 0 ]; then
   write_wrapper basalt basalt
   write_wrapper basalt-bench basalt-bench
   case ":$PATH:" in *":$BIN_DIR:"*) ;; *) printf 'Add to PATH: export PATH="$HOME/.local/bin:$PATH"\n' ;; esac
+fi
+INSTALL_DONE=1
+if [ "$NO_PATH" -eq 0 ]; then
   "$BIN_DIR/basalt" doctor || true
 else
   LD_LIBRARY_PATH="$INSTALL_DIR/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$INSTALL_DIR/bin/basalt" doctor || true

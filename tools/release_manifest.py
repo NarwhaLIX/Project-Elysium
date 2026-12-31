@@ -17,8 +17,10 @@ import re
 import sys
 from pathlib import Path
 
-TAG = re.compile(r"v(\d+\.\d+\.\d+)")
-ARCHIVE = re.compile(r"basalt-v\d+\.\d+\.\d+-(?P<platform>[a-z0-9-]+)\.(?:tar\.gz|zip)")
+TAG = re.compile(r"v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)")
+ARCHIVE = re.compile(
+    r"basalt-(?P<tag>v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-(?P<platform>(?:linux|windows)-[a-z0-9-]+)\.(?P<ext>tar\.gz|zip)"
+)
 
 
 def sha256_of(path: Path) -> str:
@@ -38,12 +40,19 @@ def manifest(tag: str, commit: str, assets: Path, meta: Path, min_driver: int) -
     files = sorted(p for p in assets.iterdir() if p.is_file())
     if not files:
         raise ValueError(f"{assets} holds no files")
-    out = []
+    out, seen_platforms = [], set()
     for p in files:
         a = ARCHIVE.fullmatch(p.name)
         if not a:
             raise ValueError(f"{p.name} is not a release archive (basalt-<tag>-<platform>.tar.gz or .zip)")
-        platform = a["platform"]
+        if a["tag"] != tag:
+            raise ValueError(f"{p.name}: archive tag {a['tag']!r} does not match --tag {tag!r}")
+        platform, ext = a["platform"], a["ext"]
+        if platform in seen_platforms:
+            raise ValueError(f"duplicate platform {platform!r}")
+        seen_platforms.add(platform)
+        if (platform.startswith("windows-") and ext != "zip") or (platform.startswith("linux-") and ext != "tar.gz"):
+            raise ValueError(f"{p.name}: archive extension .{ext} does not match platform {platform!r}")
         sidecar = meta / f"{platform}.json"
         if not sidecar.is_file():
             raise ValueError(f"{sidecar} is missing: the build of {p.name} wrote no toolkit version")

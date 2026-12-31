@@ -660,7 +660,8 @@ function draw() {
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
   const models = M.models || [];
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
-  const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
+  const none = (models.length === 0 && !(M.startup && M.startup.state === "starting"))
+    || (models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading"));
   drawTotals(M.totals);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);

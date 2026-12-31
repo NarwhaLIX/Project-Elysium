@@ -368,7 +368,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
   let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
   let picking = false;    // the header's model menu is open
-  let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", lastEmptySig = "";
+  let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", discError = null, lastEmptySig = "";
   // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
@@ -584,11 +584,12 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         + `<button type="button" class="btn q sm" data-conn="openai">API curl</button></div></div>`;
     }
     const cards = discModels.length ? `<div class="nil-cards">${discModels.map(d => {
-      const meta = [d.format === "safetensors" ? "Direct-HF" : d.format || "", d.size_gib ? `${d.size_gib} GiB` : "", d.fit || ""].filter(Boolean).join(" · ");
+      const meta = [(d.format === "direct-hf" || d.format === "safetensors") ? "Direct-HF" : d.format || "", d.size_gib ? `${d.size_gib} GiB` : "", d.fit || ""].filter(Boolean).join(" · ");
       return `<div class="nil-card"><div class="nc-info"><span class="nc-name">${chatEsc(d.short_name || d.name)}</span>${meta ? `<span class="nc-meta">${chatEsc(meta)}</span>` : ""}</div>`
         + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${discLoadingId ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("chat.loadAndChat"))}</button></div>`;
     }).join("")}</div>` : `<div class="nil-sub">${chatEsc(t("chat.pickCardHint"))}</div>`;
-    return `<div class="nil" data-empty="unloaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt=""><div class="nil-title">${chatEsc(t("chat.noModel"))}</div></div>${cards}</div>`;
+    const errHtml = discError ? `<div class="er" role="alert">${chatEsc(discError.msg)}</div>` : "";
+    return `<div class="nil" data-empty="unloaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt=""><div class="nil-title">${chatEsc(t("chat.noModel"))}</div></div>${cards}${errHtml}</div>`;
   }
   function fetchDiscovered() {
     if (discDone || discBusy || target() || !(docked || S.open) || document.body.classList.contains("locked") || typeof fetch !== "function") return;
@@ -599,9 +600,17 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   function loadDiscoveredModel(id) {
     if (!id || discLoadingId || typeof fetch !== "function") return;
-    discLoadingId = id; draw(false);
+    discLoadingId = id; discError = null; draw(false);
     fetch("api/models/load-discovered", { method: "POST", headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify({ id }) })
-      .then(r => { if (r && r.ok) discDone = false; }).catch(() => {}).finally(() => { discLoadingId = ""; draw(false); });
+      .then(async r => {
+        if (!r || !r.ok) {
+          const j = r && typeof r.json === "function" ? await r.json().catch(() => null) : null;
+          throw new Error((j && j.error && j.error.message) || `HTTP ${r ? r.status : 0}`);
+        }
+        discDone = false;
+      })
+      .catch(e => { discError = { id, msg: (e && e.message) || String(e) }; })
+      .finally(() => { discLoadingId = ""; draw(false); });
   }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
@@ -731,6 +740,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
   function sync() {
+    if (target()) discError = null;
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
     if (!root) return;
     header();

@@ -142,6 +142,19 @@ def test_health_payload_starting_loading_ready_and_aggregation():
     )
     assert code == 200 and body["purity"] == "lossy" and body["lossless_certified"] is False
 
+    # P2-15: unloaded shown during active swap keeps HTTP 200 + purity="loading" (NEVER flashes "unverified")
+    shown_unloaded = _make_shown(loaded=False, loading=False, info={})
+    code, body, _ = health_payload(
+        _make_router(shown_unloaded, loaded=[], swap={"from": "A", "to": "A", "phase": "precision"}), shared, 5
+    )
+    assert code == 200 and body["purity"] == "loading" and body["lossless_certified"] is False
+    # P2-15: asymmetric pool loading (replica 0 unloaded+!loading, replica 1 loading) stays "loading"
+    rep_loading = _make_shown(loaded=False, loading=True, info={})
+    code, body, _ = health_payload(
+        _make_router(shown_unloaded, loaded=[], replicas={id(shown_unloaded): (shown_unloaded, rep_loading)}), shared, 5
+    )
+    assert code == 200 and body["purity"] == "loading" and body["lossless_certified"] is False
+
     # Pooled replicas (gpu-mode pool): replica unverified or lossy flips /health False + worst purity + union flags
     rep_unver = _make_shown(loaded=True, loading=False, info=unver_info)
     code, body, _ = health_payload(
@@ -213,6 +226,13 @@ def test_metrics_and_starting_frame_stream_coresident_purity_summary():
     m = r.metrics(cert)
     assert m["purity_summary"] == {"purity": "lossy", "lossless_certified": False, "active_lossy_flags": ["--lossy-fp4-prefill"]}
     assert m["engine"]["arch"] == "qwen35moe" and m["engine"]["precision_supported"] is True
+    # P2-15: RouterStatus.metrics() preserves purity="loading" when live_state=="unloaded" during an active swap
+    unloaded_svc = _Svc({}, arch="qwen35moe")
+    unloaded_svc.loaded = lambda: False
+    unloaded_svc.metrics = lambda include_slots=False: {"engine": {"model": "A"}, "live": {"state": "unloaded", "queued": 0, "queue": []}}
+    r_swap = StubRouter(unloaded_svc, [], swap={"from": "A", "phase": "precision"})
+    ms = r_swap.metrics(unloaded_svc)
+    assert ms["purity_summary"] == {"purity": "loading", "lossless_certified": False, "active_lossy_flags": []}
     r.services, r.registry = [], SimpleNamespace(done=True, status=lambda: {"checked": 0, "total": 0})
     sf = r.starting_frame()
     assert sf["purity_summary"] == {"purity": "unverified", "lossless_certified": False, "active_lossy_flags": []}

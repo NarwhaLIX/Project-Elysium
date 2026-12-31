@@ -5,7 +5,10 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from contextlib import redirect_stdout
@@ -17,6 +20,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.router import Router
 from serve.service import Service
+from serve.startup import Registry, Shared
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
@@ -235,6 +239,81 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
         self.assertEqual(captured["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8080")
         self.assertEqual(captured["cwd"], os.getcwd())
         self.assertEqual(os.environ.get("ANTHROPIC_BASE_URL"), orig_anth)
+
+    def test_thinking_disable_timings_idle_and_cp1252_cli(self):
+        # P1-17: thinking/reasoning disabled across all 3 wire payloads + timings preference + None/1-tok guard
+        seen_bodies = {}
+        class _FakeResp:
+            status = 200
+            def __init__(self, lines): self._lines = lines
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def __iter__(self): return iter(self._lines)
+
+        def fake_open_for(lines):
+            def _open(req, timeout=30.0):
+                seen_bodies[req.full_url] = json.loads(req.data.decode("utf-8"))
+                return _FakeResp(lines)
+            return mock.MagicMock(open=_open)
+
+        with mock.patch.object(connect, "_opener", return_value=fake_open_for([
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"pong"}}\n',
+            b'data: {"type":"message_delta","usage":{"output_tokens":1},"timings":{"predicted_per_second":142.6}}\n',
+        ])):
+            r = connect._stream_pong_check("claude", "http://127.0.0.1:8080", "m", None)
+        self.assertEqual(seen_bodies["http://127.0.0.1:8080/v1/messages"]["thinking"], {"type": "disabled"})
+        self.assertTrue(r["ok"] and r["tok_s"] == 142.6)
+
+        with mock.patch.object(connect, "_opener", return_value=fake_open_for([
+            b'data: {"type":"response.output_text.delta","delta":"pong"}\n',
+            b'data: {"type":"response.completed","response":{"usage":{"output_tokens":1}},"timings":{"predicted_per_second":null}}\n',
+        ])):
+            # Simulate 20 ms round-trip -> 1-token pong uses t_end - t0 (no 10K tok/s spike!)
+            times = iter([10.0, 10.02, 10.02001])
+            with mock.patch.object(connect.time, "perf_counter", side_effect=lambda: next(times)):
+                r2 = connect._stream_pong_check("codex", "http://127.0.0.1:8080", "m", None)
+        self.assertEqual(seen_bodies["http://127.0.0.1:8080/v1/responses"]["reasoning"], {"effort": "none"})
+        self.assertTrue(r2["ok"] and 10.0 <= r2["tok_s"] <= 100.0)
+
+        with mock.patch.object(connect, "_opener", return_value=fake_open_for([
+            b'data: {"choices":[{"delta":{"content":"pong"}}],"usage":{"completion_tokens":1},"timings":{"predicted_per_second":true}}\n',
+        ])):
+            times3 = iter([20.0, 20.02, 20.02001])
+            with mock.patch.object(connect.time, "perf_counter", side_effect=lambda: next(times3)):
+                r3 = connect._stream_pong_check("curl", "http://127.0.0.1:8080", "m", None)
+        oai_body = seen_bodies["http://127.0.0.1:8080/v1/chat/completions"]
+        self.assertEqual((oai_body["reasoning_effort"], oai_body["chat_template_kwargs"]), ("none", {"enable_thinking": False}))
+        self.assertTrue(r3["ok"] and r3["tok_s"] > 10.0)
+
+        # P2-28: idle server returns model=None, context=0; bare CLI prints idle; --check extracts 503 error & n/a
+        reg = Registry([]); reg.finish()
+        idle_r = Router([], shared=Shared(None), registry=reg)
+        idle_httpd = handler.serve(idle_r, port=0)
+        self.addCleanup(lambda: (idle_r.stop(), idle_httpd.shutdown(), idle_httpd.server_close()))
+        idle_url = f"http://127.0.0.1:{idle_httpd.server_address[1]}"
+        probed = connect.probe_server(idle_url)
+        self.assertEqual((probed["online"], probed["status"], probed["model"], probed["context"]), (True, "idle", None, 0))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_idle = connect.main(["--url", idle_url])
+        self.assertEqual(rc_idle, 0)
+        self.assertIn("online (idle, no model loaded)", buf.getvalue())
+        buf_chk = io.StringIO()
+        with redirect_stdout(buf_chk):
+            rc_chk = connect.main(["curl", "--url", idle_url, "--check"])
+        self.assertEqual(rc_chk, 1)
+        pong_line = buf_chk.getvalue().splitlines()[0]
+        self.assertIn("ttft=n/a, n/a", pong_line)
+        self.assertNotIn("None ms", pong_line)
+        self.assertIn("no model is loaded yet", pong_line)
+        self.assertNotIn('{"error":', pong_line)
+
+        # P1-09: connect.main exits 0 under redirected cp1252 stdout emitting raw Unicode (claude)
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0", "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+        proc = subprocess.run([sys.executable, "-m", "serve.connect", "claude", "--url", "http://127.0.0.1:1", "--model", "模型_🚀"],
+                              capture_output=True, env=env, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("模型_🚀", proc.stdout.decode("utf-8"))
 
 
 if __name__ == "__main__":
