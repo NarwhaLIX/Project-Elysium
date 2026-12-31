@@ -1,6 +1,6 @@
 # What We Did — Commit-by-Commit Log
 
-This log records the complete verified git history from the MIT-licensed Basalt baseline import (`8799025`) through **code/CI snapshot @ `3db2df4`** — all **`44` commits** in `8799025..3db2df4` preceding this documentation-sync commit. Runtime benchmark measurements are intentionally omitted pending the separate Post-Pod Receipt-Fill Docs Commit ([Benchmarks](benchmarks.md)).
+This log records the complete verified git history from the MIT-licensed Basalt baseline import (`8799025`) through **code/CI snapshot @ `3db2df4`** — all **`44` commits** in `8799025..3db2df4` preceding the documentation sync and benchmark receipt-fill commits. Verified 13-model RTX 5090 benchmark receipts (`Stock 8799025` vs. `Elysium 00ec654`) live in [Benchmarks](benchmarks.md).
 
 - **Commits in `8799025..3db2df4`:** `44` linear commits after root import `8799025`, spanning Core Waves `E0`–`E3`, Epilogue `PR-1`/`PR-2`, Gauntlet `G1`–`G7` (`g2-fix`, `g3-fix`, `g4c`, `g4d`, `E1`), Direct-HF `S1a`–`S3b` (`PS-Fix1`, `PS-Fix2`), `PrePod` (`00ec654`), `UX-1`–`UX-4`, and `CI-1` (`3db2df4`).
 

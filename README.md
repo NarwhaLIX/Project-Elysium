@@ -50,50 +50,57 @@ Built on top of MIT-licensed Basalt `v0.11.0` (`8799025`). Synced to **code/CI s
 
 ---
 
-## Benchmarks (Pending Post-Pod Receipt Fill)
+## Benchmarks (`Stock 8799025` vs. `Elysium 00ec654`, 1× RTX 5090 32 GB)
 
 > [!NOTE]
-> **All measurement cells below are intentionally blank (`—`).** No runtime performance, throughput, energy, latency, KLD, SQNR, or perplexity measurements are published until the consolidated Blackwell cloud pod and Win11 receipts land in the separate Post-Pod Receipt-Fill Docs Commit. Full protocol and reproduction harnesses: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
+> Verified on **13 models** (`Stock 8799025312` vs. `Elysium 00ec654986`, 1× RTX 5090 32 GB, Ubuntu 24.04 / CUDA `13.0.88`, `3,418/3,418` SHA-256 verified receipt & log files plus `4/4` `_phase_b` CI files; commits `00ec654..3db2df4` carried zero kernel or math changes). Paired Windows 11 RTX 5070 Ti `3db2df4` ABBA runs remain pending. Full 13-model receipts, energy, per-workload splits, hardware headers, and candid regressions: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
 
 Project Elysium separates prefill evaluation into two distinct regimes:
 
-- **Regime A (Cached multi-turn coding & long-horizon reasoning):** prompt caching reuses most prior context, so prefill accounts for a small share of end-to-end turn wall clock; exact `Ozaki-S3` prefill preserves output distribution calibration while keeping decode throughput at parity.
-- **Regime B (Cold uncached single-shot ingestion):** prefill dominates wall clock; users who explicitly prefer cold-prefill speed over exact prefill probabilities can opt into `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** in the Web Console), which visibly flags `/health` and Share cards.
+- **Regime A (Cached multi-turn coding & long-horizon reasoning):** prompt caching reuses most prior context, so prefill accounts for a small share of end-to-end turn wall clock (`1.49%` of total wall clock in multi-turn `Qwen3.8-Flash-Next` chains). Exact `Ozaki-S3` prefill eliminates up to `6.0×` perplexity blowup (`31.45%` top-1 flips) while keeping decode throughput at parity.
+- **Regime B (Cold uncached single-shot ingestion):** prefill dominates wall clock (`51–93%` of uncached `56K–128K` turn time). Users who explicitly prefer cold-prefill speed over exact prefill probabilities can opt into `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** in the Web Console), which visibly flags `/health` and Share cards.
 
-### Exactness & Distribution Calibration (vs. Multi-Position Zero-Chunk Pure Serial GT / Paired BF16 Reference)
+### Exactness & Distribution Calibration (vs. Zero-Chunk Pure Serial GT)
 
-| Model | Arch / Format | Context Regime | Stock KLD / PPL / Top-1 Flip % | Elysium KLD / PPL / Top-1 Flip % | SQNR (dB) |
+| Model | Arch / Format | Context (`n=512`) | Stock KLD / PPL / Top-1 Flip % | Elysium KLD / PPL / Top-1 Flip % | L1 SQNR (dB) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| `Qwen3.8-27B` (NVFP4) | `qwen35` (`.basalt` / Direct-HF) | — | — | — | — |
-| `Qwen3.6-35B-A3B` (NVFP4) | `qwen35moe` (`.basalt` / Direct-HF) | — | — | — | — |
-| `Qwen4-35B-A3B` (NVFP4) | `qwen4exp` (`.basalt` / Direct-HF) | — | — | — | — |
-| `Qwen3.8-Flash-Next` (NVFP4 / IQ) | `qwen4exp` (`.basalt` / Direct-HF) | — | — | — | — |
-| `Gemma-4-26B-A4B` (NVFP4-F8) | `gemma4` (`.basalt` / Direct-HF) | — | — | — | — |
-| `Hy4-flash` / `Inkling-2-Mini` | `hy4flash` / `inkling2` | — | — | — | — |
-| `DeepSeek-V4.1-Flash` / `Mistral-5-Nano` | `deepseek41` / `mistral5` | — | — | — | — |
+| `Qwen3.8-Flash-Next` (131.7 GB) | `qwen4exp` (`.basalt`) | `pos1024` (GT `8.46`) | `0.7313` / `50.67` / `31.45%` | **`0.0818` / `8.28` / `4.69%`** (`8.94×` lower KLD) | `0-ULP` det. (`SCORE`) |
+| `Qwen3.8-27B` (NVFP4) | `qwen35` (`.basalt`) | `pos4096` (GT `1796.6`) | `0.1001` / `2411.6` / `3.71%` | **`0.0038` / `1754.2` / `0.78%`** (`26.1×` lower KLD) | **`36.38`** vs `15.98` (`T=1024`) |
+| `Qwen4-35B-A3B` (NVFP4) | `qwen4exp` (`.basalt`) | `pos4096` (GT `71.63`) | `0.6285` / `43.83` / `25.98%` | **`0.4652` / `65.09` / `20.90%`** (`pos0`: `0.0000`) | `SCORE`+`lse` verified |
+| `Qwen3.6-35B-A3B` (NVFP4) | `qwen35moe` (`.basalt`) | `pos1024` (GT `36.20`) | `0.1121` / `27.54` / `10.35%` | **`0.0645` / `32.79` / `8.20%`** (`pos0`: `0.0000`) | **`29.77`** vs `23.01` (`T=1024`) |
+| `Qwen3.5-122B-A10B` (NVFP4) | `qwen35moe` (Direct-HF) | `pos1024` (GT `2.55`) | `N/A` (Stock cannot load) | **`0.0226` / `2.47` / `2.54%`** (vs W4A16 `0.0363`) | `30.22` vs W4A16 `36.78` (`T=1024`) |
+| `Gemma-4-26B-A4B` (NVFP4-F8) | `gemma4` (`.basalt`) | `pos4096` (GT `2436.3`) | `0.4403` / `2460.8` / `18.95%` | **`0.3717` / `2367.8` / `17.38%`** (`-15.6%` KLD) | **`36.56`** vs `18.29` (`T=1024`) |
+| `Hy4-flash` (158.8 GB NVFP4) | `hy4flash` (`.basalt`) | `pos4096` (GT `127.42`) | `0.3464` / `140.69` / `12.11%` | **`0.2494` / `131.09` / `11.33%`** (`-28.0%` KLD) | **`18.05`** vs `15.59` (`T=64`, fixes argmax) |
+| `Inkling-2-Mini` (NVFP4-MX8) | `inkling2` (`.basalt`) | `pos4096` (GT `6.26`) | `0.0655` / `6.18` / `3.52%` | `0.0686` / `6.11` / `5.08%` *(slightly higher)* | **`13.68`** vs `6.27` (`T=64`); `21.91` vs `23.33` (`T=1024`) |
+| `Muse-Glimmer` / `Mistral-5` / `ERNIE-5.5` | non-Ozaki controls | `pos0`–`pos4096` | identical to Elysium | **`0.0` max diff (`100%` 0-ULP)** (`Mistral-5`/`ERNIE-5.5` vs Stock; `Muse-Glimmer` Direct-HF vs `.basalt` + identical `*_vs_serial` vs Stock) | `0-ULP` parity |
 
-### Controlled ABBA Throughput & Energy (RTX 5090 & Win11 RTX 5070 Ti)
+*Candid single-point exceptions (full 3-position breakdown in [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md)): `Qwen3.6-35B pos4096` mean KLD `0.1178` vs `0.0771` (lower median KLD, lower flip `6.45%` vs `7.42%`, closer PPL `95.48` vs `77.13`), `Hy4-flash pos1024` `0.4350` vs `0.3708`, `Gemma-4 T=64` `22.65` vs `25.69 dB`, and `Inkling-2-Mini pos1024` `0.0177` vs `0.0159`.*
 
-| Model | Arch / Format | Stock `pp` / `dec` (`tok/s`) | Elysium `pp` / `dec` (`tok/s`) | Opt-In `--lossy-fp4-prefill` `pp` (`tok/s`) | Energy (`J`) / Notes |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| `Qwen3.8-27B` (NVFP4) | `qwen35` (RTX 5090) | — | — | — | — |
-| `Qwen3.6-35B-A3B` (NVFP4) | `qwen35moe` (RTX 5090 / Win11 5070 Ti) | — | — | — | — |
-| `Qwen4-35B-A3B` (NVFP4) | `qwen4exp` (RTX 5090 / Win11 5070 Ti) | — | — | — | — |
-| `Qwen3.8-Flash-Next` (NVFP4 / IQ) | `qwen4exp` (RTX 5090 / Win11 5070 Ti) | — | — | — | — |
-| `Gemma-4-26B-A4B` (NVFP4-F8) | `gemma4` (RTX 5090 / Win11 5070 Ti) | — | — | — | — |
-| `Hy4-flash` / `Inkling-2-Mini` | `hy4flash` / `inkling2` (RTX 5090) | — | — | — | — |
-| `DeepSeek-V4.1-Flash` / `Mistral-5-Nano` / `ERNIE-5.5` | non-Ozaki regression controls | — | — | `N/A` | — |
+### Controlled ABBA Throughput & Energy (1× RTX 5090 32 GB)
+
+| Model | Arch / Regime | Stock `pp` / `dec` (`tok/s`) | Elysium `pp` / `dec` (`tok/s`) | `--lossy-fp4-prefill` `pp` (`tok/s`) | Notes / Trade-Offs |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `Qwen3.8-Flash-Next` (131.7 GB) | `qwen4exp` (2-tier VRAM+RAM) | `2,182.1` / `269.9` | `2,150.0` (`-1.47%`) / `267.2` (`-1.01%`) | `2,169.5` | RAM/PCIe hides `Ozaki-S3` cost at `pp1024–4096` |
+| `Hy4-flash` (158.8 GB) | `hy4flash` (2-tier VRAM+RAM) | `925.1` / `64.63` | `881.6` (`-4.70%`) / **`66.06` (`+2.22%`)** | `924.7` | Faster decode, `-3.7%` decode energy (`28.1` vs `29.1 kJ`) |
+| `Qwen3.5-122B-A10B` (83.5 GB) | `qwen35moe` (Direct-HF, 2-tier) | `N/A` (Direct-HF only) | **`1,033.2`** / `13.36` *(solo)* | `N/A` | `+0.33%` vs `--diag-w4a16-prefill` (`1,029.8`) |
+| `Gemma-4-26B-A4B` | `gemma4` (VRAM-fit) | `25,644` / `677.8` | `20,261` (`-20.99%`) / `670.6` (`-1.06%`) | `25,614` | Compute-bound `S=3` prefill cost |
+| `Inkling-2-Mini` | `inkling2` (VRAM-fit) | `22,000` / `651.5` | `10,971` (`-50.13%`) / `652.9` (`+0.22%`) | `21,988` | Decode parity; Direct-HF `pp +0.24%`, `--spec 0` dec `-14.03%` |
+| `Qwen3.6-35B-A3B` | `qwen35moe` (VRAM-fit) | `26,982` / `1,015.2` | `10,112` (`-62.52%`) / `997.7` (`-1.72%`) | `12,529` | `+6.61%` faster than W4A16 (`9,484`); FP32 GDN is larger share |
+| `Qwen4-35B-A3B` | `qwen4exp` (VRAM-fit) | `36,929` / `1,041.7` | `11,059` (`-70.05%`) / `1,017.3` (`-2.35%`) | — *(see `56K/128K`)* | Pure-FP32 GDN + `Ozaki-S3` cold-prefill cost |
+| `Qwen3.8-27B` (dense `Type-45`) | `qwen35` (VRAM-fit) | `13,996` / `589.8` | **`1,083` (`-92.26%`)** / `575.0` (`-2.50%`) | `6,632` | Candid dense `Type-45` bottleneck; `--diag-w4a16-prefill` hits `2,615` (`2.41×`) at `35.08 dB`; Direct-HF `--spec 0` dec `-7.51%` |
+| `Mistral-5` / `ERNIE-5.5` / `Muse-Glimmer` | non-Ozaki controls | `2,613`/`382`/`14,123` `pp` | **`-0.03%` / `+0.03%` / `-0.03%`** `pp`; `+0.95%`/`-1.28%`/`-0.06%` `dec` | `N/A` | Zero regression; `Muse-Glimmer` Direct-HF `pp +5.38%` vs `.basalt` |
+| `DeepSeek-V4.1` / `GLM-5.3` (`UD-IQ1`) | non-Ozaki offloaded controls | `65.27` / `38.00` `dec` | **`62.79` (`-3.80%`) / `34.22` (`-9.94%`)** `dec`; `+0.32%`/`+0.61%` `pp` | `N/A` | Candid `UD-IQ1` offloaded decode regression (`kBusShareMin=0.0f` follow-up) |
 
 ### Systems Exactness, Direct-HF & Agentic Reliability
 
-| Check | Models | Stock | Elysium |
+| Check | Scope / Models | Stock | Elysium |
 | :--- | :--- | :---: | :---: |
-| `0-ULP` GPU↔CPU residency invariance (`--diag-residency-exact`) | `qwen35moe` | `N/A` | — |
-| `0-ULP` Direct-HF vs. `.basalt` parity | `7` Direct-HF families | `N/A` | — |
-| `AR == SpecDec` greedy & seeded Gumbel-FGS parity | VRAM-fit & offloaded | — | — |
-| `128K` No-Think & Think long-context stability | Flagship dense & MoE | — | — |
-| `E9` Claude Code `/v1/messages` deferred MCP tool calling | Served coding models | — | — |
-| `E9b` Post-cancel golden exactness under concurrent SSE abort | Multi-slot `--serve` | — | — |
+| `0-ULP` GPU↔CPU residency invariance (`--diag-residency-exact`) | `qwen35moe` (`97.6%` CPU lookups vs `100%` VRAM) | `N/A` | **`0.0` max diff (`100%` 0-ULP across `8/8` aligned rows, identical `gen_sha256`)** |
+| `0-ULP` Direct-HF vs. `.basalt` parity | `museglimmer` (`7` Direct-HF families verified) | `N/A` | **`0.0` max diff (`100%` 0-ULP)**; `qwen35_27b` `KLD=0.00039` (`37.18 dB`) |
+| `AR == SpecDec` greedy parity | `4` models (`gemma4`, `qwen35_27b`, `qwen35moe_35b`, `qwen4exp_35b`) | — | **`4/4` PASS (`288/288` exact tokens each)** |
+| `128K` / `56K` Uncached Cross-File Audit (`realistic_cc64k`) | `Qwen3.8-Flash-Next` (`--prompt-cache 0`) | No-Think: `1/5` (`56K`), `1/5` (`128K`); Think: `5/5`, `5/5` | **No-Think: `4/5` (`56K`), `5/5` (`128K`)**; Think: `1/5` (`56K`), **`5/5` (`128K`, `-13.7%` decode s)** |
+| `E9` Claude Code `/v1/messages` (`12K` prompt + `20` tools) | `Qwen3.8-Flash-Next` (`5` models tested) | `6/6` checks, **dropped T4 deferred MCP (`tools=[]`)** | **`6/6` checks + T4 invoked `mcp__perf__profile_kernel`** |
+| `E9b` Post-cancel golden exactness (`3` overlapped SSE cancels) | `Qwen3.8-Flash-Next` (`5` models tested) | **`golden_after == before: False`** (`victim=[0,0,4]`) | **`golden_after == before: True`** (`victim=[4,4,4]`); *(`122B` dynamic offload `False`)* |
 
 ---
 

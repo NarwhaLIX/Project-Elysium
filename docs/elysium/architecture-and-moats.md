@@ -7,7 +7,7 @@ This page documents every Project Elysium engineering addition verified against 
 - **REMOVED** — implemented during earlier waves and explicitly deleted.
 - **NOT IN REPO** — optional Phase-2 backlog or permanently killed graveyard items.
 
-For model-by-model coverage across all `11` architectures, see [Adapters & Model Support Matrix](adapters-and-models.md). All runtime performance and quality figures are intentionally omitted until verified receipts land ([Benchmarks](benchmarks.md)).
+For model-by-model coverage across all `11` architectures, see [Adapters & Model Support Matrix](adapters-and-models.md). Verified 13-model RTX 5090 throughput, energy, calibration, and exactness receipts live in [Benchmarks](benchmarks.md); paired Windows 11 RTX 5070 Ti `3db2df4` ABBA runs remain pending.
 
 ---
 
