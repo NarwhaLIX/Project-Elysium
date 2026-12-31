@@ -206,8 +206,10 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
+// Dense Type-45 models (moe_experts == 0) default to certified lossless W4A16 (BF16 dequant + FP32-accum cuBLAS);
+// MoE architectures (moe_experts > 0) keep Ozaki-S3 on Type-45 dense projections unless --diag-w4a16-prefill.
 static inline bool ozaki_planes_act_ok(const Model& m, int type, int64_t cols) {
-    return type == kTypeNvfp4Planes && !m.o.lossy_fp4_prefill && !m.o.diag_w4a16_prefill && (cols & 63) == 0;
+    return type == kTypeNvfp4Planes && m.g.moe_experts > 0 && !m.o.lossy_fp4_prefill && !m.o.diag_w4a16_prefill && (cols & 63) == 0;
 }
 static inline bool ozaki_planes_gemm_ok(const Model& m, const Linear& l) {
     return ozaki_planes_act_ok(m, l.type, l.cols) && (l.rows & 127) == 0;

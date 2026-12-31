@@ -1,5 +1,5 @@
 // tests/core/elysium_tier_policy_test.cpp - Wave E2b Track 1 CPU unit tests:
-// kBusShareMin=0.0f DDR5 AllCPU gate, coupled-IMC helpers, ServeAdmissionGuard, and CLI flag parsing.
+// kBusShareMin=0.15f bus floor, coupled-IMC helpers, ServeAdmissionGuard, and CLI flag parsing.
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
@@ -28,27 +28,26 @@ int g_fail = 0;
     } while (0)
 
 void test_ddr5_all_cpu_bus_floor() {
-    CHECK(kBusShareMin == 0.0f);
+    CHECK(kBusShareMin == 0.15f);
     for (int p = 0; p <= 24; ++p) {
         for (int f = 0; f <= 12; ++f) {
-            CHECK(adaptive_bus_count(p, f, 0.0f) == 0);
-            CHECK(adaptive_bus_count(p, f, -0.5f) == 0);
-            CHECK(adaptive_bus_count(p, f, kBusShareMin) == 0);
+            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));
+            CHECK(adaptive_bus_count(p, f, -0.5f) == adaptive_bus_count(p, f, kBusShareMin));
         }
     }
-    // Positive shares still keep at least 1 probe fetch when pinned > 0 and m >= 2.
-    CHECK(adaptive_bus_count(6, 0, 0.15f) == 1);
-    CHECK(adaptive_bus_count(2, 0, 0.15f) == 1);
-    CHECK(adaptive_bus_count(1, 0, 0.15f) == 0);
-    CHECK(adaptive_bus_count(0, 6, 0.15f) == 0);
+    // Floor share (0.15f) keeps at least 1 probe fetch when pinned > 0 and m >= 2.
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
+    CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);
+    CHECK(adaptive_bus_count(0, 6, kBusShareMin) == 0);
 
-    // Sustained bus contention converges smoothly down to 0.0f (AllCPU).
+    // Sustained bus contention converges smoothly down to kBusShareMin (0.15f) and preserves 1 probe fetch.
     float share = kBusShareInit;
     for (uint32_t i = 0; i < kBusShareFastObs; ++i) share = update_bus_share(share, /*bus_busy=*/true, i);
-    CHECK(share == 0.0f);
-    CHECK(adaptive_bus_count(8, 0, share) == 0);
+    CHECK(share == kBusShareMin);
+    CHECK(adaptive_bus_count(8, 0, share) == 1);
 
-    // D-04: lower-bound 1-in-64 re-probe breaks the bus_share == 0.0f absorbing latch when !imc_off && nf == 0 && np >= 2.
+    // D-04: lower-bound 1-in-64 re-probe breaks left == 0 when !imc_off && nf == 0 && np >= 2.
     uint32_t tick = 0;
     int lower_probes = 0;
     for (int i = 0; i < 128; ++i) {
@@ -58,7 +57,7 @@ void test_ddr5_all_cpu_bus_floor() {
         lower_probes += (left == 1);
     }
     CHECK(lower_probes == 2);
-    CHECK(update_bus_share(share, /*bus_busy=*/false, kBusShareFastObs) > 0.0f);
+    CHECK(update_bus_share(share, /*bus_busy=*/false, kBusShareFastObs) > kBusShareMin);
 
     // Lower-bound re-probe stays off when imc_off, nf > 0, or np < 2; upper-bound 1-in-32 still probes np - 1.
     uint32_t noop_tick = 0;

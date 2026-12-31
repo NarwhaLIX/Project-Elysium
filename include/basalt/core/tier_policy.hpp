@@ -539,7 +539,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
-constexpr float kBusShareMin = 0.0f;
+constexpr float kBusShareMin = 0.15f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
@@ -552,12 +552,12 @@ constexpr int kBusRegimes = 2;
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
-/// would go to the bus; when `s <= 0.0f` returns 0 immediately (DDR5-conservation AllCPU gate); when `s > 0.0f` keeps
-/// at least 1 probe fetch whenever `pinned > 0` and `m >= 2`; the CPU keeps every file-backed miss and the bus never
-/// takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+/// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` (so `kBusShareMin = 0.15f`
+/// sustains `1 bus || (m - 1) CPU` overlap and VRAM promotion on small-K windows such as K=6 and K=8); the CPU keeps
+/// every file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly
+/// bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
-    if (s <= 0.0f) return 0;
     const int m = pinned + file;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
@@ -575,7 +575,7 @@ inline bool coupled_imc_all_cpu_gate(double alpha, int max_m_e, int m_star) {
 }
 
 /// Applies symmetric upper-bound (1-in-32) and lower-bound (1-in-64) bus-share re-probe overrides so neither extreme
-/// (`left >= np` nor `bus_share == 0.0f`) permanently freezes finish_cpu() learning when `!imc_off && nf == 0 && np >= 2`.
+/// (`left >= np` nor `left == 0`) permanently freezes finish_cpu() learning when `!imc_off && nf == 0 && np >= 2`.
 template <class NextTick>
 inline int adaptive_bus_reprobe(int left, int np, int nf, bool imc_off, NextTick&& next_tick) {
     if (nf == 0 && np >= 2) {

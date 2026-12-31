@@ -112,6 +112,11 @@ bool init_cublas(Model& m, std::string& err) {
         return false;
     }
     m.cublas_pre = pre;
+    if (cublasSetMathMode(pre, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS) {
+        destroy_cublas(m);
+        err = m.o.arch + ": cublasSetMathMode failed";
+        return false;
+    }
 
     const std::vector<DecGemmShape> shapes = collect_decode_nvfp4_split_shapes(m);
     if (shapes.empty()) return true;
