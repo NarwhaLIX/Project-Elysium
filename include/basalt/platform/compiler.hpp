@@ -18,7 +18,11 @@
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define BASALT_ARCH_ARM64 1
+// GCC's <arm_neon.h> uses `#pragma GCC aarch64 "arm_neon.h"` and `__builtin_aarch64_*` builtins that nvcc's
+// cudafe++ front-end rejects; MSVC's <arm_neon.h> is plain headers and needed by f16_round() below.
+#if defined(_MSC_VER) || !defined(__CUDACC__)
 #include <arm_neon.h>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif

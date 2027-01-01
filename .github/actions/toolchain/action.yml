@@ -16,6 +16,14 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Reclaim disk space (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        sudo apt-get clean
+        df -h /
+
     - name: Prepare CUDA directory (Linux)
       if: runner.os == 'Linux'
       shell: bash
@@ -42,6 +50,8 @@ runs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends ninja-build \
           cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+        rm -f cuda-keyring_1.1-1_all.deb
+        sudo apt-get clean
 
     - name: Configure CUDA environment (Linux)
       if: runner.os == 'Linux'
@@ -50,6 +60,7 @@ runs:
         if ! command -v ninja >/dev/null 2>&1; then
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build
+          sudo apt-get clean
         fi
         echo /usr/local/cuda-13.0/lib64 | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
         sudo ldconfig

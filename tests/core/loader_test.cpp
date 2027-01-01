@@ -695,14 +695,17 @@ void shared_ram_region() {
     const std::string fail_key = SharedRamRegion::make_key(group, "tst", 0xfedcba9876543210ull);
     SharedRamRegion abort_owner;
     check(abort_owner.open(fail_key, kCap, "abort region") && abort_owner.is_owner(), "SharedRamRegion abort owner open");
+    SharedRamRegion abort_att_reg;
+    check(abort_att_reg.open(fail_key, kCap, "abort region", /*defer_attach=*/true) && !abort_att_reg.is_owner(),
+          "SharedRamRegion abort attacher opens before owner closes");
     std::atomic<bool> abort_att_res{true};
     std::thread abort_att([&] {
-        SharedRamRegion att;
-        abort_att_res.store(att.open(fail_key, kCap, "abort region"));
+        abort_att_res.store(abort_att_reg.await_ready("abort region"));
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     abort_owner.close();
     abort_att.join();
+    abort_att_reg.close();
     check(!abort_att_res.load(), "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
 }
 

@@ -272,7 +272,7 @@ def _resolve_node_cmd_shim(shim_path: str) -> list[str] | None:
     )
     if not m:
         return None
-    rel = (m.group(1) or m.group(2) or "").replace("/", "\\").lstrip("\\")
+    rel = (m.group(1) or m.group(2) or "").replace("\\", "/").lstrip("/")
     script = (p.parent / rel).resolve()
     if not script.is_file():
         return None
