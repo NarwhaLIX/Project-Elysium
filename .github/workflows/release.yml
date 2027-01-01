@@ -101,7 +101,7 @@ jobs:
       - name: Package
         env:
           CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
-          PLATFORM: ${{ matrix.platform }}
+          BASALT_PLATFORM: ${{ matrix.platform }}
         run: |
           CUDA_ROOT="${CUDA_PATH:-}"
           if command -v cygpath >/dev/null 2>&1 && [ -n "$CUDA_ROOT" ]; then CUDA_ROOT="$(cygpath -u "$CUDA_ROOT")"; fi
@@ -120,7 +120,7 @@ jobs:
             return 1
           }
           CUBLAS_DIR=""
-          case "$PLATFORM" in
+          case "$BASALT_PLATFORM" in
             linux-*)
               cands=()
               if [ -n "$CUDA_ROOT" ]; then cands+=("$CUDA_ROOT/lib64"); fi
@@ -173,9 +173,9 @@ jobs:
               fi
               ;;
           esac
-          if [ -z "$CUBLAS_DIR" ]; then echo "package: cuBLAS runtime directory not found for $PLATFORM" >&2; exit 1; fi
+          if [ -z "$CUBLAS_DIR" ]; then echo "package: cuBLAS runtime directory not found for $BASALT_PLATFORM" >&2; exit 1; fi
           if command -v cygpath >/dev/null 2>&1; then CUBLAS_DIR="$(cygpath -m "$CUBLAS_DIR")"; fi
-          python tools/package_release.py --tag "$TAG" --platform "$PLATFORM" --bundle-cublas-dir "$CUBLAS_DIR" --out dist
+          python tools/package_release.py --tag "$TAG" --platform "$BASALT_PLATFORM" --bundle-cublas-dir "$CUBLAS_DIR" --out dist
 
       # the toolkit this archive was built with, for release.json
       - name: Toolkit sidecar
