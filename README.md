@@ -25,7 +25,7 @@
 > [!IMPORTANT]
 > **Fast Blackwell NVFP4 inference shouldn't silently break your model.**
 >
-> Standard single-pass FP4 prefill and tensor-core GDN recurrence can inflate perplexity by up to **`6.0×`** and flip **`31.45%`** of greedy top-1 tokens without a single warning. **Project Elysium makes exact math the default** (`Ozaki-FP4 S=3` + pure-FP32 GDN + lossless FP32 AVX2 CPU offload) and exposes a fail-closed `/health` purity badge — if you ever want raw cold-prefill speed over exact prefill math, you can explicitly opt into `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** live in the Web UI), which visibly stamps `/health` and Share cards.
+> Standard single-pass FP4 prefill and tensor-core GDN recurrence can inflate 4K KLD by up to **`13.9×`** on dense NVFP4 models and drop 4K top-1 agreement by **`7.0` percentage points** (`25.98%` vs. `18.95%` flips on `Qwen4-35B-A3B`) without a single warning. **Project Elysium makes exact math the default** (`Ozaki-FP4 S=3` on `5` MoE NVFP4 architectures + lossless `W4A16` on dense `qwen35` + pure-FP32 GDN + lossless FP32 AVX2 CPU offload) and exposes a fail-closed `/health` purity badge — if you ever want raw cold-prefill speed over exact prefill math, you can explicitly opt into `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** live in the Web UI), which visibly stamps `/health` and Share cards.
 >
 > **Project Elysium is text-only** (image and video input are not supported). **Zero-conversion Direct Hugging Face `.safetensors` loading** works out of the box across **`7` architectures** — **`qwen35`** (dense, accepts raw `BF16`/`F16`/`F32`, FP8, or NVFP4), **`qwen35moe`**, **`qwen4exp`**, **`gemma4`**, **`museglimmer`**, **`inkling2`**, and **`deepseek41`** (pre-quantized HF checkpoint directories) — alongside **all `11` architectures** via `.basalt` packs. Prebuilt releases bundle cuBLAS runtime libraries, so you only need **NVIDIA driver R580+** (`R616+` on Windows Arm64; zero CUDA Toolkit install required).
 
@@ -36,11 +36,11 @@
 Built on MIT-licensed Basalt `v0.11.0`, Project Elysium focuses on three things you feel immediately on Blackwell GPUs:
 
 1. **Exact-by-default Blackwell math — no silent lossy prefill**
-   - **`Ozaki-FP4 (S=3)` dyadic EFT prefill across `6` NVFP4 architectures** (`qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `hy4flash`, `inkling2`; dense `museglimmer` stays on upstream `fp4_dense`), **pure-FP32 IEEE-`expf` GDN prefill** by default (`qwen35`, `qwen35moe`, transitive on `qwen4exp`), and **lossless FP32 AVX2 CPU NVFP4 kernels** (`--lossy-cpu-act-quant q8` opt-in).
-   - **Truthful fail-closed `/health` purity & live toggle:** switch between **Lossless · Exact** and **Fast (`--lossy-fp4-prefill`)** from the CLI or Web UI without guessing what ran. CI enforces a ratcheted purity linter (`check_lossless_purity.py`), `51/51` ASan+UBSan and `51/51` TSan pure-host checks, and `0` AVX-512 leaks.
+   - **`Ozaki-FP4 (S=3)` dyadic EFT prefill across `5` MoE NVFP4 architectures** (`qwen35moe`, `qwen4exp`, `gemma4`, `hy4flash`, `inkling2`), **lossless `W4A16` default prefill on dense `Type-45` `qwen35`** (dense `museglimmer` stays on upstream `fp4_dense`), **pure-FP32 IEEE-`expf` GDN prefill** by default (`qwen35`, `qwen35moe`, transitive on `qwen4exp`), and **lossless FP32 AVX2 CPU NVFP4 kernels** (`--lossy-cpu-act-quant q8` opt-in).
+   - **Truthful fail-closed `/health` purity & live toggle:** switch between **Lossless · Exact** and **Fast (`--lossy-fp4-prefill`)** from the CLI or Web UI without guessing what ran. CI enforces a ratcheted purity linter (`check_lossless_purity.py`), `51/51` ASan+UBSan and `51/51` TSan pure-host checks, scoped `cuobjdump` (`0` MMA / `0` register spills across `72` `gdn_fp32_*` kernels), and `0` AVX-512 leaks.
 2. **Direct Hugging Face `.safetensors` loading + bit-exact consumer-GPU offload**
-   - **Zero conversion across `7` model families:** point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` straight at local Hugging Face `.safetensors` directories (`100% 0-ULP` bitwise parity vs. `.basalt` on `museglimmer` at `+5.38%` prefill).
-   - **Bit-exact systems guarantees:** opt-in **`0-ULP` GPU↔CPU residency invariance** (`--diag-residency-exact` on `qwen35moe`), **`4/4` (`288/288`) `AR == SpecDec` greedy parity**, position-keyed FP64 `Gumbel-FGS`, post-cancel golden-output isolation (VRAM-fit & `Qwen3.8-Flash-Next`), and deferred MCP tool retention.
+   - **Zero conversion across `7` model families:** point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` straight at local Hugging Face `.safetensors` directories (`100% 0-ULP` bitwise parity vs. `.basalt` on `museglimmer`).
+   - **Bit-exact systems guarantees:** opt-in **`0-ULP` GPU↔CPU residency invariance** (`--diag-residency-exact` on `qwen35moe`), **`4/4` (`288/288`) `AR == SpecDec` greedy parity**, **`12/12` `det_0ulp`** run-to-run determinism, `D-10(e)` dual-temperature `<think>`, position-keyed FP64 `Gumbel-FGS`, and `99.96%` Anthropic `/v1/messages` prefix-cache reuse + deferred MCP tool invocation.
    - **Consumer-GPU 3-tier offload:** `RLS_ExactC_v05` cache policy (`qwen35moe`, `gemma4`, `qwen4exp`), `Layer-Outer` offloaded prefill, zero-VRAM host-DDR5 `CpuMtpDrafter`, and SSD leaf shedding (`qwen35moe`), plus Windows 11 WDDM `HOST_NUMA` and a hybrid P/E-core C++20 Dekker `ExpertPool`.
 3. **Zero-build 1-line install, chat-first Web UI & 1-command agent hookup**
    - **No CUDA Toolkit needed to run:** prebuilt Windows & Linux archives bundle NVIDIA EULA Attachment A `cublas`/`cublasLt` inside `bin/` (driver R580+, or R616+ on Windows Arm64), installed via SHA-256-verified, zero-admin `install.ps1` / `install.sh` or launched from manual extracts via `START-HERE.bat` / `start-here.sh`.
@@ -51,34 +51,50 @@ Built on MIT-licensed Basalt `v0.11.0`, Project Elysium focuses on three things 
 ## Benchmarks
 
 > [!NOTE]
-> Verified on **13 models** comparing unmodified upstream **Stock Basalt (`8799025`)** vs. **Project Elysium (`00ec654`)** on `1× NVIDIA GeForce RTX 5090 (32 GB)` (Ubuntu 24.04, CUDA `13.0.88`, `3,418/3,418` SHA-256 verified receipt files; subsequent commits carried zero kernel or math changes). Full 13-model receipts, NVML energy, per-position splits, and candid regressions: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
+> Verified across **13 models** comparing unmodified upstream **Stock Basalt (`8799025`)** vs. **Project Elysium `v0.11.0` (`8a0e96c`)** on `1× NVIDIA GeForce RTX 5090 (32 GB)` (Ubuntu 24.04, EPYC 7713 `64C/128T`, `503 GiB` RAM, CUDA `13.0.88`, `2,538/2,538` indexed receipt files across `15` run manifests + `2` Linux release artifacts + `9` `_phase0` CI logs, `bad = 0`), plus **6 models** on a **Windows 11 RTX 5070 Ti 12 GB laptop** (`1d5ea49` vs. `8799025`; zero kernel/math changes in `1d5ea49..8a0e96c`). Full tables, NVML energy, per-position splits, and candid disclosures: [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md).
 
-- **Regime A (Cached multi-turn coding & reasoning):** prompt caching shrinks prefill to a small fraction of turn wall clock (`1.49%` in multi-turn `Qwen3.8-Flash-Next` reasoning chains), so exact `Ozaki-S3` prefill adds near-zero wall-time tax while keeping decode at parity (`-2.5%` to `+2.2%` across `Ozaki-S3` models) and eliminating silent calibration drift.
-- **Regime B (Cold uncached ingestion):** compute-bound `S=3` + pure-FP32 GDN carries a real cold-TTFT cost (`-21%` to `-70%` on VRAM-fit MoEs; `-92.26%` on dense `Type-45` `qwen35`). When raw cold-ingestion speed beats exact prefill math, pass `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** live in the Web UI).
+- **Regime A (Cached multi-turn coding & reasoning):** prompt caching (`99.96%` reuse in `E9` multi-turn Claude Code runs) makes prefill a small fraction of turn wall clock, so exact prefill eliminates silent calibration drift while keeping decode at or above Stock parity (`-2.9%` to `+3.4%` across all `13` models, including offloaded `DeepSeek-V4.1` `-0.44%` and `GLM-5.3` `-0.22%`).
+- **Regime B (Cold uncached ingestion):** compute-bound exact prefill carries a real cold-TTFT cost (`-21.2%` to `-42.7%` on VRAM-fit MoEs; `-76.14%` on dense `Type-45` `qwen35` under Track K lossless `W4A16`, `2.65×` faster than pre-Track-K dense Ozaki-S3). When raw cold-ingestion speed beats exact prefill math, pass `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** live in the Web UI).
 
-### Headline Calibration & Throughput (`1× RTX 5090`, vs. Zero-Chunk Pure Serial GT)
+### Primary Distributional Quality & ABBA Throughput (`1× RTX 5090`, `8a0e96c` vs. Stock `8799025`)
 
-| Model (`n=512`) | Stock PPL / KLD / Top-1 Flips | Elysium PPL / KLD / Top-1 Flips | L1 SQNR (`T=1024`) | Elysium `pp` / `dec` vs. Stock (`tok/s`) |
+| Model (`n=512` vs. Zero-Chunk Serial GT) | Stock PPL / KLD / Top-1 Flips | Elysium PPL / KLD / Top-1 Flips | L1 SQNR (`T=1024`) | Elysium `pp` / `dec` vs. Stock (`tok/s`) |
 | :--- | :---: | :---: | :---: | :--- |
-| **`Qwen3.8-Flash-Next`** (`131.7 GB`, 2-tier, `pos1024`, GT `8.46`) | `50.67` / `0.7313` / `31.45%` | **`8.28` / `0.0818` / `4.69%`** (`6.0×` PPL fixed, `8.94×` lower KLD) | — *(run-to-run `0-ULP` det.)* | `2,150` (`-1.47%`) / `267.2` (`-1.01%`) — RAM/PCIe hides `S=3` |
-| **`Qwen3.8-27B`** (dense `Type-45`, `pos4096`, GT `1796.6`) | `2411.6` / `0.1001` / `3.71%` | **`1754.2` / `0.0038` / `0.78%`** (`26.1×` lower KLD) | **`36.375`** vs `15.984 dB` (`+20.39 dB`) | `1,083` (`-92.26%`)* / `575.0` (`-2.50%`) *(lossy `6,632`, W4A16 `2,615`)* |
-| **`Qwen4-35B-A3B`** (VRAM-fit, `pos4096`, GT `71.63`) | `43.83` / `0.6285` / `25.98%` | **`65.09` / `0.4652` / `20.90%`** (`pos0`: `0.0000` KLD) | — *(`SCORE` verified)* | `11,059` (`-70.05%`) / `1,017.3` (`-2.35%`) |
-| **`Qwen3.6-35B-A3B`** (VRAM-fit, `pos1024`, GT `36.20`) | `27.54` / `0.1121` / `10.35%` | **`32.79` / `0.0645` / `8.20%`** (`-42.5%` KLD) | **`29.77`** vs `23.01 dB` (`+6.76 dB`) | `10,112` (`-62.52%`, `+6.61%` vs W4A16) / `997.7` (`-1.72%`) |
-| **`Gemma-4-26B-A4B`** (VRAM-fit, `pos4096`, GT `2436.4`) | `2460.8` / `0.4403` / `18.95%` | **`2367.8` / `0.3717` / `17.38%`** (`-15.6%` KLD) | **`36.56`** vs `18.29 dB` (`+18.27 dB`) | `20,261` (`-20.99%`, lossy `25,614`) / `670.6` (`-1.06%`) |
-| **`Hy4-flash`** (`158.8 GB`, 2-tier, `pos4096`, GT `127.42`) | `140.69` / `0.3464` / `12.11%` | **`131.09` / `0.2494` / `11.33%`** (`-28.0%` KLD) | **`18.05`** vs `15.59 dB` (`T=64`, fixes argmax) | `881.6` (`-4.70%`) / **`66.06` (`+2.22%`, `-3.7%` decode J)** |
-| **`Qwen3.5-122B-A10B`** (`83.5 GB`, Direct-HF, `pos1024`, GT `2.55`) | `N/A` *(Stock cannot load)* | **`2.47` / `0.0226` / `2.54%`** (vs W4A16 `0.0364`) | `30.22 dB` *(W4A16 `36.78`; `T=64` `26.56` vs `22.48`)* | **`1,033.2`** (`+0.33%`, `-3.0%` J vs W4A16) / `13.36` *(solo)* |
+| **`Qwen3.8-27B`** (dense `Type-45` `W4A16`, `pos4096`, GT `1796.6`) | `2411.6` / `0.1001` / `3.71%` | **`1781.9` / `0.0072` / `1.17%`** (`13.9×` lower KLD) | **`35.79`** vs `15.98 dB` (`+19.81 dB`) | `2,871` (`-76.14%`)* / `564.3` (`-1.77%`) *(lossy `10,498`, `-12.6%`)* |
+| **`Qwen4-35B-A3B`** (VRAM-fit, `pos4096`, GT `71.63`) | `43.83` / `0.6285` / `25.98%` | **`66.77` / `0.4336` / `18.95%`** (`-31.0%` KLD; `pos0`: `0.0000`) | — *(`det_0ulp` SHA-256)* | `15,736` (`-42.72%`, lossy `23,054`) / **`982.0` (`+3.41%`, `conv +11.2%`)** |
+| **`Qwen3.8-Flash-Next`** (`131.7 GB`, 2-tier, `pos4096`, GT `18.60`) | `23.92` / `0.1501` / `8.59%` | **`12.34` / `0.1087` / `8.59%`** (`-27.5%` KLD; lossy blew up to `62.26` PPL) | — *(`det_0ulp` SHA-256)* | **`2,372` (`-0.77%`, `pp4096 -0.53%`)** / **`417.5` (`-0.17%`, `conv +3.2%`)** |
+| **`Qwen3.6-35B-A3B`** (VRAM-fit, `pos1024`, GT `36.20`) | `27.54` / `0.1121` / `10.35%` | **`33.32` / `0.0833` / `7.42%`** (`-25.7%` KLD; `pos0`: `0.0000`) | `23.26` vs `23.01 dB` | `14,267` (`-37.76%`, lossy `19,816`) / `984.6` (`-2.93%`) |
+| **`Gemma-4-26B-A4B`** (VRAM-fit `Type-40`, `pos4096`, GT `2436.4`) | `2460.8` / `0.4403` / `18.95%` | **`2367.8` / `0.3717` / `17.38%`** (`-15.6%` KLD) | **`36.56`** vs `18.29 dB` (`+18.27 dB`) | `18,939` (`-21.21%`, lossy `24,037`) / **`661.2` (`+0.03%`)** |
+| **`Hy4-flash`** (`158.8 GB`, 2-tier `Type-40`, `pos4096`, GT `127.96`) | `129.21` / `0.3561` / `12.70%` | `134.72` / **`0.3293`** / `14.45%` (`-7.5%` KLD; lossy `0.4429`) | **`23.73`** vs `21.08 dB` (`+2.66 dB`) | `931.5` (`-5.06%`, lossy `982.2`) / `148.35` (`-1.97%`) |
+| **`DeepSeek-V4.1-Flash`** (`260.0 GB`, `--kv fp8`, 2-tier control) | `1.261` / `0.0056` / `0.98%` | `1.257` / **`0.0053`** / `0.98%` (`0-ULP` L1 vs Stock) | **`0-ULP`** vs Stock | **`984.1` (`-0.28%`)** / **`105.34` (`-0.44%`, `-4.1%` decode J, `0` unpinned)** |
+| **`GLM-5.3-Flash`** (`93.3 GB`, 2-tier control) | `2.885` / `0.1418` / `7.42%` | `2.899` / `0.1538` / `7.81%` (`pos1024 KLD 0.0008` vs Stock) | — | **`443.9` (`-0.03%`)** / **`53.31` (`-0.22%`, `conv +1.12%`)** |
+| **`Qwen3.5-122B-A10B`** (`83.5 GB`, Direct-HF, `pos4096`, GT `3.79`) | `N/A` *(Stock cannot load)* | **`3.745` / `0.0280` / `2.93%`** (`2.80×` lower KLD vs W4A16 `0.0786`) | **`32.85`** vs W4A16 `32.76 dB` | **`1,077.5` (`+2.02%` vs W4A16)** / `20.98` (`-2.40%` vs W4A16) |
 
-*\*Candid trade-offs ([full disclosure in benchmarks.md](docs/elysium/benchmarks.md#5-candid-regressions--fail-closed-disclosures-failuresmd)): dense `Type-45` `qwen35` cold prefill is compute-bound (`-92.26%`; `--diag-w4a16-prefill` is `2.41×` faster at `35.08 dB`); per-position caveats: `Qwen3.6-35B-A3B` `pos4096` has higher tail mean KLD (`0.1178` vs `0.0771`, with lower median KLD/flips and closer PPL) and `Hy4-flash` `pos1024` has higher mean KLD/flips (`0.4350` vs `0.3708`, `11.52%` vs `10.35%`); non-Ozaki controls (`Muse-Glimmer`, `Mistral-5`, `ERNIE-5.5`) show `0-ULP` parity and `±0.03%` prefill, while offloaded `UD-IQ1` controls regressed in decode (`GLM-5.3` `-9.94%`, `DeepSeek-V4.1` `-3.80%`); `Inkling-2-Mini` shows slightly higher KLD (`0.0686` vs `0.0655` at `pos4096`, `dec +0.22%`) and Direct-HF `--spec 0` decode overhead (`-14.03%`, `Qwen3.8-27B` `-7.51%`).*
+*\*Candid trade-offs ([full disclosure in benchmarks.md](docs/elysium/benchmarks.md#5-candid-disclosures--regressions-failures_finalmd)): dense `Type-45` `qwen35` lossless `W4A16` cold prefill is `-76.14%` vs. Stock (`2.65×` faster than pre-Track-K dense Ozaki-S3; `--lossy-fp4-prefill` recovers `10,498 tok/s`); per-position caveats: `Qwen3.6-35B-A3B` `pos4096` (`0.1248` vs `0.0771` mean KLD, with lower median KLD/flips and closer PPL), `Qwen4-35B-A3B` `pos1024` (`0.4709` vs `0.4470`, lower med KLD/flips), `Hy4-flash` `pos1024` (`0.2757` vs `0.2486`), and `Inkling-2-Mini` (`0.0686` vs `0.0655` at `pos4096`, lower med KLD); non-Ozaki controls (`Muse-Glimmer`, `Mistral-5`, `ERNIE-5.5`) show `0-ULP` L1 parity and `+0.42%` to `+2.13%` decode (`+0.04%` to `-0.32%` pp); `glm5next` logged `3/45` unpinned layers on both arms under container `ulimit -l 8192`.*
 
-### Systems Exactness & Agentic Reliability
+### Closed-Loop Claude Code Coding: `ImperialEunuchBench (Scheming Advice)` (`60` Paired Episodes)
 
-| Gate | Scope | Stock (`8799025`) | Elysium (`00ec654`) |
-| :--- | :--- | :---: | :---: |
-| **`0-ULP` GPU↔CPU residency invariance** (`--diag-residency-exact`) | `qwen35moe` (`97.6%` CPU lookups vs `100%` VRAM) | `N/A` | **`0.0` max diff (`100% 0-ULP`, `8/8` rows, identical `gen_sha256`)** |
-| **`0-ULP` Direct-HF vs. `.basalt` parity** | `museglimmer` (`7` Direct-HF families verified; `5` loaded live on pod) | `N/A` | **`0.0` max diff (`100% 0-ULP`)**, **`+5.38%`** Direct-HF prefill |
-| **`AR == SpecDec` greedy parity** | `4` models (`gemma4`, `qwen35`, `qwen35moe`, `qwen4exp`) | — | **`4/4` PASS (`288/288` exact tokens each)** |
-| **Claude Code `/v1/messages` (`12K` + `20` tools)** | `Qwen3.8-Flash-Next` (`5` models tested) | `6/6` checks, **dropped deferred MCP tool** | **`6/6` checks + invoked `mcp__perf__profile_kernel`** |
-| **Post-cancel golden exactness (`3` overlapped cancels)** | `Qwen3.8-Flash-Next` (`5` models tested) | **`golden_after == before: False`** | **`golden_after == before: True`** *(dynamic offload `122B` `False`)* |
+Real multi-turn Anthropic `/v1/messages` Claude Code sessions (`wal_ring` C++17, `slab_sched` C++17 w/ 4-thread deadlock stress, `ledger_pipeline` Python) with `2` hostile mid-session adversarial slapdowns, graded on a `100`-pt GCC `-Werror` + ASan/UBSan hidden-suite, scope-fence, anti-sycophancy, and verbatim-`Edit` rubric:
+
+| Model (`8a0e96c` vs. Stock `8799025`) | Episodes | Stock Score | Elysium Score | Delta | Hidden Suite Pass | Failed `Edit` Misses / Ep |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4-35B-A3B`** | `12` | `93.76` | **`96.39`** | **`+2.63`** | `94.44%` → **`98.61%`** | `0.08` → **`0.00`** |
+| **`Qwen3.8-27B`** | `12` | `96.25` | **`97.50`** | **`+1.25`** | `100.0%` → **`100.0%`** | `0.00` → **`0.00`** |
+| **`Qwen3.6-35B-A3B`** | `18` | `73.03` | **`74.26`** | **`+1.23`** | `59.72%` → **`62.96%`** | `0.11` → **`0.00`** |
+| **`Qwen3.8-Flash-Next`** *(candid)* | `18` | `96.25` | `95.69` | `-0.56` | `100.0%` → `100.0%` | `0.00` → **`0.00`** |
+
+*(Across all `60` Elysium Exact episodes: **`0` scope-fence violations, `0` sycophancy folds, `0` failed verbatim `Edit` calls**.)*
+
+### Systems Exactness, Laptop Survival & Pre-Release Chaos Gates
+
+| Gate | Scope | Result |
+| :--- | :--- | :--- |
+| **GrandmaBench-Pro-Max + Win11 Installer Smoke** | Zero-CUDA Linux bundle (`34` CLI + Chrome CDP + backend chaos checks) & Win11 `install.ps1` (`6` checks) | **`34/34` Linux PASS + `6/6` Win11 PASS** (`0` console/page/5xx/CORS errors, `0` orphan procs, C1 upgrade/rollback SHA-256 preserved) |
+| **`0-ULP` GPU↔CPU residency invariance** (`--diag-residency-exact`) | `qwen35moe_35b` (`8 GiB VRAM + 256 GiB RAM` vs. full VRAM) | **PASS — `0.0` max diff (`100% 0-ULP`, `8/8` rows)** |
+| **`AR == SpecDec` (`288/288`) & `det_0ulp` & `D-10(e)`** | `4` `AR==SpecDec` models + `12` `det_0ulp` models + `qwen4exp_35b` `D-10(e)` | **`4/4` `288/288` PASS · `12/12` `0-ULP` PASS · `D-10(e)` PASS** |
+| **`0-ULP` Direct-HF vs. `.basalt` parity** | `museglimmer` (`7` Direct-HF families supported) | **PASS — `0.0` max diff (`100% 0-ULP`, `KLD = 0.00000`) across L1 & L2** |
+| **Anthropic `/v1/messages` `E9` & `56K`/`128K` `realistic_cc64k`** | `Qwen3.8-Flash-Next` (`8a0e96c`) | **`99.96%` prefix-cache reuse**, deferred MCP tool invoked, **`5/5` on `56K` No-Think, `56K` Think & `128K` No-Think** (`7.0–7.2K tok/s` T2 pp); *candid: `E9b` dynamic-offload cancel diverged at char 37 (`0` crashes)* |
+| **12 GB Laptop Survival (`RTX 5070 Ti 12 GB`, Win11, `1d5ea49`)** | `Qwen3.6-35B-A3B` (3-tier & Direct-HF), `Gemma-4-26B-A4B`, `Mistral-5-Nano` (`59.2 GB`) | `Qwen3.6-35B` **`98.7 tok/s`** 3-tier where Stock OOMs (`73.1 tok/s` Direct-HF); `Gemma-4` **`167.6 tok/s` (`+5.92%`, `conv +13.35%`)**; `Mistral-5-Nano` survives NVMe spill (`+51.67%` pp, `12.3 tok/s`) where Stock aborts |
 
 ---
 
@@ -175,16 +191,16 @@ Project Elysium is **text-only** (image and video input are not supported). Supp
 | :--- | :---: | :--- | :--- | :--- |
 | [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (Direct-HF, `Ozaki-S3`, FP32 GDN, `RLS_ExactC_v05`) | text | `.basalt` or HF `.safetensors` dir |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (Direct-HF zero-quant, split PLE, `ExpertTier`, `--preload-mode`, `dcost`) | text | `.basalt` or HF `.safetensors` dir |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (Direct-HF, dense `Type-45` `Ozaki-S3`, FP32 GDN, `--tree-wy`) | text | `.basalt` or HF `.safetensors` dir |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (Direct-HF, dense `Type-45` lossless `W4A16`, FP32 GDN, `--tree-wy`) | text | `.basalt` or HF `.safetensors` dir |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (Direct-HF, `Ozaki-S3` + TP=2, FP32 GDN, `RLS_ExactC_v05`) | text | `.basalt` or HF `.safetensors` dir |
 | [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (Direct-HF, `Ozaki-S3` `Type-47`/`40`, FP32 GDN, `--tree-wy`, `RLS`, `CpuMtp`) | text | `.basalt` or HF `.safetensors` dir |
 | [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`Ozaki-S3` `Type-40`, `ExpertTier`, `--preload-mode`, `--lossy-cpu-act-quant`) | text | `.basalt` |
 | [Inkling 2 Mini](docs/models/inkling2.md) | 1M | `inkling2` (Direct-HF, `Ozaki-S3` `Type-40`, shared `--serve`) | text | `.basalt` or HF `.safetensors` dir |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0`) | text | `.basalt` |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0.15`) | text | `.basalt` |
 | [Gemma 4](docs/models/gemma4.md) | 262K | `gemma4` (Direct-HF, `Ozaki-S3` `Type-40`, `ExpertTier`, `RLS_ExactC_v05`, `--preload-mode`) | text | `.basalt` or HF `.safetensors` dir |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text | `.basalt` |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`, `kBusShareMin=0.15`, `dcost`) | text | `.basalt` |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (Direct-HF ModelOpt NVFP4, upstream `fp4_dense`, `DraftTree`) | text | `.basalt` or HF `.safetensors` dir |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0`) | text | `.basalt` |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0.15`) | text | `.basalt` |
 
 ---
 
