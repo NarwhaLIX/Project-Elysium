@@ -577,6 +577,56 @@ class IdleAndDynamicLoaderTests(unittest.TestCase):
             loader(self.items["acme/ModelB"])
             self.assertEqual(flags_fn.call_count, 1)
 
+    def test_runtime_failure_is_retryable_and_preload_clears_stale_error(self):
+        svc = _make_dynamic_svc("RetryModel", str(self.m1), delay_load=0.0)
+        attempts = {"n": 0}
+        orig_start = svc.engine.start
+
+        def flaky_start():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("transient OOM")
+            orig_start()
+
+        svc.load = flaky_start
+        router = Router([svc], max_loaded=1)
+        router.active.clear()
+        self.addCleanup(router.stop)
+
+        router.preload(svc)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and router.models()[0]["status"]["value"] != "failed":
+            time.sleep(0.01)
+        row = router.models()[0]
+        self.assertEqual(row["status"], {"value": "failed", "error": "transient OOM", "retryable": True})
+        self.assertIn(id(svc), router.errors)
+
+        # Contrast: startup-refused placeholder stays non-retryable (no "retryable" key)
+        reg = Registry([("Bad", "bad.basalt")])
+        reg.failed(0, "no such flag")
+        self.assertEqual(reg.placeholder(reg.slots[0], 0)["status"], {"value": "failed", "error": "no such flag"})
+
+        # Retrying via preload() clears stale error immediately before _swap() runs, then loads cleanly
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def gated_start():
+            entered.set()
+            gate.wait(5)
+            orig_start()
+
+        svc.load = gated_start
+        router.preload(svc)
+        self.assertNotIn(id(svc), router.errors)
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(router.models()[0]["status"]["value"], "loading")
+        gate.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and router.models()[0]["status"]["value"] != "loaded":
+            time.sleep(0.01)
+        self.assertEqual(router.models()[0]["status"]["value"], "loaded")
+        self.assertNotIn(id(svc), router.errors)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -283,7 +283,7 @@ class Router(RouterUx, RouterStatus):
             model["status"] = {"value": "loaded"}
         why = self.errors.get(id(svc))
         if why and model["status"]["value"] == "unloaded":
-            model["status"] = {"value": "failed", "error": why}
+            model["status"] = {"value": "failed", "error": why, "retryable": True}
         if self.cache is not None:
             with self.park_lock:
                 held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
@@ -355,6 +355,7 @@ class Router(RouterUx, RouterStatus):
                 raise ServerPaused("the server is paused; POST /wake before loading a model")
             if self.slept or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
+            self.errors.pop(id(svc), None)
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()

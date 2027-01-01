@@ -27,7 +27,7 @@
 >
 > Standard single-pass FP4 prefill and tensor-core GDN recurrence can inflate perplexity by up to **`6.0×`** and flip **`31.45%`** of greedy top-1 tokens without a single warning. **Project Elysium makes exact math the default** (`Ozaki-FP4 S=3` + pure-FP32 GDN + lossless FP32 AVX2 CPU offload) and exposes a fail-closed `/health` purity badge — if you ever want raw cold-prefill speed over exact prefill math, you can explicitly opt into `--lossy-fp4-prefill` (or toggle **Fast · Lossy FP4** live in the Web UI), which visibly stamps `/health` and Share cards.
 >
-> **Zero-conversion Direct Hugging Face `.safetensors` loading (text-only)** works out of the box across **`7` architectures** — **`qwen35`** (dense, accepts raw `BF16`/`F16`/`F32`, FP8, or NVFP4), **`qwen35moe`**, **`qwen4exp`**, **`gemma4`**, **`museglimmer`**, **`inkling2`**, and **`deepseek41`** (pre-quantized HF checkpoint directories) — alongside **all `11` architectures** (and `--vision`) via `.basalt` packs. Prebuilt releases bundle cuBLAS runtime libraries, so you only need **NVIDIA driver R580+** (`R616+` on Windows Arm64; zero CUDA Toolkit install required).
+> **Project Elysium is text-only** (image and video input are not supported). **Zero-conversion Direct Hugging Face `.safetensors` loading** works out of the box across **`7` architectures** — **`qwen35`** (dense, accepts raw `BF16`/`F16`/`F32`, FP8, or NVFP4), **`qwen35moe`**, **`qwen4exp`**, **`gemma4`**, **`museglimmer`**, **`inkling2`**, and **`deepseek41`** (pre-quantized HF checkpoint directories) — alongside **all `11` architectures** via `.basalt` packs. Prebuilt releases bundle cuBLAS runtime libraries, so you only need **NVIDIA driver R580+** (`R616+` on Windows Arm64; zero CUDA Toolkit install required).
 
 ---
 
@@ -37,7 +37,7 @@ Built on MIT-licensed Basalt `v0.11.0`, Project Elysium focuses on three things 
 
 1. **Exact-by-default Blackwell math — no silent lossy prefill**
    - **`Ozaki-FP4 (S=3)` dyadic EFT prefill across `6` NVFP4 architectures** (`qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `hy4flash`, `inkling2`; dense `museglimmer` stays on upstream `fp4_dense`), **pure-FP32 IEEE-`expf` GDN prefill** by default (`qwen35`, `qwen35moe`, transitive on `qwen4exp`), and **lossless FP32 AVX2 CPU NVFP4 kernels** (`--lossy-cpu-act-quant q8` opt-in).
-   - **Truthful fail-closed `/health` purity & live toggle:** switch between **Lossless (`Ozaki-S3`)** and **Fast (`--lossy-fp4-prefill`)** from the CLI or Web UI without guessing what ran. CI enforces a ratcheted purity linter (`check_lossless_purity.py`), `51/51` ASan+UBSan and `51/51` TSan pure-host checks, and `0` AVX-512 leaks.
+   - **Truthful fail-closed `/health` purity & live toggle:** switch between **Lossless · Exact** and **Fast (`--lossy-fp4-prefill`)** from the CLI or Web UI without guessing what ran. CI enforces a ratcheted purity linter (`check_lossless_purity.py`), `51/51` ASan+UBSan and `51/51` TSan pure-host checks, and `0` AVX-512 leaks.
 2. **Direct Hugging Face `.safetensors` loading + bit-exact consumer-GPU offload**
    - **Zero conversion across `7` model families:** point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` straight at local Hugging Face `.safetensors` directories (`100% 0-ULP` bitwise parity vs. `.basalt` on `museglimmer` at `+5.38%` prefill).
    - **Bit-exact systems guarantees:** opt-in **`0-ULP` GPU↔CPU residency invariance** (`--diag-residency-exact` on `qwen35moe`), **`4/4` (`288/288`) `AR == SpecDec` greedy parity**, position-keyed FP64 `Gumbel-FGS`, post-cancel golden-output isolation (VRAM-fit & `Qwen3.8-Flash-Next`), and deferred MCP tool retention.
@@ -116,7 +116,7 @@ basalt connect claude --exec  # --exec: claude|codex · --write: claude|codex|op
 ```sh
 git clone https://github.com/NarwhaLIX/Project-Elysium.git
 cd Project-Elysium
-cmake --workflow --preset release   # builds bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
+cmake --workflow --preset release   # builds bin/basalt, bin/basalt-bench, and .venv
 ```
 
 Single model only (faster compile):
@@ -145,13 +145,13 @@ Check `http://127.0.0.1:8080/health` for `"loaded": true` (or `"status": "idle"`
 - **GPU:** NVIDIA **Blackwell** primary GPU (`sm_120` x64, or `sm_121` DGX/RTX Spark Arm64). Optional peer cards (source build): `-DPEER_ADA=ON` (`sm_89`), `-DPEER_AMPERE=ON` (`sm_86;sm_80`).
 - **Prebuilt releases:** NVIDIA driver **R580+** (`R616+` on Windows Arm64) — zero CUDA Toolkit install required.
 - **Building from source:** CUDA Toolkit **13.0+** (`13.4+` on Windows Arm64), C++20 compiler (GCC **13+** or VS 2022 **17.14+** / MSVC **19.44+**), CMake **3.24+** (`3.30+` for presets) + Ninja (or Visual Studio generator on Windows), and Python **3.12–3.14** via `uv`.
-- **Optional:** FFmpeg runtime libraries for `--vision` video input.
+- **Modality:** Text-only (image and video input are not supported).
 
 ---
 
 ## Direct Hugging Face `.safetensors`
 
-Point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` directly at a local Hugging Face checkpoint **directory** (text-only; `--vision` and individual `.safetensors` files are not supported — use `.basalt` packs for vision). **Only dense `qwen35` accepts raw unquantized `BF16`/`F16`/`F32` checkpoints**; the other `6` families require pre-quantized HF checkpoints:
+Point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` directly at a local Hugging Face checkpoint **directory** (text-only; `--vision` and individual `.safetensors` files are not supported). **Only dense `qwen35` accepts raw unquantized `BF16`/`F16`/`F32` checkpoints**; the other `6` families require pre-quantized HF checkpoints:
 
 | Direct-HF Family | Accepted HF `.safetensors` Checkpoints (Text-Only) | Raw `BF16`/`F16`/`F32`? |
 | :--- | :--- | :---: |
@@ -169,21 +169,21 @@ Point `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, or `basalt-bench` di
 
 ## Models
 
-Supply local `.basalt` packs (all `11` registered architecture IDs) or supported Hugging Face `.safetensors` checkpoint directories across the `7` Direct-HF families (text-only). Full 11-model matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
+Project Elysium is **text-only** (image and video input are not supported). Supply local `.basalt` packs (all `11` registered architecture IDs) or supported Hugging Face `.safetensors` checkpoint directories across the `7` Direct-HF families. Full 11-model matrix: [adapters-and-models.md](docs/elysium/adapters-and-models.md).
 
 | Model | Context | Elysium stack | Input | Format |
 | :--- | :---: | :--- | :--- | :--- |
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (Direct-HF, `Ozaki-S3`, FP32 GDN, `RLS_ExactC_v05`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (Direct-HF zero-quant, split PLE, `ExpertTier`, `--preload-mode`, `dcost`) | text, image | `.basalt` or HF `.safetensors` dir (text-only) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (Direct-HF, dense `Type-45` `Ozaki-S3`, FP32 GDN, `--tree-wy`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (Direct-HF, `Ozaki-S3` + TP=2, FP32 GDN, `RLS_ExactC_v05`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (Direct-HF, `Ozaki-S3` `Type-47`/`40`, FP32 GDN, `--tree-wy`, `RLS`, `CpuMtp`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`Ozaki-S3` `Type-40`, `ExpertTier`, `--preload-mode`, `--lossy-cpu-act-quant`) | text, image | `.basalt` |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | `inkling2` (Direct-HF, `Ozaki-S3` `Type-40`, shared `--serve`) | text, image | `.basalt` or HF `.safetensors` dir (text-only) |
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | `qwen4exp` (Direct-HF, `Ozaki-S3`, FP32 GDN, `RLS_ExactC_v05`) | text | `.basalt` or HF `.safetensors` dir |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | `deepseek41` (Direct-HF zero-quant, split PLE, `ExpertTier`, `--preload-mode`, `dcost`) | text | `.basalt` or HF `.safetensors` dir |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | `qwen35` (Direct-HF, dense `Type-45` `Ozaki-S3`, FP32 GDN, `--tree-wy`) | text | `.basalt` or HF `.safetensors` dir |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | `qwen4exp` (Direct-HF, `Ozaki-S3` + TP=2, FP32 GDN, `RLS_ExactC_v05`) | text | `.basalt` or HF `.safetensors` dir |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | `qwen35moe` (Direct-HF, `Ozaki-S3` `Type-47`/`40`, FP32 GDN, `--tree-wy`, `RLS`, `CpuMtp`) | text | `.basalt` or HF `.safetensors` dir |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | `hy4flash` (`Ozaki-S3` `Type-40`, `ExpertTier`, `--preload-mode`, `--lossy-cpu-act-quant`) | text | `.basalt` |
+| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | `inkling2` (Direct-HF, `Ozaki-S3` `Type-40`, shared `--serve`) | text | `.basalt` or HF `.safetensors` dir |
 | [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | `ernie55` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0`) | text | `.basalt` |
-| [Gemma 4](docs/models/gemma4.md) | 262K | `gemma4` (Direct-HF, `Ozaki-S3` `Type-40`, `ExpertTier`, `RLS_ExactC_v05`, `--preload-mode`) | text, image (26B/31B) | `.basalt` or HF `.safetensors` dir (text-only) |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text, image | `.basalt` |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (Direct-HF ModelOpt NVFP4, upstream `fp4_dense`, `DraftTree`) | text, image, video | `.basalt` or HF `.safetensors` dir (text-only) |
+| [Gemma 4](docs/models/gemma4.md) | 262K | `gemma4` (Direct-HF, `Ozaki-S3` `Type-40`, `ExpertTier`, `RLS_ExactC_v05`, `--preload-mode`) | text | `.basalt` or HF `.safetensors` dir |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | `mistral5` (`ExpertTier`, `kBusShareMin=0`, `dcost`) | text | `.basalt` |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (Direct-HF ModelOpt NVFP4, upstream `fp4_dense`, `DraftTree`) | text | `.basalt` or HF `.safetensors` dir |
 | [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (`ExpertTier`, `--preload-mode`, `kBusShareMin=0`) | text | `.basalt` |
 
 ---

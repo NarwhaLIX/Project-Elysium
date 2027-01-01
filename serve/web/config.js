@@ -512,5 +512,11 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     if (ch) ch.inert = !(document.body.classList.contains("chat-page") || (typeof BTChat !== "undefined" && BTChat && BTChat.isOpen()));
     if (reopen) BTChat.toggle(); else if (from) BTChat.focus(from); else document.querySelector('#top [data-k="config"]')?.focus();
   }
-  return { cards, open };
+  function sync() {
+    if (shown && tab === "quick" && pane && typeof BTQuickConfig !== "undefined" && BTQuickConfig) {
+      const qcp = $(".qcp");
+      if (qcp) BTQuickConfig.render(qcp, quickCtx());
+    }
+  }
+  return { cards, open, sync };
 })();

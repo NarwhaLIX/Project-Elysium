@@ -6,7 +6,7 @@ Shared infrastructure changes in `src/core/`, `src/platform/`, `src/kernels/cpu/
 
 ## Upfront 11-Model Ground Truth (`code/CI snapshot @ 3db2df4`)
 
-- **Direct-HF `.safetensors` families (`7` arch IDs, pre-quantized checkpoint directories, text-only):** `qwen35`, `qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, and `qwen4exp`. All `7` run across `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, `basalt models`, and `basalt-bench` (`--vision` requires `.basalt` packs).
+- **Direct-HF `.safetensors` families (`7` arch IDs, pre-quantized checkpoint directories, text-only):** `qwen35`, `qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, and `qwen4exp`. All `7` run across `basalt serve`, `basalt doctor`, `basalt --gpu-plan`, `basalt models`, and `basalt-bench` (Project Elysium is text-only across both Direct-HF directories and `.basalt` packs; image/video input and `--vision` are not supported).
 - **`.basalt`-only families (`4` arch IDs):** `ernie55`, `glm5next`, `hy4flash`, and `mistral5`.
 - **`Ozaki-FP4 (S=3)` NVFP4 architectures (`6` arch IDs):** `qwen35` (dense `Type-45` & `.basalt`), `qwen35moe` (`Type-47` & `Type-40`), `qwen4exp` (`Type-40` uniform `T >= 1` + `TP=2`), `gemma4` (`Type-40` unaligned), `hy4flash` (`Type-40` unaligned), and `inkling2` (`Type-40` unaligned). **Explicit note:** dense `museglimmer` is a 7th NVFP4 architecture that remains on upstream `prefill::fp4_dense` (not `Ozaki-S3`, and does not take `--lossy-fp4-prefill`).
 - **`RLS_ExactC_v05` active architectures (`3` arch IDs):** `qwen35moe` and `gemma4` (via `core::ExpertTier`) plus `qwen4exp` (`RlsCachePolicy` wired into standalone `adapt()`/`SwapRanker` with deferred accepted-only usage and prompt-seed residual separation). The `5` other `ExpertTier` adapters (`deepseek41`, `ernie55`, `glm5next`, `hy4flash`, `mistral5`) keep `victim_half_life > 0` / `admit_uses = 2` with `rls_active() == false` (while inheriting `kBusShareMin = 0.0f` + 1-in-64 re-probe and E3 `HOST_NUMA`/Dekker pool).
@@ -36,7 +36,7 @@ Shared infrastructure changes in `src/core/`, `src/platform/`, `src/kernels/cpu/
 
 ### Notes on Live Adapter Seams
 
-- **Direct-HF `.safetensors` validation (`serve/models/hf_layouts.py`):** All `7` Direct-HF families require checkpoint **directories** (individual `.safetensors` files are rejected in `serve/`) and are **text-only** (`--vision` fails closed early). Per-family contracts:
+- **Direct-HF `.safetensors` validation (`serve/models/hf_layouts.py`):** Project Elysium is **text-only** (image/video input and `--vision` are not supported); all `7` Direct-HF families require checkpoint **directories** (individual `.safetensors` files are rejected in `serve/`, and `--vision` fails closed early). Per-family contracts:
   - `qwen35moe`: requires 2D NVFP4 routed experts (`U8` + `F8_E4M3` + `weight_scale_2`/`weight_global_scale`; rejects fused 3D `gate_up_proj` and raw BF16).
   - `qwen35`: accepts ModelOpt NVFP4 (tiling eligible dense linears to `Type-45` planes and unpacking GDN gates via single-round `f64_to_bf16_rn`), FP8, and BF16 dense checkpoints.
   - `museglimmer`: requires `quantization_config.quant_method == "modelopt"` and `quant_algo == "MIXED_PRECISION"` NVFP4 tensors.
@@ -74,6 +74,6 @@ Note: `docs/models/models.json` sets `"pack": null` on every entry and omits ups
 The following model adapters and quantization formats are **not** present in `src/models/`, `cmake/models.cmake`, or `src/artifact/` at `code/CI snapshot @ 3db2df4`:
 
 - **Absent model adapters:** dense `qwen4` / `qwen4_text` (only `qwen4exp` MoE exists), `gpt-oss` (`gpt-oss-120b`), `DeepSeek-V3` / `DeepSeek-R1` (only `deepseek41` / DeepSeek-V4.1-Flash exists), `Kimi-K2`, `Llama`, and non-hybrid `Qwen2` / `Qwen3`.
-- **Unsupported Direct-HF inputs:** raw unquantized BF16 checkpoints on Option-C Direct-HF families (`qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, `qwen4exp`), single-shard `.safetensors` files in `basalt serve`, `--vision` on Direct-HF directories, and the `4` `.basalt`-only families (`ernie55`, `glm5next`, `hy4flash`, `mistral5`) — convert these to `.basalt` packs with `tools/convert/convert.py`.
+- **Unsupported inputs & modalities:** image/video input (`--vision` is not supported in Project Elysium), raw unquantized BF16 checkpoints on Option-C Direct-HF families (`qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, `qwen4exp`), single-shard `.safetensors` files in `basalt serve`, and Direct-HF loading for the `4` `.basalt`-only families (`ernie55`, `glm5next`, `hy4flash`, `mistral5`) — convert those `4` families to `.basalt` packs with `tools/convert/convert.py`.
 - **No `src/artifact/` safetensors reader:** `src/artifact/gguf_reader.cpp` and `src/artifact/dequant.cpp` are untouched upstream GGUF/scalar-dequant files; only `include/basalt/artifact/gguf_reader.hpp` exposes `VirtualGguf` synthesis.
 - **Absent quantization formats / kernels:** `kTypeMxfp4Split` (`MXFP4_SPLIT`), absorbed-MLA NVFP4 (`mla_nvfp4_absorb.cu`), `S7A NF12`, `D2-3.5b-XM1` (`--lossy-d2-3p5b`), and `ELNC-Row`.

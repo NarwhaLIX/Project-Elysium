@@ -130,7 +130,7 @@ const BTConnect = (typeof document === "undefined") ? null : (function () {
   function probeHealth() {
     if (typeof fetch !== "function") return;
     const ep = resolveEndpoints(typeof location !== "undefined" ? location : null, typeof window !== "undefined" ? window.BT_API_ORIGIN : "");
-    fetch(`${ep.fetchBase}/health`, { cache: "no-store" }).then(r => r && r.ok ? r.json() : null)
+    fetch(`${ep.basePath}/health`, { cache: "no-store" }).then(r => r && r.ok ? r.json() : null)
       .then(j => { if (j && typeof j.api_key === "boolean" && healthKeyNeeded !== j.api_key) { healthKeyNeeded = j.api_key; render(); } })
       .catch(() => {});
   }

@@ -317,9 +317,9 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     const makeNode = (tag = "div") => {
       const classes = new Set(), attrs = {}, listeners = {};
       return {
-        tagName: tag.toUpperCase(), id: "", children: [], dataset: {}, style: {}, value: "", textContent: "",
+        tagName: tag.toUpperCase(), id: "", children: [], dataset: {}, style: { setProperty() {}, removeProperty() {} }, value: "", textContent: "",
         title: "", hidden: false, inert: false, disabled: false, scrollTop: 0, scrollHeight: 500, clientHeight: 500,
-        parentElement: null, _innerHTML: "",
+        parentElement: null, _innerHTML: "", contains: () => false,
         get innerHTML() { return this._innerHTML; },
         set innerHTML(v) {
           this._innerHTML = String(v);
@@ -368,6 +368,9 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
           aside = n;
           n._sub = {
             ".clog": makeNode("div"),
+            ".cwrap": makeNode("div"),
+            ".prec-dd": makeNode("span"),
+            ".mdl-dd": makeNode("span"),
             "textarea": makeNode("textarea"),
             "[data-think]": makeNode("button"),
             "[data-send]": makeNode("button"),
@@ -789,6 +792,171 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ctx.BTChat.sync();                                   // the picked model unloaded
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
+  }
+
+  // BUG-1: mid-stream SSE {"error": ...} frames surface cleanly without "[object Object]"
+  {
+    const enc = new TextEncoder();
+    for (const [payload, want] of [
+      ['{"error":{"message":"CUDA OOM"}}', "CUDA OOM"],
+      ['{"error":"engine crashed"}', "engine crashed"],
+      ['{"error":{}}', "Stream error"],
+      ['{"error":{"message":{"nested":1}}}', "Stream error"],
+    ]) {
+      const h = bootChat({
+        btLock: { key: () => "" },
+        onFetch: async url => {
+          if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+          let sent = false;
+          return {
+            ok: true, status: 200,
+            body: { getReader: () => ({ async read() {
+              if (sent) return { value: undefined, done: true };
+              sent = true;
+              return { value: enc.encode(`data: ${payload}\n\n`), done: false };
+            } }) },
+          };
+        },
+      });
+      h.ctx.BTChat.toggle();
+      h.ta.value = "ping";
+      h.click(["data-send"]);
+      for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+      h.flushRaf();
+      const err = h.ctx.BTChat.state().msgs[1].error;
+      assert.ok(err && err.includes(want) && !err.includes("[object Object]"), `expected ${want}, got ${err}`);
+    }
+  }
+
+  // BUG-2 & Edge 1: idle failed-preload display, discLoadingId settlement with realistic router.metrics() engine.model frames, & BTBar.state safety
+  {
+    const timers = [];
+    let snap = { live: { state: "unloaded" }, engine: {}, models: [] };
+    let barState = { pending: null };
+    let postResp = async () => ({ ok: true, status: 200, json: async () => ({ status: "loading" }) });
+    // Realistic BTBar.model() semantics: awake non-parked -> asleep non-parked -> engine.model unless failed
+    const realModel = () => {
+      const ms = snap.models || [];
+      const awake = ms.find(x => x.status?.value === "loaded" && x.parked_mib == null && !x.asleep);
+      if (awake) return awake.id;
+      const asleep = ms.find(x => x.status?.value === "loaded" && x.parked_mib == null);
+      if (asleep) return asleep.id;
+      const em = (snap.engine || {}).model || "";
+      if (em && ms.some(x => x.id === em && x.status?.value === "failed")) return "";
+      return em;
+    };
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        if (url === "api/discovered") return { ok: true, status: 200, json: async () => ({ models: [{ id: "d1", short_name: "M1", format: "direct-hf", status: "ready" }] }) };
+        if (url === "api/models/load-discovered") return postResp(opts);
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    h.ctx.setTimeout = fn => { timers.push(fn); return timers.length; };
+    h.ctx.BTBar.snapshot = () => snap;
+    h.ctx.BTBar.model = realModel;
+    h.ctx.BTBar.state = () => barState;
+    const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); };
+    h.ctx.BTChat.setDocked(true);
+    await settle();
+    assert.ok(h.html()[0].includes('data-dload="d1"') && !h.html()[0].includes('aria-disabled="true"'), "idle card enabled");
+
+    // Pre-existing failure on another model must NOT prematurely clear discLoadingId after HTTP 200
+    snap = { live: { state: "unloaded" }, engine: { model: "old" }, models: [{ id: "old", status: { value: "failed", error: "old err", retryable: true } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('data-empty="unloaded"') && h.html()[0].includes("old: old err"), "idle emptyHtml renders runtime-failed model error");
+
+    let resolvePost;
+    postResp = () => new Promise(res => { resolvePost = res; });
+    h.click([], { dload: "d1" }); h.flushRaf();
+    assert.ok(h.aside.querySelector(".cwrap").classList.contains("is-loading"), "click immediately marks .cwrap loading");
+    assert.ok(h.html()[0].includes('aria-disabled="true"'), "button disabled immediately on click");
+
+    resolvePost({ ok: true, status: 200, json: async () => ({ status: "loading" }) });
+    await settle();
+    // Stale pre-POST failure on "old" must NOT clear discLoadingId
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('aria-disabled="true"') && h.html()[0].includes("Loading"), "stays loading through HTTP 200 & stale pre-POST fail");
+
+    // Realistic post-registration pre-worker micro-window: router.metrics() now populates engine.model="M1" with status="unloaded"
+    snap = { live: { state: "unloaded" }, engine: { model: "M1" }, models: [{ id: "M1", status: { value: "unloaded" } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.aside.querySelector(".cwrap").classList.contains("is-loading"), "pre-worker unloaded frame with engine.model keeps .cwrap loading");
+    assert.ok(h.html()[0].includes('data-empty="unloaded"') && h.html()[0].includes('aria-disabled="true"') && h.html()[0].includes("Loading"), "pre-worker unloaded frame keeps discovery card disabled");
+
+    // Realistic SSE loading frame with engine.model="M1" must NOT clear discLoadingId or flip to loaded greeting
+    snap = { live: { state: "loading", load: { percent: 40 } }, engine: { model: "M1" }, models: [{ id: "M1", status: { value: "loading" } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('data-empty="unloaded"') && h.html()[0].includes('aria-disabled="true"') && h.html()[0].includes("Loading"), "stays loading through realistic SSE loading frame");
+
+    // Safety timer while still loading must NOT clear discLoadingId
+    timers.at(-1)(); h.flushRaf();
+    assert.ok(h.html()[0].includes('aria-disabled="true"'), "safety timer respects active serverLoading");
+
+    // Settling to non-loading with a post-load failed model clears discLoadingId and renders the error
+    snap = { live: { state: "unloaded" }, engine: { model: "M1" }, models: [{ id: "M1", status: { value: "failed", error: "VRAM OOM", retryable: true } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('data-empty="unloaded"') && !h.html()[0].includes('aria-disabled="true"') && h.html()[0].includes("M1: VRAM OOM"), "post-load failure clears loading and shows error");
+
+    // Retry success: pre-worker unloaded -> loading -> loaded clears discLoadingId and transitions to loaded greeting
+    postResp = async () => ({ ok: true, status: 200, json: async () => ({ status: "loading" }) });
+    h.click([], { dload: "d1" });
+    await settle();
+    snap = { live: { state: "loading", load: { percent: 75 } }, engine: { model: "M1" }, models: [{ id: "M1", status: { value: "loading" } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('data-empty="unloaded"') && h.html()[0].includes('aria-disabled="true"'));
+    snap = { live: { state: "idle" }, engine: { model: "M1" }, models: [{ id: "M1", status: { value: "loaded" } }] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.html()[0].includes('data-empty="loaded"') && !h.aside.querySelector(".cwrap").classList.contains("is-loading"), "loaded frame clears discLoadingId and shows loaded greeting");
+
+    // Reset to unloaded for topbar pending, HTTP error, and safety timer checks
+    snap = { live: { state: "unloaded" }, engine: {}, models: [] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+
+    // Topbar pending load marks .cwrap loading and disables [data-dload]
+    barState = { pending: { path: "v1/load", id: "M1" } };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    assert.ok(h.aside.querySelector(".cwrap").classList.contains("is-loading") && h.html()[0].includes('aria-disabled="true"'), "BTBar.state().pending disables idle load");
+    barState = { pending: null };
+    h.ctx.BTChat.sync(); h.flushRaf();
+
+    // HTTP error immediately clears discLoadingId and displays discError
+    postResp = async () => ({ ok: false, status: 500, json: async () => ({ error: { message: "bad dir" } }) });
+    h.click([], { dload: "d1" });
+    await settle();
+    assert.ok(!h.html()[0].includes('aria-disabled="true"') && h.html()[0].includes("bad dir"), "HTTP error clears loading and sets discError");
+
+    // Safety timer clears stuck post-200 load when server never enters loading
+    postResp = async () => ({ ok: true, status: 200, json: async () => ({ status: "ok" }) });
+    snap = { live: { state: "unloaded" }, engine: {}, models: [] };
+    h.ctx.BTChat.sync(); h.flushRaf();
+    h.click([], { dload: "d1" });
+    await settle();
+    assert.ok(h.html()[0].includes('aria-disabled="true"'));
+    timers.at(-1)(); h.flushRaf();
+    assert.ok(!h.html()[0].includes('aria-disabled="true"'), "safety timer clears idle stuck load");
+  }
+
+  // BUG-6 & BUG-8 (chat.js): drawer opens precision menu on error + unverified-upstream exact-default highlight
+  {
+    let precSt = {
+      ps: { purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] },
+      mdl: "gemma4", isFast: false, knownFast: false, supported: true, diag: false, reqBusy: false, pending: null, err: "",
+    };
+    const h = bootChat({ btLock: { key: () => "" } });
+    h.ctx.BTBar.precisionState = () => precSt;
+    h.ctx.BTChat.toggle(); // non-docked drawer open (S.open = true, docked = false)
+    precSt = { ...precSt, err: "model busy" };
+    h.ctx.BTChat.sync();
+    const precHtml = h.aside.querySelector(".prec-dd").innerHTML;
+    assert.ok(precHtml.includes('class="pp prec-pop"') && precHtml.includes("model busy"), "BUG-6: drawer surfaces precision error");
+    assert.ok(precHtml.includes('class="prec-btn neutral"'), "BUG-8: unverified-upstream stays neutral tone");
+    assert.ok(precHtml.includes('aria-checked="true" data-cprec="lossless"'), "BUG-8: exact-default highlighted when supported");
+    precSt = { ...precSt, supported: false };
+    h.ctx.BTChat.sync();
+    assert.ok(h.aside.querySelector(".prec-dd").innerHTML.includes('aria-checked="false" data-cprec="lossless"'), "BUG-8: unsupported stays unchecked");
   }
 }
 

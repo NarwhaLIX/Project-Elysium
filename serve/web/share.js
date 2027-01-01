@@ -18,7 +18,7 @@ function purityStampSpec(p){
  const tier=(p&&typeof p.purity==="string")?p.purity.trim().toLowerCase():"";
  if(flags.length)return{text:"LOSSY: "+flags.join(", "),fg:"#FF7B89",bg:"rgba(244,63,94,.18)",stroke:"rgba(255,123,137,.65)"};
  if(tier==="lossy")return{text:"LOSSY",fg:"#FF7B89",bg:"rgba(244,63,94,.18)",stroke:"rgba(255,123,137,.65)"};
- if(tier==="certified"&&p.lossless_certified===true)return{text:"LOSSLESS \u00b7 OZAKI-S3",fg:"#2DD4BF",bg:"rgba(45,212,191,.14)",stroke:"rgba(45,212,191,.55)"};
+ if(tier==="certified"&&p.lossless_certified===true)return{text:"LOSSLESS \u00b7 EXACT",fg:"#2DD4BF",bg:"rgba(45,212,191,.14)",stroke:"rgba(45,212,191,.55)"};
  if(tier==="lossy-kv")return{text:"LOSSY KV",fg:"#F5C36B",bg:"rgba(245,158,11,.16)",stroke:"rgba(245,195,107,.55)"};
  if(tier==="unverified-upstream")return{text:"EXACT DEFAULTS \u00b7 UNVERIFIED ARCH",fg:"#CBD5E1",bg:"rgba(148,163,184,.14)",stroke:"rgba(148,163,184,.45)"};
  return{text:"UNVERIFIED PURITY",fg:"#F5C36B",bg:"rgba(245,158,11,.16)",stroke:"rgba(245,195,107,.55)"};

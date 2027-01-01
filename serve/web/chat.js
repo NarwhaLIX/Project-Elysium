@@ -1,8 +1,5 @@
 "use strict";
-/* The chat drawer: a test bench for the loaded model, one conversation streamed from POST v1/chat/completions.
-   It opens from the right under the top bar, over the page. Messages, the two settings and the open state live in
-   sessionStorage so a reload keeps them. Model text is rendered by marked with raw HTML
-   escaped (see CHAT_MD). */
+/* Chat drawer & docked view: streams POST v1/chat/completions; state persists in sessionStorage; Markdown via marked with raw HTML escaped. */
 
 const CHAT_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
@@ -18,14 +15,8 @@ const CHAT_MD = (() => {
     html: tok => chatEsc(tok.text),
     image: tok => chatEsc(tok.text || ""),
     heading(tok) { return `<p class="hd"><strong>${this.parser.parseInline(tok.tokens)}</strong></p>`; },
-    link(tok) {
-      const text = this.parser.parseInline(tok.tokens);
-      return /^https?:\/\//i.test(tok.href) ? `<a href="${chatEsc(tok.href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
-    },
-    code(tok) {
-      const lang = (tok.lang || "").split(/\s/)[0];
-      return `<div class="cc"><div class="cch"><span>${chatEsc(lang)}</span><button type="button" data-copy aria-label="${chatEsc(md.copyLabel)}" title="${chatEsc(md.copyLabel)}">${CHAT_COPY}</button></div><pre><code>${chatEsc(tok.text)}</code></pre></div>`;
-    },
+    link(tok) { const text = this.parser.parseInline(tok.tokens); return /^https?:\/\//i.test(tok.href) ? `<a href="${chatEsc(tok.href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text; },
+    code(tok) { const lang = (tok.lang || "").split(/\s/)[0]; return `<div class="cc"><div class="cch"><span>${chatEsc(lang)}</span><button type="button" data-copy aria-label="${chatEsc(md.copyLabel)}" title="${chatEsc(md.copyLabel)}">${CHAT_COPY}</button></div><pre><code>${chatEsc(tok.text)}</code></pre></div>`; },
     table(tok) { return `<div class="tw">${this.constructor.prototype.table.call(this, tok)}</div>`; },
   } });
   return md;
@@ -59,11 +50,7 @@ function chatFrames(onData) {
     }
   };
 }
-/* ---- Console assistant: a short system prompt and four tools the model calls, none of which writes anything. live_state is built here from the console's
-   state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
-   /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
-   /api/docs/read; suggest_config has the server work out a config change (/api/salty/propose), drawn as a card in the answer:
-   its Apply opens the change in the config editor (config.js), and only the person's Save there changes the file (/api/salty/save). With the assistant off a request carries no system message and no tools. ---- */
+/* ---- Console assistant: system prompt & four read-only/proposal tools (live_state, search_docs, read_doc, suggest_config); Save in config.js writes edits. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -230,28 +217,17 @@ function chatMessages(msgs, on) {
   let allowedToolIds = null;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
-    if (m.role === "user") {
-      allowedToolIds = null;
-      out.push({ role: "user", content: m.content });
-    } else if (m.role === "assistant") {
+    if (m.role === "user") { allowedToolIds = null; out.push({ role: "user", content: m.content }); }
+    else if (m.role === "assistant") {
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
       if (on && calls.length && calls.every(c => got.has(c.id))) {
         out.push({ role: "assistant", content: m.content || "", tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
         allowedToolIds = new Set(calls.map(c => c.id));
-      } else {
-        allowedToolIds = null;
-        if (calls.length && !m.content) continue;
-        out.push({ role: "assistant", content: m.content || "" });
-      }
+      } else { allowedToolIds = null; if (calls.length && !m.content) continue; out.push({ role: "assistant", content: m.content || "" }); }
     } else if (m.role === "tool") {
-      if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) {
-        out.push({ role: "tool", tool_call_id: m.tool_call_id, content: m.content });
-        allowedToolIds.delete(m.tool_call_id);
-      }
-    } else {
-      allowedToolIds = null;
-    }
+      if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) { out.push({ role: "tool", tool_call_id: m.tool_call_id, content: m.content }); allowedToolIds.delete(m.tool_call_id); }
+    } else allowedToolIds = null;
   }
   return out;
 }
@@ -370,7 +346,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const GREETINGS = ["What can I help you build?", "Where should we start?", "What's on your mind today?", "Ready whenever you are."];
   const GREETING = GREETINGS[Math.floor(Math.random() * GREETINGS.length)];
   let picking = false, precOpen = false, mdlOpen = false, lastPrecErr = "";    // header & composer dropdowns
-  let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", discError = null, lastEmptySig = "";
+  let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", discLoadingOk = false, discSawLoad = false, discPreFailSig = "", discLoadTimer = 0, discError = null, lastEmptySig = "";
   // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
@@ -427,9 +403,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
   function turnSnapshot(g, loc) {
     const first = S.msgs[g[0]];
-    if (g.length === 1 && first.role === "user") {
-      return { user: true, idx: g[0], content: first.content, loc, numFn: BTI18N.num };
-    }
+    if (g.length === 1 && first.role === "user") return { user: true, idx: g[0], content: first.content, loc, numFn: BTI18N.num };
     const lastIdx = g[g.length - 1], items = [];
     for (let k = 0; k < g.length; k++) {
       const i = g[k], m = S.msgs[i], st = m.stats, calls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
@@ -437,19 +411,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (calls && calls.length) {
         csnap = [];
         for (let ci = 0; ci < calls.length; ci++) {
-          const c = calls[ci];
-          const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
+          const c = calls[ci], ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
           if (ri < 0 || ri > lastIdx) return null;
           const res = S.msgs[ri];
           csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content, card: res.card });
         }
       }
-      items.push({
-        i, m, role: m.role, content: m.content, reasoning: m.reasoning, toolCallId: m.tool_call_id,
-        open: !!m.open, wopen: !!m.wopen, error: m.error, stopped: !!m.stopped,
-        hasStats: !!st, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
-        calls: csnap,
-      });
+      items.push({ i, m, role: m.role, content: m.content, reasoning: m.reasoning, toolCallId: m.tool_call_id, open: !!m.open, wopen: !!m.wopen, error: m.error, stopped: !!m.stopped, hasStats: !!st, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined, calls: csnap });
     }
     return { user: false, loc, numFn: BTI18N.num, items };
   }
@@ -534,26 +502,14 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     return `<div class="cm a${cards ? " wc" : ""}">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
   function msgHtml(g, loc) {
-    const first = S.msgs[g[0]];
-    const lastIdx = g[g.length - 1], live = first.role !== "user" && streaming && lastIdx === S.msgs.length - 1;
+    const first = S.msgs[g[0]], lastIdx = g[g.length - 1], live = first.role !== "user" && streaming && lastIdx === S.msgs.length - 1;
     if (live) turnCache.delete(first);
-    else if (loc !== undefined) {
-      const hit = turnCache.get(first);
-      if (hit && turnMatches(hit.snap, g, loc)) return hit.html;
-    }
+    else if (loc !== undefined) { const hit = turnCache.get(first); if (hit && turnMatches(hit.snap, g, loc)) return hit.html; }
     const html = renderTurn(g, first, lastIdx, live);
-    if (!live && loc !== undefined) {
-      const snap = turnSnapshot(g, loc);
-      if (snap) turnCache.set(first, { snap, html });
-      else turnCache.delete(first);
-    }
+    if (!live && loc !== undefined) { const snap = turnSnapshot(g, loc); if (snap) turnCache.set(first, { snap, html }); else turnCache.delete(first); }
     return html;
   }
-  function turns() {
-    const out = [];
-    S.msgs.forEach((m, i) => { if (m.role === "user" || !out.length || S.msgs[out[out.length - 1][0]].role === "user") out.push([i]); else out[out.length - 1].push(i); });
-    return out;
-  }
+  const turns = () => { const out = []; S.msgs.forEach((m, i) => { if (m.role === "user" || !out.length || S.msgs[out[out.length - 1][0]].role === "user") out.push([i]); else out[out.length - 1].push(i); }); return out; };
   let frame = 0;
   // each turn is one element; only a turn whose markup changed is replaced, so a live Working row keeps its animation
   const tpl = document.createElement("template"), drawn = new WeakMap();
@@ -568,14 +524,37 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
+  const failedModels = () => (BTBar.snapshot()?.models || []).filter(m => m.status?.value === "failed" && m.status.error);
+  const failSig = () => failedModels().map(m => `${m.id}:${m.status.error}`).join("|");
+  function clearDiscLoad() { clearTimeout(discLoadTimer); discLoadTimer = 0; discLoadingId = ""; discLoadingOk = false; discSawLoad = false; discPreFailSig = ""; }
+  function armDiscTimer(id) {
+    clearTimeout(discLoadTimer);
+    discLoadTimer = setTimeout(() => {
+      if (discLoadingId !== id) return;
+      if (serverLoading()) { armDiscTimer(id); return; }
+      clearDiscLoad(); lastEmptySig = ""; renderLoad(); if (!S.msgs.length) draw(false);
+    }, 15000);
+  }
+  function settleDiscLoad() {
+    if (!discLoadingId) return;
+    if (serverLoading()) { discSawLoad = true; discPreFailSig = ""; return; }
+    const M = BTBar.snapshot(), ms = M && M.models;
+    if (choices().length || ((!Array.isArray(ms) || !ms.length) && target())) { clearDiscLoad(); return; }
+    const fs = failSig();
+    if (!fs) { discPreFailSig = ""; return; }
+    if (discLoadingOk && (discSawLoad || fs !== discPreFailSig)) clearDiscLoad();
+  }
   function emptyHtml() {
-    if (target()) return `<div class="nil" data-empty="loaded"><div class="nil-head"><div class="nil-title">${chatEsc(GREETING)}</div></div></div>`;
+    if (target() && !discLoadingId) return `<div class="nil" data-empty="loaded"><div class="nil-head"><div class="nil-title">${chatEsc(GREETING)}</div></div></div>`;
+    const busy = !!(discLoadingId || loadState().on);
     const cards = discModels.length ? `<div class="nil-cards">${discModels.map(d => {
       const meta = [(d.format === "direct-hf" || d.format === "safetensors") ? "Direct-HF" : d.format || "", d.size_gib ? `${d.size_gib} GiB` : "", d.fit || ""].filter(Boolean).join(" · ");
       return `<div class="nil-card"><div class="nc-info"><span class="nc-name">${chatEsc(d.short_name || d.name)}</span>${meta ? `<span class="nc-meta">${chatEsc(meta)}</span>` : ""}</div>`
-        + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${discLoadingId ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("ui.load"))}</button></div>`;
+        + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${busy ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("ui.load"))}</button></div>`;
     }).join("")}</div>` : "";
-    const errHtml = discError ? `<div class="er" role="alert">${chatEsc(discError.msg)}</div>` : "";
+    const fails = failedModels();
+    const errHtml = discError ? `<div class="er" role="alert">${chatEsc(discError.msg)}</div>`
+      : fails.length ? `<div class="er" role="alert">${chatEsc(fails.map(m => `${m.id}: ${m.status.error}`).join("\n"))}</div>` : "";
     return `<div class="nil" data-empty="unloaded"><div class="nil-head"><div class="nil-title">${chatEsc(t("chat.noModel"))}</div><i class="nil-horizon" aria-hidden="true"></i></div>${cards}${errHtml}</div>`;
   }
   function fetchDiscovered() {
@@ -586,18 +565,18 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       .catch(() => {}).finally(() => { discBusy = false; });
   }
   function loadDiscoveredModel(id) {
-    if (!id || discLoadingId || typeof fetch !== "function") return;
-    discLoadingId = id; discError = null; draw(false);
+    if (!id || discLoadingId || loadState().on || typeof fetch !== "function") return;
+    discLoadingId = id; discLoadingOk = false; discSawLoad = false; discPreFailSig = failSig(); discError = null;
+    renderLoad(); draw(false);
     fetch("api/models/load-discovered", { method: "POST", headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify({ id }) })
       .then(async r => {
         if (!r || !r.ok) {
           const j = r && typeof r.json === "function" ? await r.json().catch(() => null) : null;
           throw new Error((j && j.error && j.error.message) || `HTTP ${r ? r.status : 0}`);
         }
-        discDone = false;
+        if (discLoadingId === id) { discDone = false; discLoadingOk = true; armDiscTimer(id); settleDiscLoad(); renderLoad(); if (!S.msgs.length) draw(false); }
       })
-      .catch(e => { discError = { id, msg: (e && e.message) || String(e) }; })
-      .finally(() => { discLoadingId = ""; draw(false); });
+      .catch(e => { if (discLoadingId === id) clearDiscLoad(); discError = { id, msg: (e && e.message) || String(e) }; renderLoad(); draw(false); });
   }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
@@ -698,9 +677,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const SEND_ICO = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5 8 3.5l4 4"/></svg>';
   const STOP_ICO = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/></svg>';
   const LOAD_ICO = '<span class="load-wheel" aria-hidden="true"></span>';
-  function loadState() {
+  function serverLoading() {
     const M = BTBar.snapshot(), live = (M && M.live) || {}, ms = (M && M.models) || [];
-    const on = !!(live.state === "loading" || ms.some(m => m.status && m.status.value === "loading") || (M && M.swap) || discLoadingId || (BTBar.precisionState && BTBar.precisionState()?.pending));
+    return !!(live.state === "loading" || ms.some(m => m.status && m.status.value === "loading") || (M && M.swap));
+  }
+  function loadState() {
+    const M = BTBar.snapshot(), live = (M && M.live) || {};
+    const pend = BTBar.state && BTBar.state()?.pending;
+    const pendLoad = !!(pend && (pend.path === "v1/load" || pend.path === "api/models/load-discovered" || pend.path === "wake"));
+    const on = !!(serverLoading() || pendLoad || discLoadingId || (BTBar.precisionState && BTBar.precisionState()?.pending));
     const ld = live.state === "loading" ? live.load : null;
     return { on, pct: ld && typeof ld.percent === "number" && Number.isFinite(ld.percent) ? Math.max(0, Math.min(100, ld.percent)) : null };
   }
@@ -743,7 +728,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const st = typeof BTBar !== "undefined" && BTBar && BTBar.precisionState ? BTBar.precisionState() : null;
     if (!st) { precOpen = false; lastPrecErr = ""; if (host._h !== "") { host.innerHTML = ""; host._h = ""; } return; }
     const { ps, mdl, isFast, knownFast, supported, diag, reqBusy, pending, err } = st;
-    if (err && err !== lastPrecErr && docked) precOpen = true;
+    if (err && err !== lastPrecErr && (docked || S.open)) precOpen = true;
     lastPrecErr = err || "";
     const flags = ps.active_lossy_flags || [], tier = ps.purity, fp4 = flags.length === 1 && flags[0] === "--lossy-fp4-prefill";
     const tone = flags.length ? "bad" : tier === "certified" ? "ok" : tier === "lossy-kv" ? "warn" : (tier === "unverified-upstream" || tier === "loading" || tier === "starting") ? "neutral" : "warn";
@@ -757,7 +742,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       : flags.length && !fp4 ? `LOSSY: ${flags.join(", ")}` : tier === "unverified-upstream" ? t("purity.upstreamTip")
       : tier === "unverified" || knownFast === null ? t("purity.unverifiedTip") : "";
     const llParts = t("purity.losslessPill").split(" · "), fpParts = t("purity.fastPill").split(" · ");
-    const cleanOn = !isFast && tier === "certified" && !flags.length;
+    const cleanOn = !isFast && !flags.length && (tier === "certified" || (tier === "unverified-upstream" && supported));
     const menu = !precOpen ? "" : `<div class="pp prec-pop" role="menu" aria-label="${chatEsc(t("quick.precision"))}">`
       + `<button type="button" class="mi${cleanOn ? " on" : ""}" role="menuitemradio" aria-checked="${cleanOn}" data-cprec="lossless"${dis ? " disabled" : ""}>`
       + `<i class="pd ok" aria-hidden="true"></i><span class="tx"><b>${chatEsc(llParts[0])}</b>${llParts[1] ? `<small>${chatEsc(llParts[1])}</small>` : ""}</span>${cleanOn ? CHAT_CHECK : ""}</button>`
@@ -781,11 +766,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const line = root.querySelector(".cx");
     line.hidden = !on();
     line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
-    header();
-    renderLoad();
-    renderPrec();
-    renderMdl();
-    usage();
+    header(); renderLoad(); renderPrec(); renderMdl(); usage();
   }
   // the model the chat sends to, kept current by the state stream; with several loaded it is a menu of them, shut while a reply streams
   function header() {
@@ -806,15 +787,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
   function sync() {
     if (target()) discError = null;
+    settleDiscLoad();
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
     if (!root) return;
-    header();
-    renderLoad();
-    renderPrec();
-    renderMdl();
+    header(); renderLoad(); renderPrec(); renderMdl();
     if ((docked || S.open) && !S.msgs.length) {
       const M = BTBar.snapshot(), ps = (M && M.purity_summary) || null;
-      const sig = `${target()}|${ps ? `${ps.purity}:${(ps.active_lossy_flags || []).join(",")}` : ""}|${discModels.length}`;
+      const sig = `${target()}|${ps ? `${ps.purity}:${(ps.active_lossy_flags || []).join(",")}` : ""}|${discModels.length}|${discLoadingId}|${loadState().on ? 1 : 0}|${failSig()}`;
       if (sig !== lastEmptySig) { lastEmptySig = sig; chrome(); draw(false); }
       if (!target() && !document.body.classList.contains("locked")) fetchDiscovered();
     }
@@ -839,6 +818,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const reader = r.body.getReader(), dec = new TextDecoder();
       const feed = chatFrames(d => {
         if (!d) return;
+        if (d.error) throw new Error((typeof d.error === "object" && typeof d.error.message === "string" && d.error.message) || (typeof d.error === "string" ? d.error : "Stream error"));
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
@@ -949,7 +929,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
       else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card && m.card.state === "open") BTConfig.open(m); }
-      else if (b.dataset.dload) { loadDiscoveredModel(b.dataset.dload); }
+      else if (b.dataset.dload) { if (b.getAttribute?.("aria-disabled") !== "true") loadDiscoveredModel(b.dataset.dload); }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
         const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon

@@ -118,7 +118,7 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
 
   function precisionState(M) {
     const eng = (M && M.engine) || {}, ps = (M && M.purity_summary) || {}, live = (M && M.live) || {};
-    const mdl = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || eng.model || "";
+    const mdl = typeof BTBar !== "undefined" && BTBar && BTBar.model ? BTBar.model() : (eng.model || "");
     const active = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
     const engKnown = typeof eng.lossy === "string" && eng.lossy.trim() !== "" && (!mdl || !eng.model || mdl === eng.model);
     const engFast = engKnown ? eng.lossy.trim().split(/[,;\s]+/).includes("--lossy-fp4-prefill") : null;
@@ -126,7 +126,8 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const psFast = psKnown ? ps.active_lossy_flags.includes("--lossy-fp4-prefill") : null;
     const knownFast = engFast !== null && psFast !== null && engFast === psFast ? engFast : null;
     const purity = String(ps.purity || "").toLowerCase();
-    return { model: mdl, fast: engFast !== null ? engFast : Boolean(psFast), knownFast, purity, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
+    const flags = Array.isArray(ps.active_lossy_flags) ? ps.active_lossy_flags : [];
+    return { model: mdl, fast: engFast !== null ? engFast : Boolean(psFast), knownFast, purity, flags, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
   }
 
   function render(el, ctx) {
@@ -144,7 +145,7 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const pr = precisionState(M), precDisabled = !pr.model || !pr.supported || pr.diagW4a16 || pr.active || pr.purity === "lossy-kv" || busyPrec;
     const precWhy = !pr.model ? t("chat.noModel") : pr.diagW4a16 ? t("quick.precDiagBlocked") : !pr.supported ? t("quick.precUnsupported")
       : pr.active ? t("models.requestRunningOrQueued") : pr.purity === "lossy-kv" ? t("purity.lossyKvTip") : "";
-    const cleanOn = !pr.fast && pr.purity === "certified";
+    const cleanOn = !pr.fast && !pr.flags.length && (pr.purity === "certified" || (pr.purity === "unverified-upstream" && pr.supported));
     const ctxOpts = [...new Set([...QC_CTX_PRESETS, cur.maxContext])].sort((a, b) => a - b);
     const ctxLabel = n => n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
     const kvOpts = [...new Set([...cur.kvSupported, cur.kv])];
@@ -177,8 +178,16 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
       + `</div><div class="qc-foot"><span class="qc-note${applyBad ? " bad" : ""}">${qcEsc(applyMsg || cfgHint)}</span>`
       + `${!none && !readOnly ? `<button type="button" class="btn sm" data-qapply${!hasChanges || applyBusy ? ' aria-disabled="true"' : ""}>${qcEsc(t("chat.cfgApply"))}</button>` : ""}</div>`;
     if (el._h === h) return;
+    const ae = typeof document !== "undefined" ? document.activeElement : null;
+    const canFocus = typeof el.contains === "function" && typeof el.querySelector === "function" && ae && el.contains(ae);
+    const ds = canFocus && ae.dataset ? ae.dataset : null;
+    const fk = ds ? (ds.qprec ? `[data-qprec="${ds.qprec}"]` : ds.qctx ? `[data-qctx="${ds.qctx}"]` : ds.qslots ? `[data-qslots="${ds.qslots}"]`
+      : ds.qgpu != null ? `[data-qgpu="${ds.qgpu}"]` : ds.qgmode ? `[data-qgmode="${ds.qgmode}"]`
+      : ds.qkv && /^[\w.-]+$/.test(ds.qkv) ? `[data-qkv="${ds.qkv}"]`
+      : ae.hasAttribute && ae.hasAttribute("data-qapply") ? "[data-qapply]" : "") : "";
     el._h = h;
     el.innerHTML = h;
+    if (fk) { const f = el.querySelector(fk); if (f && !f.disabled && (!f.getAttribute || f.getAttribute("aria-disabled") !== "true") && typeof f.focus === "function") f.focus({ preventScroll: true }); }
   }
 
   async function applyPrecision(mode, el, ctx) {

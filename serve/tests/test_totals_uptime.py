@@ -104,3 +104,18 @@ class TotalsUptime(unittest.TestCase):
     def test_saved_totals_do_not_make_a_new_engine_idle(self):
         self.assertEqual(self.service.unload(idle_for=720), "busy")
         self.assertEqual(self.engine.unloads, 0)
+
+    def test_reset_succeeds_in_memory_without_totals_file(self):
+        self.service.totals_path = None
+        with self.service.status_lock:
+            self.service.requests_done = 7
+            self.service.totals = {"prompt": 100, "reused": 20, "written": 40, "prompt_ms": 12.5, "decode_ms": 34.5}
+            self.service.totals_since = self.saved_since
+        reset_start = int(time.time())
+        res = self.request("/api/totals-reset", {})
+        self.assertEqual(res, {"status": "reset", "previous": None})
+        metrics = self.request("/metrics")
+        self.assertEqual(metrics["totals"]["requests"], 0)
+        self.assertEqual(metrics["totals"]["prompt"], 0)
+        self.assertEqual(metrics["totals"]["written"], 0)
+        self.assertGreaterEqual(metrics["totals"]["since"], reset_start)

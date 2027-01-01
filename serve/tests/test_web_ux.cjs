@@ -183,7 +183,7 @@ const quick = require("../web/quick-config.js");
     return { width: 0, height: 0, getContext: () => ctx2d, texts };
   };
   const cases = [
-    [{ purity: "certified", lossless_certified: true, active_lossy_flags: [] }, "LOSSLESS \u00b7 OZAKI-S3"],
+    [{ purity: "certified", lossless_certified: true, active_lossy_flags: [] }, "LOSSLESS \u00b7 EXACT"],
     [{ purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] }, "LOSSY: --lossy-fp4-prefill"],
     [{ purity: "lossy-kv", lossless_certified: false, active_lossy_flags: [] }, "LOSSY KV"],
     [{ purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] }, "EXACT DEFAULTS \u00b7 UNVERIFIED ARCH"],
@@ -254,14 +254,14 @@ const quick = require("../web/quick-config.js");
   assert.ok(bar.innerHTML.includes('data-act="connect"'));
   assert.ok(!bar.innerHTML.includes('data-act="chat"'), "chat drawer button hidden on chat view");
 
-  // Certified -> emerald Lossless · Ozaki-S3; upstream -> slate Exact Defaults · Unverified Arch
+  // Certified -> emerald Lossless · Exact; upstream -> slate Exact Defaults · Unverified Arch
   ctx.BTBar.update({
     live: { state: "idle", slots: {} },
     engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true },
     models: [{ id: "A", status: { value: "loaded" } }],
     purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
   });
-  assert.ok(bar.innerHTML.includes("purity-badge ok") && bar.innerHTML.includes("Lossless · Ozaki-S3"));
+  assert.ok(bar.innerHTML.includes("purity-badge ok") && bar.innerHTML.includes("Lossless · Exact"));
   ctx.BTBar.update({
     live: { state: "idle", slots: {} },
     engine: { model: "A", lossy: "none", purity: "unverified-upstream", precision_supported: false },
@@ -384,6 +384,171 @@ const quick = require("../web/quick-config.js");
   assert.ok(chatSrc.includes('d.format === "direct-hf" || d.format === "safetensors"'), "chat.js labels direct-hf as Direct-HF");
   assert.ok(chatSrc.includes('<div class="er" role="alert">${chatEsc(discError.msg)}</div>'), "chat.js renders discError alert");
   assert.ok(chatSrc.includes("if (target()) discError = null;"), "chat.js clears discError once a model loads");
+}
+
+// ---- 7. BUG-2, BUG-4, BUG-5, BUG-6, BUG-8, Edge 2, Edge 3 regression tests ----
+{
+  const enCtx = { window: {} };
+  vm.runInNewContext(web("i18n-en.js"), enCtx);
+  const en = enCtx.window.BASALT_LOCALES.en;
+
+  // BUG-2 (rowView + BTBar.model) & BUG-8 (topbar purityPop unverified-upstream) & Edge 2 (BTConfig.sync)
+  let cfgSyncs = 0, barClick = null, keyHandler = null;
+  const bar = { innerHTML: "", addEventListener(k, f) { if (k === "click") barClick = f; }, contains: () => false, querySelector: () => null };
+  let fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({}) });
+  const tCtx = {
+    document: { addEventListener(k, f) { if (k === "keydown") keyHandler = f; }, activeElement: null },
+    window: { addEventListener() {} }, location: { host: "127.0.0.1:8080" },
+    CSS: { escape: x => x }, BTLock: { key: () => "" }, console,
+    BTConfig: { sync() { cfgSyncs++; } },
+    BTI18N: { t: k => en.strings[k] || k, names: { en: "English" }, lang: "en", onChange() {} },
+    fetch: (url, opts) => fetchHandler(url, opts),
+  };
+  vm.runInNewContext(web("topbar.js") + "\nglobalThis.BTBar = BTBar;", tCtx);
+  tCtx.BTBar.init(bar, "console");
+
+  // rowView: retryable runtime failure enabled; startup-refused disabled; errorless failed enabled
+  const rvRetry = tCtx.BTBar.rowView({ id: "M1", status: { value: "failed", error: "OOM", retryable: true } }, { busy: false, live: {} });
+  assert.equal(rvRetry.power.off, false, "BUG-2: retryable failed model is loadable");
+  const rvStartup = tCtx.BTBar.rowView({ id: "M2", status: { value: "failed", error: "no such flag" } }, { busy: false, live: {} });
+  assert.equal(rvStartup.power.off, true, "BUG-2: startup-refused failed model stays disabled");
+  const rvNoErr = tCtx.BTBar.rowView({ id: "M3", status: { value: "failed" } }, { busy: false, live: {} });
+  assert.equal(rvNoErr.power.off, false, "BUG-2: failed model without error stays loadable");
+
+  // BTBar.model(): awake non-parked -> asleep non-parked -> unloaded engine.model (--lazy) -> "" if engine.model failed
+  tCtx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { model: "B" }, models: [
+    { id: "P", status: { value: "loaded" }, parked_mib: 512 }, { id: "S", status: { value: "loaded" }, asleep: true }, { id: "A", status: { value: "loaded" } },
+  ] });
+  assert.equal(tCtx.BTBar.model(), "A");
+  tCtx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { model: "B" }, models: [
+    { id: "P", status: { value: "loaded" }, parked_mib: 512 }, { id: "S", status: { value: "loaded" }, asleep: true },
+  ] });
+  assert.equal(tCtx.BTBar.model(), "S");
+  tCtx.BTBar.update({ live: { state: "unloaded", slots: {} }, engine: { model: "Lazy" }, models: [{ id: "Lazy", status: { value: "unloaded" } }] });
+  assert.equal(tCtx.BTBar.model(), "Lazy", "BUG-2: preserves --lazy unloaded engine.model fallback");
+  tCtx.BTBar.update({ live: { state: "unloaded", slots: {} }, engine: { model: "Bad" }, models: [{ id: "Bad", status: { value: "failed", error: "OOM", retryable: true } }] });
+  assert.equal(tCtx.BTBar.model(), "", "BUG-2: failed preload must not masquerade as loaded model");
+  const cmHtml = tCtx.BTBar.chatModelHtml(true, "", false);
+  assert.ok(cmHtml.includes('role="menuitem" data-cm-act="rload" data-id="Bad"'), "BUG-2: chat composer row retries retryable failed model");
+  assert.ok(!cmHtml.includes('data-cm-act="rload" data-id="Bad" aria-disabled="true"'), "BUG-2: chat composer power button enabled for retryable failed model");
+  tCtx.BTBar.update({ live: { state: "unloaded", slots: {} }, engine: {}, models: [{ id: "Refused", status: { value: "failed", error: "no such flag" } }] });
+  const refHtml = tCtx.BTBar.chatModelHtml(true, "", false);
+  assert.ok(!refHtml.includes('role="menuitem" data-cm-act="rload" data-id="Refused"') && refHtml.includes('data-cm-pick="Refused" disabled') && refHtml.includes('data-cm-act="rload" data-id="Refused" aria-disabled="true"'), "BUG-2: startup-refused stays non-retryable in composer menu");
+  assert.ok(cfgSyncs > 0, "Edge 2: BTBar.render invokes BTConfig.sync");
+
+  // BUG-8 (topbar.js purityPop): unverified-upstream + precision_supported highlights cleanOn while keeping neutral badge
+  tCtx.BTBar.update({
+    live: { state: "idle", slots: {} },
+    engine: { model: "G4", lossy: "none", purity: "unverified-upstream", precision_supported: true },
+    models: [{ id: "G4", status: { value: "loaded" } }],
+    purity_summary: { purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] },
+  });
+  barClick({ target: { closest: () => ({ dataset: { dd: "purity" }, getAttribute: () => null }) } });
+  assert.ok(bar.innerHTML.includes("purity-badge neutral") && bar.innerHTML.includes('data-id="lossless" aria-pressed="true"'), "BUG-8: topbar purityPop highlights exact-default on supported unverified-upstream");
+  barClick({ target: { closest: () => ({ dataset: { dd: "purity" }, getAttribute: () => null }) } }); // close
+
+  // BUG-8 (quick-config.js) + Edge 2 focus preservation
+  let qcFocused = null;
+  const qcNode = {
+    innerHTML: "", hidden: false,
+    contains: x => x === qcBtnEl,
+    querySelector: sel => sel === '[data-qprec="lossless"]' ? { disabled: false, getAttribute: () => null, focus() { qcFocused = sel; } } : null,
+  };
+  const qcBtnEl = { dataset: { qprec: "lossless" }, hasAttribute: () => false };
+  let qm = {
+    live: { state: "idle", slots: { total: 1, active: 0 } },
+    engine: { model: "G4", lossy: "none", purity: "unverified-upstream", precision_supported: true },
+    models: [{ id: "G4", status: { value: "loaded" } }],
+    purity_summary: { purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] },
+  };
+  const qcCtx2 = { document: { activeElement: qcBtnEl }, BTI18N: { t: k => en.strings[k] || k, onChange() {} }, BTBar: { snapshot: () => qm, model: () => "G4" } };
+  vm.runInNewContext(web("quick-config.js") + "\nglobalThis.BTQuickConfig = BTQuickConfig;", qcCtx2);
+  qcCtx2.BTQuickConfig.render(qcNode, { file: { revision: "r1", text: "{}", why: "" }, draft: "{}" });
+  assert.ok(qcNode.innerHTML.includes('data-qprec="lossless" aria-pressed="true"'), "BUG-8: quick-config highlights exact-default for supported unverified-upstream");
+  assert.equal(qcFocused, '[data-qprec="lossless"]', "Edge 2: quick-config preserves focus across SSE redraws");
+  qm = { ...qm, engine: { ...qm.engine, precision_supported: false } };
+  qcCtx2.BTQuickConfig.render(qcNode, { file: { revision: "r1", text: "{}", why: "" }, draft: "{}" });
+  assert.ok(qcNode.innerHTML.includes('data-qprec="lossless" aria-pressed="false"'), "BUG-8: unsupported unverified-upstream stays unchecked");
+  qm = { ...qm, engine: { ...qm.engine, precision_supported: true }, purity_summary: { purity: "lossy-kv", lossless_certified: false, active_lossy_flags: [] } };
+  qcCtx2.BTQuickConfig.render(qcNode, { file: { revision: "r1", text: "{}", why: "" }, draft: "{}" });
+  assert.ok(qcNode.innerHTML.includes('data-qprec="lossless" aria-pressed="false"'), "BUG-8: lossy-kv stays fail-closed");
+
+  // BUG-5: connect.js probeHealth uses same-origin basePath under --web-port (zero cross-origin /health fetch)
+  const probed = [];
+  const docSplit = { activeElement: null, body: { append() {} }, createElement: () => ({ className: "", innerHTML: "", addEventListener() {}, querySelector: () => ({ focus() {} }), remove() {} }), addEventListener() {}, removeEventListener() {}, contains: () => false };
+  for (const [pathname, wantUrl] of [["/console/", "/health"], ["/llm/console/", "/llm/health"]]) {
+    const sCtx = {
+      document: docSplit, location: { origin: "http://127.0.0.1:9001", pathname },
+      window: { BT_API_ORIGIN: "http://127.0.0.1:8080/" }, navigator: { platform: "Linux" }, console,
+      setTimeout: () => 1, clearTimeout() {}, BTLock: { key: () => "" },
+      BTBar: { snapshot: () => ({ engine: { model: "M", max_context: 8192 }, models: [] }), model: () => "M", refresh() {} },
+      BTI18N: { t: k => k, onChange() {} },
+      fetch: async url => { probed.push(url); return { ok: true, json: async () => ({ api_key: false }) }; },
+    };
+    vm.runInNewContext(web("connect.js") + "\nglobalThis.BTConnect = BTConnect;", sCtx);
+    sCtx.BTConnect.open();
+    assert.equal(probed.at(-1), wantUrl, `BUG-5: split-port probeHealth must fetch same-origin ${wantUrl}`);
+  }
+
+  // Edge 3: app.js guards keyboard shortcuts behind modals/dialogs/scrims/#chat
+  const appSrc = web("app.js");
+  assert.ok(appSrc.includes('e.target?.closest?.("input, textarea, .top, dialog, [role=\'dialog\'], .scrim, #chat")'), "Edge 3: app.js guards modal/chat shortcuts");
+
+  // Async: BUG-4 (/sleep & /wake refusal reasons) + BUG-6 (no dead hidden open="purity" on console precision error) + Edge 2 (BTConfig.sync tab gating)
+  (async () => {
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+    // BUG-4: parse error.message, reason, status, and handle null / non-JSON error bodies
+    for (const [status, jsonFn, want] of [
+      [503, async () => ({ status: "refused", reason: "needs 40 GiB RAM" }), "needs 40 GiB RAM"],
+      [409, async () => ({ status: "busy" }), "busy"],
+      [501, async () => ({ status: "unsupported" }), "unsupported"],
+      [503, async () => null, "HTTP 503"],
+      [502, async () => { throw new SyntaxError("bad json"); }, "HTTP 502"],
+    ]) {
+      fetchHandler = async () => ({ ok: false, status, json: jsonFn });
+      tCtx.BTBar.control("sleep", "G4");
+      await flush();
+      assert.equal(tCtx.BTBar.state().failed.message, want, `BUG-4: expected ${want}`);
+    }
+    // BUG-6: precision error on console must NOT open hidden .dd.purity
+    fetchHandler = async () => ({ ok: false, status: 409, json: async () => ({ error: { message: "model busy" } }) });
+    tCtx.BTBar.setPrecision("fast", "G4");
+    await flush();
+    assert.ok(!bar.innerHTML.includes('<div class="dd purity" data-open>'), "BUG-6: hidden topbar purity popover must not open on console error");
+    assert.equal(tCtx.BTBar.precisionState().err, "model busy");
+
+    // Edge 2: BTConfig.sync() re-renders BTQuickConfig iff shown && tab === "quick"
+    let qcRenders = 0;
+    const mkN = () => {
+      const ls = {}, cls = new Set();
+      return { className: "", hidden: false, innerHTML: "", value: "", selectionStart: 0, selectionEnd: 0, style: { setProperty() {} }, dataset: {},
+        classList: { add: c => cls.add(c), remove: c => cls.delete(c), toggle: (c, f) => f ? cls.add(c) : cls.delete(c), contains: c => cls.has(c) },
+        setAttribute() {}, getAttribute: () => null, focus() {}, setSelectionRange() {},
+        addEventListener(k, f) { (ls[k] ||= []).push(f); }, dispatch(k, e) { for (const f of ls[k] || []) f(e); },
+        querySelector(sel) { return this._sub && this._sub[sel] || null; } };
+    };
+    const p2 = mkN(), h2 = mkN(); h2.firstElementChild = p2;
+    p2._sub = Object.fromEntries([".ceh", ".qcp", ".cec", ".cel", ".cem", ".cst", ".csv", "textarea"].map(k => [k, mkN()]));
+    const c2 = {
+      document: { body: { classList: { add() {}, remove() {}, contains: () => false }, append() {} }, createElement: () => h2, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, activeElement: null, hidden: false },
+      window: {}, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {}, innerWidth: 1400,
+      setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}, console,
+      BTI18N: { t: k => k, onChange() {} }, BTChat: { auth: () => ({}), isOpen: () => false, card: () => null, toggle() {}, focus() {} },
+      BTQuickConfig: { bind() {}, render() { qcRenders++; }, reset() {} },
+      fetch: async () => ({ ok: true, json: async () => ({ file: "b.json", text: "{}", revision: "r1", why: "", keys: { server: [], engine: [], entry: [] } }) }),
+    };
+    vm.runInNewContext(web("config.js") + "\nglobalThis.BTConfig = BTConfig;", c2);
+    c2.BTConfig.sync();
+    assert.equal(qcRenders, 0, "Edge 2: sync is no-op while modal is closed");
+    c2.BTConfig.open(); await flush();
+    const before = qcRenders;
+    c2.BTConfig.sync();
+    assert.equal(qcRenders, before + 1, "Edge 2: sync re-renders Quick Controls immediately when open on quick tab");
+    p2.dispatch("click", { target: { closest: () => ({ dataset: { a: "tab", tab: "raw" }, getAttribute: () => null }) } });
+    const afterRaw = qcRenders;
+    c2.BTConfig.sync();
+    assert.equal(qcRenders, afterRaw, "Edge 2: sync skips Quick Controls on raw tab");
+  })().catch(e => { console.error(e); process.exit(1); });
 }
 
 console.log("Web UX tests: passed");
