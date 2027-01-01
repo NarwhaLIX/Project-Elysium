@@ -7,6 +7,22 @@ const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq } = B
 const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
 let active = false;    // shown: the only time anything here draws or runs
+const MOD_KEY = "elysium.det";
+let mods = { det: 0 };
+try { const sm = storeGet(MOD_KEY); if (sm === "1" || sm === "true") mods.det = 1; } catch (_) {}
+function applyMods() {
+  const vc = $("#view-console");
+  if (vc && vc.dataset) vc.dataset.det = mods.det;
+  const mb = $("#mod-bar");
+  if (mb) mb.querySelectorAll("button[data-mod]").forEach(b => b.setAttribute("aria-pressed", String(!!mods[b.dataset.mod])));
+}
+const modBar = $("#mod-bar");
+if (modBar) modBar.addEventListener("click", e => {
+  const b = e.target.closest("button[data-mod]");
+  if (!b || b.disabled) return;
+  mods.det = mods.det ? 0 : 1;
+  storeSet(MOD_KEY, String(mods.det)); applyMods();
+});
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
    hidden or shows what the server sends now, never a made-up figure. Keyed by where the field lives. ---- */
@@ -18,7 +34,7 @@ const ahead = (o, k) => o == null ? undefined : o[k];
 let gid = 0;
 // a hardware chart: filled line between lo and hi; `limit` draws a dashed line at the top
 function sbChart(a, lo, hi, accent, limit) {
-  const id = `sbg${++gid}`, tint = accent ? "255,122,61" : "154,164,173";
+  const id = `sbg${++gid}`, tint = accent ? "153,219,204" : "192,208,228";
   const segs = lines(a, v => clamp(100 - (v - lo) / (hi - lo) * 100, 1, 99));
   return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">`
     + `<stop offset="0" stop-color="rgba(${tint},.16)"/><stop offset="1" stop-color="rgba(${tint},.02)"/></linearGradient></defs>${baseLine}`
@@ -99,7 +115,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec);
+  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent-bright)" : "rgba(127,178,255,.82)", liveDec ? "rgba(127,178,255,.22)" : "rgba(127,178,255,.11)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
@@ -117,7 +133,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   $("#pre-v").classList.toggle("idle", !livePre);
   $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  heroChart($("#pre-chart"), pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre);
+  heroChart($("#pre-chart"), pa, livePre ? "var(--accent-bright)" : "rgba(165,148,249,.82)", livePre ? "rgba(165,148,249,.22)" : "rgba(165,148,249,.11)", pre);
   hoverChart($("#pre-chart"), pa);
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
@@ -259,14 +275,16 @@ function actFeed(rates) {
 // a cell's heat for its rate: 0 at the quieter cells, 1 at the busy end
 const actTarget = i => XA.rate ? Math.min(1, Math.max(0, XA.rate[i] - XA.base) / XA.scale) : 0;
 function actKick() {
-  if (document.hidden) return;
+  const em = $("#exp-map");
+  if (document.hidden || !em || !em.clientWidth || !em.clientHeight) return;
   if (XA.raf || still()) { if (still() && XA.cv) actFrame(0); return; }
   XA.last = performance.now();
   XA.raf = requestAnimationFrame(actLoop);
 }
 function actLoop(now) {
   XA.raf = 0;
-  if (!active || !XA.cv || !XA.cv.isConnected) return;
+  const em = $("#exp-map");
+  if (!active || !XA.cv || !XA.cv.isConnected || !em || !em.clientWidth || !em.clientHeight) return;
   const dt = Math.min(.1, (now - XA.last) / 1000);
   if (document.hidden) { XA.last = now; XA.raf = requestAnimationFrame(actLoop); return; }
   if (dt < .022) { XA.raf = requestAnimationFrame(actLoop); return; }   // ~45 frames a second is plenty
@@ -351,7 +369,7 @@ function actFrame(dt) {
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
 // the column reads like decode and prefill: the first tier is the figure, the others and the held count are the line under it.
 // ram: the CPU swatch drawn as the map draws a RAM cell (dark with an outline)
-const swatch = (t, ram, inner) => `<span class="sw${ram && t[3] !== "t0" && t[3] !== "t1" ? " ram" : ""}" style="--c:${t[1]}">${inner}</span>`;
+const swatch = (t, ram, inner) => `<span class="sw${ram && t[3] === "t2" ? " ram" : ""}" style="--c:${t[1]}">${inner}</span>`;
 function legend(tiers, ram, value, unit, extra) {
   const [first, ...rest] = tiers;
   html($("#exp-v"), `${first[2] == null || first[4] ? "-" : esc(value(first[2]))}<small>${unit ? `${esc(unit)} ` : ""}${swatch(first, ram, esc(first[0]))}</small>`);
@@ -419,6 +437,7 @@ let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"
 function setTab(t) {
   if (!TABS.includes(t)) return;
   tab = t; storeSet("basalt.tab3", tab);
+  if (!mods.det) { mods.det = 1; storeSet(MOD_KEY, "1"); applyMods(); }
   draw(); drawPanes();
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
@@ -584,7 +603,7 @@ function drawHw(hw, st, hist, eng) {
    Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
 const SS = { on: false, timer: 0, cells: [], hot: [], mark: [], W: 0, H: 0, R: 19, t0: 0 };
-const STONE = [[26, 32, 37], [34, 42, 49], [40, 49, 58], [44, 53, 62], [31, 38, 44]];
+const STONE = [[13, 20, 38], [17, 26, 50], [22, 33, 62], [27, 40, 74], [15, 23, 44]];
 const mix = (a, b, f) => a.map((x, k) => Math.round(x + (b[k] - x) * f));
 function saverLayout() {
   const c = $("#ss"), r = c.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
@@ -618,11 +637,11 @@ function saverFrame(still) {
   const heat = new Map(SS.hot.map(h => [h.i, 1 - (t - h.t) / 9]));
   SS.cells.forEach((c, i) => {
     const d = (c.x + c.y) - pos, band = Math.exp(-(d * d) / (2 * 200 * 200));
-    let col = mix(c.base, [92, 104, 116], band * .7);
-    if (SS.mark.includes(i)) col = mix(col, [70, 82, 94], .75);
+    let col = mix(c.base, [104, 142, 218], band * .55);
+    if (SS.mark.includes(i)) col = mix(col, [52, 74, 128], .72);
     const h = heat.get(i);
-    if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
-    if (i === SS.mark[0]) col = [242, 102, 43];
+    if (h != null) col = h > .7 ? mix([127, 178, 255], [220, 236, 255], (h - .7) / .3) : mix(col, h > .35 ? [116, 162, 242] : [68, 96, 174], Math.min(1, h / .35));
+    if (i === SS.mark[0]) col = [142, 190, 255];
     hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
   });
 }
@@ -668,6 +687,7 @@ function draw() {
   const noneEl = $("#none");
   if (noneEl.hidden !== !none) noneEl.hidden = !none;   // writing the same hidden fires an attribute mutation every tick
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
+  if (none && XA.raf) { cancelAnimationFrame(XA.raf); XA.raf = 0; }
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
   const gpus = M.hardware?.gpus || [], pool = !!M.replicas?.length;
@@ -904,6 +924,7 @@ function start() {
   document.addEventListener("keydown", onKey);
   document.addEventListener("visibilitychange", onVisibility);
   M = BTBar.snapshot();
+  applyMods();
   snapMap();
   drawPanes(); draw();
   if (mapKey) easeMap();

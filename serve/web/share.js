@@ -9,8 +9,8 @@ function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P
  const v=(x,y)=>{const xi=Math.floor(x),yi=Math.floor(y),fx=sm(x-xi),fy=sm(y-yi);
   return (g(xi,yi)*(1-fx)+g(xi+1,yi)*fx)*(1-fy)+(g(xi,yi+1)*(1-fx)+g(xi+1,yi+1)*fx)*fy};
  return(x,y)=>{let a=0,amp=.5,f=1;for(let o=0;o<5;o++){a+=amp*v(x*f,y*f);f*=2;amp*=.5}return a/.97}}
-const ramp=t=>{ // 0..1 : deep violet -> prism blue -> electric cyan (Project Elysium mark.svg)
- const st=[[0,[58,45,156]],[.5,[43,140,255]],[1,[63,228,255]]];
+const ramp=t=>{ // 0..1 : TrackProto Dawn indigo -> periwinkle -> soda-lime sea-glass pearl
+ const st=[[0,[76,94,158]],[.55,[142,196,204]],[1,[222,238,242]]];
  for(let i=1;i<st.length;i++)if(t<=st[i][0]){const a=st[i-1],b=st[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((c,k)=>Math.round(c+(b[1][k]-c)*u))}
  return st[2][1]};
 function purityStampSpec(p){
@@ -61,7 +61,7 @@ const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3
    layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
 function drawTerrain(c,W,H,dpr,opt){
  c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
- x.fillStyle="#080A0F";x.fillRect(0,0,W,H);
+ x.fillStyle="#090E1D";x.fillRect(0,0,W,H);
  // a new terrain each time: the noise and the ridge's place and angle
  const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),[c0,cs,y0,ys]=opt.ridge,cx=c0+cs*rr(),cy=y0+ys*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
  const nz=makeNoise(sd),CS=6,gw=Math.ceil(W/CS)+2,gh=Math.ceil(H/CS)+2,F=new Float32Array(gw*gh),asp=W/H/1.9;
@@ -86,7 +86,7 @@ function drawTerrain(c,W,H,dpr,opt){
    const fade=opt.fade(p[0],p[1],hot);
    x.beginPath();x.moveTo(p[0],p[1]);x.lineTo(q[0],q[1]);
    if(hot){const u=(t-.66)/.34,[r,g,b]=ramp(u);x.strokeStyle=`rgba(${r},${g},${b},${(.55+.4*u)*fade})`;x.lineWidth=1.7}
-   else{const g=Math.round(70+60*t);x.strokeStyle=`rgba(${g-8},${g+4},${g+16},${(.28+.35*t)*fade})`;x.lineWidth=1.1}
+   else{const g=Math.round(72+58*t);x.strokeStyle=`rgba(${g-4},${g+6},${g+24},${(.22+.28*t)*fade})`;x.lineWidth=1.1}
    x.stroke()}}
  // fine grain: each pixel black or white with equal chance, so it adds texture without lifting the base
  if(typeof document!=="undefined"){

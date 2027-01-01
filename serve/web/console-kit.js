@@ -50,7 +50,7 @@ const baseLine = `<line x1="0" y1="100" x2="100" y2="100" stroke="var(--line)" s
 function spark(a, max) {
   const segs = lines(a, v => 100 - Math.min(v, max) / max * 96 - 2);
   return `<div class="spark"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
-    + segs.map(p => area(p, "rgba(154,164,173,.08)") + poly(p, `stroke="var(--fg-2)" stroke-width="1.4"`)).join("") + `</svg></div>`;
+    + segs.map(p => area(p, "rgba(176,194,228,.09)") + poly(p, `stroke="var(--fg-2)" stroke-width="1.4"`)).join("") + `</svg></div>`;
 }
 // a hero chart: one 60 s line with its fill, and the top of the axis as the only tick
 // `shown`: the number above the chart, so an idle chart's axis is not smaller than its headline
@@ -98,7 +98,7 @@ const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds'
 const cached = (conv, live) => !["unloaded", "asleep", "loading"].includes(live.state) && conv && num(conv.parked) && conv.parked > 0;
 const usd = v => !num(v) || v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(4)}` : v < 1 ? `$${v.toFixed(3)}` : v < 100 ? `$${v.toFixed(2)}` : `$${fmt(v, 2)}`;
 /* ---- the heat scale: 0..400 tok/s and up; only the colour of the live decode and prefill numbers uses it ---- */
-const HEAT = [[0, [42, 51, 60]], [.30, [90, 42, 30]], [.48, [184, 64, 26]], [.64, [242, 102, 43]], [.82, [255, 181, 71]], [1, [255, 241, 214]]];
+const HEAT = [[0, [34, 48, 82]], [.30, [68, 98, 174]], [.52, [116, 166, 246]], [.72, [178, 212, 255]], [.88, [232, 238, 255]], [1, [255, 248, 236]]];
 function heatAt(t) {
   t = clamp(t, 0, 1);
   const i = HEAT.findIndex(s => s[0] >= t), b = HEAT[Math.max(1, i)], a = HEAT[Math.max(0, i - 1)];

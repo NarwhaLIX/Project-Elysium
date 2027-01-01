@@ -205,7 +205,7 @@ function side(d) {
     + row(esc(BTI18N.t('monitor.detail.wallClock')), esc(sec(wall(d))))
     + row(esc(BTI18N.t('monitor.detail.status')), d.http_status ?? (live(d) ? esc(BTI18N.t('monitor.detail.pending')) : "–"), d.state === "error" ? "err" : "")
     + row(esc(BTI18N.t('monitor.detail.format')), esc(d.response_format || "text"))
-    + (d.tools?.length ? row(esc(BTI18N.t('monitor.detail.tools')), `${esc(d.tools.map(t => t.name).join(", "))} (${d.tools.length})`) : "")
+    + (d.tools?.length ? row(esc(BTI18N.t('monitor.detail.tools')), `${esc(d.tools.map(t => t.name).join(", "))} (${d.tools.length})`, "txt-val") : "")
     + row(esc(BTI18N.t('monitor.detail.request')), esc(d.id));
 }
 
@@ -226,7 +226,10 @@ function drawDetail() {
 let footErr = null, footDrawn = false;   // footDrawn: until a poll has answered the footer says "Connecting", from the static markup
 function drawFoot(err) {
   footErr = err || null; footDrawn = true;
-  $("#foot").textContent = err ? err.message : BTI18N.t(inFlight ? 'monitor.footer.lineInFlight' : 'monitor.footer.line', { n: records.length, total: capacity, inFlight });
+  const f = $("#foot");
+  if (!f) return;
+  if (f.removeAttribute) f.removeAttribute("data-i18n");
+  f.textContent = err ? err.message : BTI18N.t(inFlight ? 'monitor.footer.lineInFlight' : 'monitor.footer.line', { n: records.length, total: capacity, inFlight });
 }
 
 /* ---------- data ---------- */

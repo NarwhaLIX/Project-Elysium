@@ -125,7 +125,8 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const psKnown = !!(ps && Array.isArray(ps.active_lossy_flags) && ps.purity !== "loading" && ps.purity !== "starting" && ps.purity !== "unverified");
     const psFast = psKnown ? ps.active_lossy_flags.includes("--lossy-fp4-prefill") : null;
     const knownFast = engFast !== null && psFast !== null && engFast === psFast ? engFast : null;
-    return { model: mdl, fast: engFast !== null ? engFast : Boolean(psFast), knownFast, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
+    const purity = String(ps.purity || "").toLowerCase();
+    return { model: mdl, fast: engFast !== null ? engFast : Boolean(psFast), knownFast, purity, supported: !!eng.precision_supported, diagW4a16: !!eng.diag_w4a16_prefill, active };
   }
 
   function render(el, ctx) {
@@ -140,8 +141,10 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
       draftSig = sig;
       draft = { maxContext: cur.maxContext, kv: cur.kv, maxRunning: cur.maxRunning, gpus: cur.gpus.slice(), gpuMode: cur.gpuMode || (cur.gpus.length >= 2 ? "peer" : null) };
     }
-    const pr = precisionState(M), precDisabled = !pr.model || !pr.supported || pr.active || busyPrec;
-    const precWhy = !pr.model ? t("chat.noModel") : pr.diagW4a16 ? t("quick.precDiagBlocked") : !pr.supported ? t("quick.precUnsupported") : pr.active ? t("models.requestRunningOrQueued") : "";
+    const pr = precisionState(M), precDisabled = !pr.model || !pr.supported || pr.diagW4a16 || pr.active || pr.purity === "lossy-kv" || busyPrec;
+    const precWhy = !pr.model ? t("chat.noModel") : pr.diagW4a16 ? t("quick.precDiagBlocked") : !pr.supported ? t("quick.precUnsupported")
+      : pr.active ? t("models.requestRunningOrQueued") : pr.purity === "lossy-kv" ? t("purity.lossyKvTip") : "";
+    const cleanOn = !pr.fast && pr.purity === "certified";
     const ctxOpts = [...new Set([...QC_CTX_PRESETS, cur.maxContext])].sort((a, b) => a - b);
     const ctxLabel = n => n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
     const kvOpts = [...new Set([...cur.kvSupported, cur.kv])];
@@ -150,28 +153,32 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const gpuChips = cur.gpusMeta.length ? cur.gpusMeta.map((g, i) => {
       const idx = Number.isInteger(g.index) ? g.index : i, on = draft.gpus.includes(idx);
       const nm = typeof shortGpu === "function" ? shortGpu(g.name) : String(g.name || `GPU ${idx}`);
-      return `<button type="button" class="qc-chip${on ? " on" : ""}" data-qgpu="${idx}" aria-pressed="${on}"${dis}>GPU ${idx} · ${qcEsc(nm)}</button>`;
+      const lockOne = cur.gpusMeta.length <= 1 && on ? ' aria-disabled="true"' : "";
+      return `<button type="button" class="qc-chip${on ? " on" : ""}${lockOne ? " fixed" : ""}" data-qgpu="${idx}" aria-pressed="${on}"${dis || lockOne}>GPU ${idx} · ${qcEsc(nm)}</button>`;
     }).join("") : `<span class="qc-dim">${qcEsc(t("hardware.noGpuReadings"))}</span>`;
     const gpuModes = draft.gpus.length >= 2
       ? `<div class="qc-sub"><span class="qc-dim">gpu-mode:</span>${["peer", "split"].map(md => `<button type="button" class="qc-chip sm${(draft.gpuMode || "peer") === md ? " on" : ""}" data-qgmode="${md}" aria-pressed="${(draft.gpuMode || "peer") === md}"${dis}>${md}</button>`).join("")}</div>` : "";
     const plan = buildQuickChanges(draft, cur, parsed), hasChanges = Object.keys(plan.changes).length > 0;
-    const cfgHint = none ? t("cfg.noFile") : readOnly ? t(file.why === "read-only" ? "cfg.readOnly" : "cfg.remote") : t("chat.cfgRestart");
+    const cfgHint = none ? t("cfg.noFile") : readOnly ? t(file.why === "read-only" ? "cfg.readOnly" : "cfg.remote") : hasChanges ? t("chat.cfgRestart") : "";
 
-    el.innerHTML = `<div class="qc-list">`
-      + `<div class="qc-row"><div class="qc-h"><b>${qcEsc(t("quick.precision"))}</b><span>${qcEsc(t("quick.precisionDesc"))}</span></div>`
-      + `<div class="qc-ctl"><button type="button" class="qc-chip${!pr.fast ? " on" : ""}" data-qprec="lossless" aria-pressed="${!pr.fast}"${precDisabled ? " disabled" : ""}>${qcEsc(t("purity.losslessPill"))}</button>`
+    const h = `<div class="qc-list">`
+      + `<div class="qc-row qc-live"><div class="qc-h"><b title="${qcEsc(t("quick.precisionDesc"))}">${qcEsc(t("quick.precision"))}</b></div>`
+      + `<div class="qc-ctl"><button type="button" class="qc-chip ok${cleanOn ? " on" : ""}" data-qprec="lossless" aria-pressed="${cleanOn}"${precDisabled ? " disabled" : ""}>${qcEsc(t("purity.losslessPill"))}</button>`
       + `<button type="button" class="qc-chip warn${pr.fast ? " on" : ""}" data-qprec="fast" aria-pressed="${pr.fast}"${precDisabled ? " disabled" : ""}>${qcEsc(t("purity.fastPill"))}</button></div>`
       + `${precWhy ? `<p class="qc-note">${qcEsc(precWhy)}</p>` : ""}${precMsg ? `<p class="qc-note${precBad ? " bad" : " ok"}">${qcEsc(precMsg)}</p>` : ""}</div>`
-      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b>${qcEsc(t("slots.context"))}</b><span>${qcEsc(t("quick.contextDesc"))}</span></div>`
+      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.contextDesc"))}">${qcEsc(t("slots.context"))}</b></div>`
       + `<div class="qc-ctl">${ctxOpts.map(n => `<button type="button" class="qc-chip${draft.maxContext === n ? " on" : ""}" data-qctx="${n}" aria-pressed="${draft.maxContext === n}"${dis}>${ctxLabel(n)}</button>`).join("")}</div></div>`
-      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b>${qcEsc(t("topbar.factKv"))}</b><span>${qcEsc(t("quick.kvDesc"))}</span></div>`
-      + `<div class="qc-ctl">${kvOpts.map(k => `<button type="button" class="qc-chip${draft.kv === k ? " on" : ""}" data-qkv="${qcEsc(k)}" aria-pressed="${draft.kv === k}"${dis}>${qcEsc(k)}</button>`).join("")}</div></div>`
-      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b>${qcEsc(t("tabs.slots"))}</b><span>${qcEsc(t("quick.slotsDesc"))}</span></div>`
+      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.kvDesc"))}">${qcEsc(t("topbar.factKv"))}</b></div>`
+      + `<div class="qc-ctl">${kvOpts.map(k => `<button type="button" class="qc-chip${k !== "fp16" ? " kv-lossy" : ""}${draft.kv === k ? " on" : ""}" data-qkv="${qcEsc(k)}" aria-pressed="${draft.kv === k}"${dis}>${qcEsc(k)}</button>`).join("")}</div></div>`
+      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.slotsDesc"))}">${qcEsc(t("tabs.slots"))}</b></div>`
       + `<div class="qc-ctl">${slotOpts.map(n => `<button type="button" class="qc-chip${draft.maxRunning === n ? " on" : ""}" data-qslots="${n}" aria-pressed="${draft.maxRunning === n}"${dis}>${n}</button>`).join("")}</div></div>`
-      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b>${qcEsc(t("quick.gpus"))}</b><span>${qcEsc(t("quick.gpusDesc"))}</span></div>`
+      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.gpusDesc"))}">${qcEsc(t("quick.gpus"))}</b></div>`
       + `<div class="qc-ctl">${gpuChips}</div>${gpuModes}${plan.note ? `<p class="qc-note">${qcEsc(plan.note)}</p>` : ""}</div>`
       + `</div><div class="qc-foot"><span class="qc-note${applyBad ? " bad" : ""}">${qcEsc(applyMsg || cfgHint)}</span>`
       + `${!none && !readOnly ? `<button type="button" class="btn sm" data-qapply${!hasChanges || applyBusy ? ' aria-disabled="true"' : ""}>${qcEsc(t("chat.cfgApply"))}</button>` : ""}</div>`;
+    if (el._h === h) return;
+    el._h = h;
+    el.innerHTML = h;
   }
 
   async function applyPrecision(mode, el, ctx) {

@@ -362,12 +362,14 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   let S = { msgs: [], think: true, ctx: false, open: false, draft: "" };
   try { Object.assign(S, JSON.parse(get(KEY) || "{}")); } catch (_) { /* a damaged copy starts fresh */ }
   if (!Array.isArray(S.msgs)) S.msgs = [];
-  S.ctx = S.ctx === true;
+  S.ctx = false;
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
   let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
-  let picking = false;    // the header's model menu is open
+  const GREETINGS = ["What can I help you build?", "Where should we start?", "What's on your mind today?", "Ready whenever you are."];
+  const GREETING = GREETINGS[Math.floor(Math.random() * GREETINGS.length)];
+  let picking = false, precOpen = false, mdlOpen = false, lastPrecErr = "";    // header & composer dropdowns
   let docked = false, pendingDock = false, discModels = [], discDone = false, discBusy = false, discLoadingId = "", discError = null, lastEmptySig = "";
   // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
@@ -567,29 +569,14 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
   function emptyHtml() {
-    const mdl = target(), M = BTBar.snapshot();
-    if (mdl) {
-      const ps = (M && M.purity_summary) || null, flags = ps && Array.isArray(ps.active_lossy_flags) ? ps.active_lossy_flags : [];
-      const [pCls, pText] = !ps ? ["", ""] : flags.length ? [" bad", `LOSSY: ${flags.join(", ")}`]
-        : ps.purity === "certified" ? ["", t("purity.losslessPill")]
-        : ps.purity === "unverified-upstream" ? [" neutral", t("purity.upstreamPill")]
-        : ps.purity === "lossy-kv" ? [" warn", "LOSSY KV"] : ["", ""];
-      return `<div class="nil" data-empty="loaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt="">`
-        + `<div class="nil-title">${chatEsc(mdl)}</div>${pText ? `<span class="nil-pur${pCls}">${chatEsc(pText)}</span>` : ""}`
-        + `<div class="nil-sub">${chatEsc(t("chat.empty"))}</div></div>`
-        + `<div class="nil-chips"><button type="button" class="nil-chip" data-qprompt="tool">${chatEsc(t("chat.quickTool"))}</button>`
-        + `<button type="button" class="nil-chip" data-qprompt="inspect">${chatEsc(t("chat.quickInspect"))}</button></div>`
-        + `<div class="nil-conn"><button type="button" class="btn q sm" data-conn="claude">${chatEsc(t("topbar.connect"))} Claude Code</button>`
-        + `<button type="button" class="btn q sm" data-conn="codex">${chatEsc(t("topbar.connect"))} Codex</button>`
-        + `<button type="button" class="btn q sm" data-conn="openai">API curl</button></div></div>`;
-    }
+    if (target()) return `<div class="nil" data-empty="loaded"><div class="nil-head"><div class="nil-title">${chatEsc(GREETING)}</div></div></div>`;
     const cards = discModels.length ? `<div class="nil-cards">${discModels.map(d => {
       const meta = [(d.format === "direct-hf" || d.format === "safetensors") ? "Direct-HF" : d.format || "", d.size_gib ? `${d.size_gib} GiB` : "", d.fit || ""].filter(Boolean).join(" · ");
       return `<div class="nil-card"><div class="nc-info"><span class="nc-name">${chatEsc(d.short_name || d.name)}</span>${meta ? `<span class="nc-meta">${chatEsc(meta)}</span>` : ""}</div>`
-        + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${discLoadingId ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("chat.loadAndChat"))}</button></div>`;
-    }).join("")}</div>` : `<div class="nil-sub">${chatEsc(t("chat.pickCardHint"))}</div>`;
+        + `<button type="button" class="btn sm" data-dload="${chatEsc(d.id)}"${discLoadingId ? ' aria-disabled="true"' : ""}>${chatEsc(discLoadingId === d.id ? t("ui.loadingEllipsis") : t("ui.load"))}</button></div>`;
+    }).join("")}</div>` : "";
     const errHtml = discError ? `<div class="er" role="alert">${chatEsc(discError.msg)}</div>` : "";
-    return `<div class="nil" data-empty="unloaded"><div class="nil-head"><img class="nil-mark" src="web/mark.svg" alt=""><div class="nil-title">${chatEsc(t("chat.noModel"))}</div></div>${cards}${errHtml}</div>`;
+    return `<div class="nil" data-empty="unloaded"><div class="nil-head"><div class="nil-title">${chatEsc(t("chat.noModel"))}</div><i class="nil-horizon" aria-hidden="true"></i></div>${cards}${errHtml}</div>`;
   }
   function fetchDiscovered() {
     if (discDone || discBusy || target() || !(docked || S.open) || document.body.classList.contains("locked") || typeof fetch !== "function") return;
@@ -688,6 +675,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
   const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+  const ctxFmt = n => n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
   // Empty-state assistant tip bubble while tools are enabled and the chat is empty
   const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
   let tip = 0;
@@ -703,23 +691,100 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
     let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
     if (on()) used += saltyTokens;
-    el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
+    el.textContent = !used ? "" : max ? `~${kfmt(used)} / ${ctxFmt(max)}` : `~${kfmt(used)}`;
   }
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
+  const SEND_ICO = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5 8 3.5l4 4"/></svg>';
+  const STOP_ICO = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/></svg>';
+  const LOAD_ICO = '<span class="load-wheel" aria-hidden="true"></span>';
+  function loadState() {
+    const M = BTBar.snapshot(), live = (M && M.live) || {}, ms = (M && M.models) || [];
+    const on = !!(live.state === "loading" || ms.some(m => m.status && m.status.value === "loading") || (M && M.swap) || discLoadingId || (BTBar.precisionState && BTBar.precisionState()?.pending));
+    const ld = live.state === "loading" ? live.load : null;
+    return { on, pct: ld && typeof ld.percent === "number" && Number.isFinite(ld.percent) ? Math.max(0, Math.min(100, ld.percent)) : null };
+  }
+  function renderLoad() {
+    const cw = root && root.querySelector(".cwrap"), sb = root && root.querySelector("[data-send]");
+    if (!cw || !sb) return;
+    const { on, pct } = loadState();
+    cw.classList.toggle("is-loading", on); cw.classList.toggle("has-pct", on && pct !== null);
+    if (pct !== null) cw.style.setProperty("--load-pct", String(pct)); else cw.style.removeProperty("--load-pct");
+    const sl = on && !streaming ? (pct !== null ? `${t("ui.loading")} ${pct}%` : t("ui.loading")) : t(streaming ? "chat.stop" : "chat.send");
+    const h = `${streaming ? STOP_ICO : on ? LOAD_ICO : SEND_ICO}<span class="sr">${chatEsc(sl)}</span>`;
+    if (sb._h !== h) { sb.innerHTML = h; sb._h = h; }
+    sb.title = sl; sb.setAttribute("aria-label", sl); sb.disabled = on && !streaming;
+    sb.classList.toggle("q", streaming); sb.classList.toggle("loading", on && !streaming);
+  }
+  function precMenu(open) {
+    precOpen = open; if (open) mdlOpen = false;
+    if (!open && typeof BTBar !== "undefined" && BTBar && BTBar.clearPrecErr) BTBar.clearPrecErr();
+    renderPrec(); renderMdl();
+    root?.querySelector(open ? '.prec-pop .mi[aria-checked="true"]:not(:disabled), .prec-pop .mi:not(:disabled), [data-cprec-tog]' : "[data-cprec-tog]")?.focus();
+  }
+  function mdlMenu(open) {
+    mdlOpen = open; if (open) { precOpen = false; BTBar?.chatModelOpen?.(); }
+    renderPrec(); renderMdl();
+    root?.querySelector(open ? '.mdl-pop [aria-checked="true"]:not(:disabled), .mdl-pop button:not(:disabled):not([aria-disabled="true"]), [data-cm-tog]' : "[data-cm-tog]")?.focus();
+  }
+  function renderMdl() {
+    const host = root && root.querySelector(".mdl-dd");
+    if (!host) return;
+    if (streaming) mdlOpen = false;
+    const h = typeof BTBar !== "undefined" && BTBar && BTBar.chatModelHtml ? BTBar.chatModelHtml(mdlOpen, streaming ? sending : target(), streaming) : "";
+    if (host._h === h) return;
+    const ae = document.activeElement, inH = ae && host.contains(ae), fp = inH ? ae.dataset.cmPick : null, fa = inH ? ae.dataset.cmAct : null, fi = inH ? ae.dataset.id : null;
+    host.innerHTML = h; host._h = h;
+    if (inH) { const el = fp != null ? [...host.querySelectorAll("[data-cm-pick]")].find(x => x.dataset.cmPick === fp) : fa ? [...host.querySelectorAll("[data-cm-act]")].find(x => x.dataset.cmAct === fa && x.dataset.id === fi) : null; (el && !el.disabled && el.getAttribute("aria-disabled") !== "true" ? el : host.querySelector("[data-cm-tog]"))?.focus(); }
+  }
+  function renderPrec() {
+    const host = root && root.querySelector(".prec-dd");
+    if (!host) return;
+    const st = typeof BTBar !== "undefined" && BTBar && BTBar.precisionState ? BTBar.precisionState() : null;
+    if (!st) { precOpen = false; lastPrecErr = ""; if (host._h !== "") { host.innerHTML = ""; host._h = ""; } return; }
+    const { ps, mdl, isFast, knownFast, supported, diag, reqBusy, pending, err } = st;
+    if (err && err !== lastPrecErr && docked) precOpen = true;
+    lastPrecErr = err || "";
+    const flags = ps.active_lossy_flags || [], tier = ps.purity, fp4 = flags.length === 1 && flags[0] === "--lossy-fp4-prefill";
+    const tone = flags.length ? "bad" : tier === "certified" ? "ok" : tier === "lossy-kv" ? "warn" : (tier === "unverified-upstream" || tier === "loading" || tier === "starting") ? "neutral" : "warn";
+    const lbl = pending ? t("ui.loading") : flags.length ? (fp4 ? (t("purity.fastPill").split(" · ")[1] || t("purity.fastPill")) : "Lossy")
+      : tier === "certified" ? t("purity.losslessPill").split(" · ")[0] : tier === "lossy-kv" ? "Lossy KV"
+      : tier === "unverified-upstream" ? (t("purity.upstreamPill").split(" · ")[1] || t("purity.upstreamPill"))
+      : tier === "loading" || tier === "starting" ? t("ui.loading") : "Unverified";
+    const dis = !mdl || !supported || diag || reqBusy || tier === "lossy-kv";
+    const why = !mdl ? t("chat.noModel") : diag ? t("quick.precDiagBlocked") : !supported ? t("quick.precUnsupported")
+      : reqBusy ? t("models.requestRunningOrQueued") : tier === "lossy-kv" ? t("purity.lossyKvTip")
+      : flags.length && !fp4 ? `LOSSY: ${flags.join(", ")}` : tier === "unverified-upstream" ? t("purity.upstreamTip")
+      : tier === "unverified" || knownFast === null ? t("purity.unverifiedTip") : "";
+    const llParts = t("purity.losslessPill").split(" · "), fpParts = t("purity.fastPill").split(" · ");
+    const cleanOn = !isFast && tier === "certified" && !flags.length;
+    const menu = !precOpen ? "" : `<div class="pp prec-pop" role="menu" aria-label="${chatEsc(t("quick.precision"))}">`
+      + `<button type="button" class="mi${cleanOn ? " on" : ""}" role="menuitemradio" aria-checked="${cleanOn}" data-cprec="lossless"${dis ? " disabled" : ""}>`
+      + `<i class="pd ok" aria-hidden="true"></i><span class="tx"><b>${chatEsc(llParts[0])}</b>${llParts[1] ? `<small>${chatEsc(llParts[1])}</small>` : ""}</span>${cleanOn ? CHAT_CHECK : ""}</button>`
+      + `<button type="button" class="mi warn${isFast && fp4 ? " on" : ""}" role="menuitemradio" aria-checked="${isFast && fp4}" data-cprec="fast"${dis ? " disabled" : ""}>`
+      + `<i class="pd bad" aria-hidden="true"></i><span class="tx"><b>${chatEsc(fpParts[0])}</b>${fpParts[1] ? `<small>${chatEsc(fpParts[1])}</small>` : ""}</span>${isFast && fp4 ? CHAT_CHECK : ""}</button>`
+      + `${why ? `<div class="prec-note">${chatEsc(why)}</div>` : ""}${err ? `<div class="prec-err" role="alert">${chatEsc(err)}</div>` : ""}</div>`;
+    const h = `<button type="button" class="prec-btn ${tone}${pending ? " busy" : ""}" data-cprec-tog aria-haspopup="menu" aria-expanded="${precOpen}" title="${chatEsc(why || t("quick.precision"))}">`
+      + `<i class="pd ${tone}" aria-hidden="true"></i><span>${chatEsc(lbl)}</span><i class="chev" aria-hidden="true"></i></button>${menu}`;
+    if (host._h === h) return;
+    const ae = document.activeElement, fk = ae && host.contains(ae) ? (ae.dataset.cprec || (ae.hasAttribute("data-cprec-tog") ? "tog" : "")) : "";
+    host.innerHTML = h; host._h = h;
+    if (fk) { const el = host.querySelector(fk === "tog" ? "[data-cprec-tog]" : `[data-cprec="${fk}"]`); (el && !el.disabled ? el : host.querySelector("[data-cprec-tog]"))?.focus(); }
+  }
   function chrome() {
     buddy();                                          // assistant toggle changed
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
     th.setAttribute("aria-pressed", String(S.think));
-    root.querySelector("[data-send]").textContent = t(streaming ? "chat.stop" : "chat.send");
-    root.querySelector("[data-send]").classList.toggle("q", streaming);
     const cx = root.querySelector("[data-ctx]"), cl = docsErr ? t("chat.ctxNoDocs", { reason: docsErr }) : t(S.ctx ? "chat.ctxOn" : "chat.ctxOff");
     cx.title = cl; cx.setAttribute("aria-label", cl); cx.setAttribute("aria-pressed", String(on())); cx.disabled = !!docsErr;
     const line = root.querySelector(".cx");
     line.hidden = !on();
     line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
     header();
+    renderLoad();
+    renderPrec();
+    renderMdl();
     usage();
   }
   // the model the chat sends to, kept current by the state stream; with several loaded it is a menu of them, shut while a reply streams
@@ -744,6 +809,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
     if (!root) return;
     header();
+    renderLoad();
+    renderPrec();
+    renderMdl();
     if ((docked || S.open) && !S.msgs.length) {
       const M = BTBar.snapshot(), ps = (M && M.purity_summary) || null;
       const sig = `${target()}|${ps ? `${ps.purity}:${(ps.active_lossy_flags || []).join(",")}` : ""}|${discModels.length}`;
@@ -751,11 +819,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (!target() && !document.body.classList.contains("locked")) fetchDiscovered();
     }
   }
-  function pickMenu(open) {
-    picking = open; header();
-    const el = root.querySelector(open ? '.pk .mi[aria-checked="true"]' : ".pkb");
-    if (el) el.focus();
-  }
+  function pickMenu(open) { picking = open; header(); root.querySelector(open ? '.pk .mi[aria-checked="true"]' : ".pkb")?.focus(); }
 
   // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
   async function streamOnce(m, messages, signal, tools) {
@@ -810,11 +874,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   async function send() {
     if (streaming) { ctl?.abort(); return; }
     const model = target(), text = ta.value.trim();
-    if (!text) return;
-    if (!model) return;
+    if (!text || !model || loadState().on) return;
     sending = model;
     S.msgs.push({ role: "user", content: text });
     ta.value = ""; S.draft = ""; resize();
+    precOpen = false; mdlOpen = false;
     streaming = true; ctl = new AbortController();
     const signal = ctl.signal, salty = on();
     streamingSalty = salty;
@@ -829,7 +893,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
   function setDocked(v) {
-    docked = !!v;
+    docked = !!v; precOpen = false; mdlOpen = false;
     if (!root) { pendingDock = docked; return; }
     document.body.classList.toggle("chat-page", docked);
     root.classList.toggle("docked", docked);
@@ -837,13 +901,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     chrome(); draw(false);
     if (docked && !document.body.classList.contains("locked")) { probeDocs(); if (!target()) fetchDiscovered(); }
   }
-  function onUnlocked() {
-    discDone = false;
-    probeDocs();
-    if (!target()) fetchDiscovered();
-  }
+  function onUnlocked() { discDone = false; probeDocs(); if (!target()) fetchDiscovered(); }
   function setOpen(v) {
-    S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = docked ? false : !S.open; save();
+    S.open = !!v; picking = false; precOpen = false; mdlOpen = false; root.classList.toggle("open", S.open); root.inert = docked ? false : !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); if (!target()) fetchDiscovered(); setTimeout(() => ta.focus(), 0); }
   }
@@ -857,7 +917,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
       + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Assistant tip"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 4,12 12,21 20,12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><line x1="12" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="15.5" r="1" fill="currentColor"/></svg></button></div>`
-      + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 4,12 12,21 20,12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><polygon points="12,8 8,12 12,16 16,12" fill="currentColor"/></svg><span data-i18n="chat.toolsLabel"></span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
+      + `<div class="cwrap"><div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div></div>`
+      + `<div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button>`
+      + `<button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1a5.5 5.5 0 0 1-7.4 7.4l-6.6 6.6a2.1 2.1 0 1 1-3-3l6.6-6.6a5.5 5.5 0 0 1 7.4-7.4z"/></svg><span data-i18n="monitor.tools"></span></button>`
+      + `<span class="prec-dd"></span><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span><span class="mdl-dd"></span><button type="button" class="send-orb" data-send></button></div></div>`;
     document.body.append(root);
     BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
@@ -871,6 +934,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (!b) return;
       if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
       if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
+      if (b.hasAttribute("data-cprec-tog")) { precMenu(!precOpen); return; }
+      if (b.dataset.cprec) { precMenu(false); if (typeof BTBar !== "undefined" && BTBar && BTBar.setPrecision) BTBar.setPrecision(b.dataset.cprec, target()); return; }
+      if (b.hasAttribute("data-cm-tog")) { if (!streaming) mdlMenu(!mdlOpen); return; }
+      if (b.dataset.cmPick != null) { if (!streaming) { S.pick = b.dataset.cmPick; save(); } mdlMenu(false); chrome(); return; }
+      if (b.dataset.cmAct) { if (b.getAttribute("aria-disabled") === "true") return; mdlMenu(false); if (typeof BTBar !== "undefined" && BTBar && BTBar.chatModelAct) BTBar.chatModelAct(b.dataset.cmAct, b.dataset.id); return; }
       if (b.hasAttribute("data-send")) send();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
@@ -881,14 +949,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
       else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card && m.card.state === "open") BTConfig.open(m); }
-      else if (b.dataset.qprompt) {
-        if (!streaming && target()) {
-          if (b.dataset.qprompt === "inspect" && !docsErr && !S.ctx) { S.ctx = true; save(); chrome(); }
-          ta.value = t(b.dataset.qprompt === "inspect" ? "chat.quickInspect" : "chat.quickTool");
-          S.draft = ta.value; resize(); send();
-        }
-      }
-      else if (b.dataset.conn) { if (typeof BTConnect !== "undefined" && BTConnect) BTConnect.open(b.dataset.conn); }
       else if (b.dataset.dload) { loadDiscoveredModel(b.dataset.dload); }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
@@ -897,18 +957,27 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
     });
     document.addEventListener("keydown", e => {
-      if (picking && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-        const items = [...root.querySelectorAll(".pk .mi")], i = items.indexOf(document.activeElement);
+      if ((picking || precOpen || mdlOpen) && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const sel = precOpen ? ".prec-pop .mi:not(:disabled)" : mdlOpen ? ".mdl-pop button:not(:disabled):not([aria-disabled='true'])" : ".pk .mi";
+        const items = [...root.querySelectorAll(sel)], i = items.indexOf(document.activeElement);
+        if (!items.length) return;
         e.preventDefault();
         items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
         return;
       }
       if (e.key !== "Escape" || (!S.open && !docked)) return;
+      if (precOpen) { precMenu(false); return; }
+      if (mdlOpen) { mdlMenu(false); return; }
       if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
       if (!docked && S.open) setOpen(false);
     });
     // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
-    document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
+    document.addEventListener("click", e => {
+      if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); }
+      const pd = root.querySelector(".prec-dd"), md = root.querySelector(".mdl-dd");
+      if (precOpen && pd && !e.composedPath().includes(pd)) { precOpen = false; if (typeof BTBar !== "undefined" && BTBar && BTBar.clearPrecErr) BTBar.clearPrecErr(); renderPrec(); }
+      if (mdlOpen && md && !e.composedPath().includes(md)) { mdlOpen = false; renderMdl(); }
+    });
     resize();
     probeDocs();
     if (pendingDock) { pendingDock = false; setDocked(true); }

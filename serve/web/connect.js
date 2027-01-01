@@ -228,6 +228,10 @@ const BTConnect = (typeof document === "undefined") ? null : (function () {
     } else {
       body = `<div class="cn-sec"><div class="cn-sh"><span>opencode.json</span>${copyBtn("oc-json", sn.opencode.code)}</div><pre class="cn-pre"><code>${connEsc(sn.opencode.code)}</code></pre></div>`;
     }
+    const ae = document.activeElement, fk = ae && host.contains && host.contains(ae) ? (
+      ae.dataset && ae.dataset.ctab ? `[data-ctab="${ae.dataset.ctab}"]` : ae.dataset && ae.dataset.sh ? `[data-sh="${ae.dataset.sh}"]`
+      : ae.dataset && ae.dataset.cp ? `[data-cp="${ae.dataset.cp}"]` : ae.hasAttribute && ae.hasAttribute("data-verify") ? "[data-verify]" : ""
+    ) : "";
     const vCls = !verifyRes ? "" : verifyRes.pending ? " wait" : verifyRes.ok ? " ok" : " bad";
     host.innerHTML = `<section class="cnp" role="dialog" aria-modal="true" aria-label="${connEsc(t("connect.title"))}" tabindex="-1">`
       + `<div class="cnh"><h2>${connEsc(t("connect.title"))}</h2><span class="cn-meta">${connEsc(info.model)} · ${connEsc(String(info.ctx))} ctx${info.apiKeyNeeded ? " · " + connEsc(t("ui.apiKeyRequired")) : ""}</span>`
@@ -235,6 +239,7 @@ const BTConnect = (typeof document === "undefined") ? null : (function () {
       + `<div class="cn-tabs" role="tablist">${tabs}</div><div class="cn-body">${body}</div>`
       + `<div class="cn-foot"><button type="button" class="btn sm" data-verify${verifying ? ' aria-disabled="true"' : ""}>${connEsc(t("connect.verify"))}</button>`
       + `<span class="cn-res${vCls}" role="status">${verifyRes ? connEsc(verifyRes.text) : ""}</span></div></section>`;
+    if (fk) { const el = host.querySelector(fk); if (el && el.getAttribute && el.getAttribute("aria-disabled") !== "true") el.focus({ preventScroll: true }); }
   }
 
   function close() {
