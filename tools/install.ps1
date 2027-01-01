@@ -286,8 +286,10 @@ if (-not $NoPath) {
     foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $normBin) { $already = $true; break } }
     if (-not $already) {
         [Environment]::SetEnvironmentVariable('Path', ((@($parts) + $binDir) -join ';'), 'User')
-        Write-Host "[Project Elysium] Added $binDir to your User PATH (open a new terminal to use 'basalt')."
+        Write-Host "[Project Elysium] Added $binDir to your User PATH (ready in this terminal and future shells)."
     }
+    $curParts = if ([string]::IsNullOrWhiteSpace($env:Path)) { @() } else { @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
+    if (-not ($curParts | Where-Object { $_.TrimEnd('\') -ieq $normBin })) { $env:Path = ((@($curParts) + $binDir) -join ';') }
 }
 
 $docRc = Invoke-Native (Join-Path $binDir 'basalt.exe') @('doctor') $fullInstall
