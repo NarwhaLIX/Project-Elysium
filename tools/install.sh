@@ -253,20 +253,24 @@ printf '[Project Elysium] Syncing Python server environment (.venv)...\n'
 write_wrapper() {
   local name="$1" target="$2"
   local dst="$BIN_DIR/$name"
+  local tmp_wrap
+  tmp_wrap="$(mktemp "$BIN_DIR/.${name}.XXXXXX")"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'BASE=%q\n' "$INSTALL_DIR"
-    printf 'export LD_LIBRARY_PATH="$BASE/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+    printf 'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$BASE/bin"\n'
     printf 'exec "$BASE/bin/%s" "$@"\n' "$target"
-  } > "$dst"
-  chmod 0755 -- "$dst"
+  } > "$tmp_wrap"
+  chmod 0755 -- "$tmp_wrap"
+  mv -f -- "$tmp_wrap" "$dst"
 }
 
+NEED_PATH_HINT=0
 if [ "$NO_PATH" -eq 0 ]; then
   mkdir -p -- "$BIN_DIR"
   write_wrapper basalt basalt
   write_wrapper basalt-bench basalt-bench
-  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) printf 'Add to PATH: export PATH="$HOME/.local/bin:$PATH"\n' ;; esac
+  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) NEED_PATH_HINT=1 ;; esac
 fi
 if [ "$HAD_PREV" -eq 1 ] && [ -d "$BACKUP/models" ] && [ ! -L "$BACKUP/models" ] && [ ! -e "$INSTALL_DIR/models" ]; then
   MODELS_MOVED=1
@@ -276,7 +280,16 @@ INSTALL_DONE=1
 if [ "$NO_PATH" -eq 0 ]; then
   "$BIN_DIR/basalt" doctor || true
 else
-  LD_LIBRARY_PATH="$INSTALL_DIR/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$INSTALL_DIR/bin/basalt" doctor || true
+  LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$INSTALL_DIR/bin" "$INSTALL_DIR/bin/basalt" doctor || true
 fi
 
-printf '\n[Project Elysium] Installed to %s\nNext steps:\n  basalt serve --open\n  basalt models\n  basalt connect claude --exec\n' "$INSTALL_DIR"
+printf '\n[Project Elysium] Installed to %s\n' "$INSTALL_DIR"
+if [ "$NEED_PATH_HINT" -eq 1 ]; then
+  printf 'Add to PATH first (and your shell profile):\n  export PATH="%s:$PATH"\n' "$BIN_DIR"
+fi
+if [ "$NO_PATH" -eq 0 ]; then
+  printf 'Next steps:\n  basalt serve --open\n  basalt models\n  basalt connect claude --exec\n'
+else
+  printf 'Next steps:\n  %s/bin/basalt serve --open\n  %s/bin/basalt models\n  %s/bin/basalt connect claude --exec\n' \
+    "$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR"
+fi

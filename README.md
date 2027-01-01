@@ -68,7 +68,7 @@ basalt serve /path/to/model.basalt
 basalt serve /path/to/model.basalt --lossy-fp4-prefill
 
 # Multi-model config file or machine check
-basalt serve --config basalt_config.json
+basalt serve --config /path/to/basalt_config.json
 basalt doctor
 ```
 

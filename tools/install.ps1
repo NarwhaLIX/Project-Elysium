@@ -11,10 +11,14 @@ param(
     [switch]$DryRun
 )
 
+& {
+param([string]$Tag, [string]$InstallDir, [string]$Repo, [switch]$NoPath, [switch]$DryRun)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$prevTls = [Net.ServicePointManager]::SecurityProtocol
+try {
+[Net.ServicePointManager]::SecurityProtocol = $prevTls -bor [Net.SecurityProtocolType]::Tls12
 
 function Test-UnderPath([string]$Candidate, [string]$Base) {
     if ([string]::IsNullOrWhiteSpace($Base)) { return $false }
@@ -25,6 +29,7 @@ function Test-UnderPath([string]$Candidate, [string]$Base) {
 
 function Assert-SafeInstallDir([string]$Dir) {
     if ([string]::IsNullOrWhiteSpace($Dir)) { throw 'InstallDir cannot be empty.' }
+    if ($Dir.Contains(';')) { throw "InstallDir cannot contain ';': $Dir" }
     if ($Dir -notmatch '^[A-Za-z]:[\\/]') { throw "InstallDir must be a drive-qualified path: $Dir" }
     $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
     if ($full -ieq [IO.Path]::GetPathRoot($full).TrimEnd('\')) { throw "Refusing drive root: $full" }
@@ -283,15 +288,19 @@ if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = if ([string]::IsNullOrWhiteSpace($userPath)) { @() } else { @($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
     $already = $false
-    foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $normBin) { $already = $true; break } }
+    foreach ($p in $parts) { if ($p.Trim().Trim('"').TrimEnd('\') -ieq $normBin) { $already = $true; break } }
     if (-not $already) {
         [Environment]::SetEnvironmentVariable('Path', ((@($parts) + $binDir) -join ';'), 'User')
-        Write-Host "[Project Elysium] Added $binDir to your User PATH (ready in this terminal and future shells)."
+        Write-Host "[Project Elysium] Added $binDir to your User PATH (ready immediately in this shell when run in-session, and in all new terminals)."
     }
     $curParts = if ([string]::IsNullOrWhiteSpace($env:Path)) { @() } else { @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
-    if (-not ($curParts | Where-Object { $_.TrimEnd('\') -ieq $normBin })) { $env:Path = ((@($curParts) + $binDir) -join ';') }
+    if (-not ($curParts | Where-Object { $_.Trim().Trim('"').TrimEnd('\') -ieq $normBin })) { $env:Path = ((@($curParts) + $binDir) -join ';') }
 }
 
 $docRc = Invoke-Native (Join-Path $binDir 'basalt.exe') @('doctor') $fullInstall
 if ($docRc -ne 0) { Write-Warning "basalt doctor exited with code $docRc (installation kept intact)." }
 Write-Host ("`n[Project Elysium] Installed to $fullInstall`nNext steps:`n  basalt serve --open`n  basalt models`n  basalt connect claude --exec")
+} finally {
+[Net.ServicePointManager]::SecurityProtocol = $prevTls
+}
+} -Tag $Tag -InstallDir $InstallDir -Repo $Repo -NoPath:$NoPath -DryRun:$DryRun

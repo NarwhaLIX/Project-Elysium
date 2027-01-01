@@ -42,7 +42,9 @@ Every release archive includes a root launcher (`START-HERE.bat` on Windows, `st
 basalt models                   # read-only scan of HF cache & local .basalt dirs (--all, --json, --dir DIR)
 basalt serve --open             # start in zero-arg idle picker mode and open the chat-first web UI
 basalt serve <short-name>       # or launch a discovered model directly by short name
-basalt connect claude --exec    # or: codex | opencode | curl (--write, --dry-run, --check)
+basalt connect claude --exec    # launch Claude Code against the local server (also: codex)
+basalt connect opencode --write # merge local server config for claude, codex, or opencode (--dry-run previews)
+basalt connect claude --check   # verify live streaming + tool calling (also: codex, opencode, curl)
 ```
 
 ---
@@ -92,18 +94,18 @@ Resolve any failed check before loading a model (for source builds on Windows, e
 Project Elysium accepts two model sources depending on the architecture (see [Adapters & Model Support Matrix](elysium/adapters-and-models.md)):
 
 1. **Direct Hugging Face `.safetensors` directory (zero conversion, text-only)** — supported across **`7` architectures**: `qwen35`, `qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, and `qwen4exp` (pre-quantized checkpoints; see `serve/models/hf_layouts.py` and [Adapters & Model Support Matrix](elysium/adapters-and-models.md) for per-family format checks).
-2. **Local `.basalt` pack** — all **`11` registered architecture IDs** (required for the `4` `.basalt`-only families `ernie55`, `glm5next`, `hy4flash`, `mistral5`; build locally with `tools/convert/convert.py` — see [`.basalt` Model File](model-file.md)).
+2. **Local `.basalt` pack** — all **`11` registered architecture IDs** (required for the `4` `.basalt`-only families `ernie55`, `glm5next`, `hy4flash`, `mistral5`; build locally from a source checkout with `tools/convert/convert.py` — see [`.basalt` Model File](model-file.md)).
 
 You can launch in three ways:
 
 - **Zero-arg picker:** run `basalt serve --open` (or `START-HERE.bat` / `./start-here.sh`) and pick any local model discovered from your Hugging Face cache or `models/` folder.
 - **Short-name launch:** run `basalt models` to list discovered ready models, then launch with `basalt serve <short-name>`.
-- **Explicit config file:** create `basalt_config.json` next to `pyproject.toml`:
+- **Explicit config file:** create `basalt_config.json` (passed via `--config /path/to/basalt_config.json`; relative paths resolve from the current working directory):
 
 ```json
 {
   "version": 2,
-  "models": [{"model": "<PATH_TO_MODEL_DIR_OR_BASALT_FILE>", "alias": "local-model", "gpu": 0, "kv": "int8", "max-context": 8192}],
+  "models": [{"model": "<PATH_TO_MODEL_DIR_OR_BASALT_FILE>", "alias": "local-model", "gpu": 0, "max-context": 8192}],
   "server": {"port": 8080}
 }
 ```
