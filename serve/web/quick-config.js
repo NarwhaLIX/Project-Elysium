@@ -114,12 +114,29 @@ if (typeof module !== "undefined") {
 
 const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
-  let draft = null, draftSig = "", busyPrec = false, precMsg = "", precBad = false, applyBusy = false, applyMsg = "", applyBad = false, lastCtx = null;
+  let draft = null, draftSig = "", busyPrec = false, precMsg = "", precBad = false, applyBusy = false, applyMsg = "", applyBad = false, lastCtx = null, gen = 0;
 
   function precisionState(M) {
-    const eng = (M && M.engine) || {}, ps = (M && M.purity_summary) || {}, live = (M && M.live) || {};
+    const eng = (M && M.engine) || {}, live = (M && M.live) || {};
     const mdl = typeof BTBar !== "undefined" && BTBar && BTBar.model ? BTBar.model() : (eng.model || "");
-    const active = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
+    const row = (M && Array.isArray(M.models) && mdl) ? M.models.find(m => m.id === mdl) || null : null;
+    const hasRow = !!(row && (typeof row.precision_supported === "boolean" || typeof row.purity === "string" || typeof row.lossy === "string"));
+    const active = typeof row?.running === "number"
+      ? (row.running > 0 || row.queued > 0 || live.state === "loading")
+      : (live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0);
+    if (hasRow) {
+      const raw = typeof row.lossy === "string" ? row.lossy.trim() : "";
+      const clean = /^(none|0|false|off)$/i.test(raw);
+      const flags = raw ? raw.split(/[,;\s]+/).map(s => s.trim()).filter(s => s && !/^(none|0|false|off)$/i.test(s)) : [];
+      let purity = typeof row.purity === "string" && row.purity.trim() ? row.purity.trim().toLowerCase() : (flags.length ? "lossy" : clean ? "certified" : "unverified");
+      if (M && M.swap && (M.swap.to === row.id || (!M.swap.to && M.swap.from === row.id)) && purity !== "lossy") purity = "loading";
+      const rowKnown = raw !== "" && purity !== "loading" && purity !== "starting" && purity !== "unverified";
+      const fast = flags.includes("--lossy-fp4-prefill");
+      const supported = typeof row.precision_supported === "boolean" ? row.precision_supported : !!eng.precision_supported;
+      const diagW4a16 = typeof row.diag_w4a16_prefill === "boolean" ? row.diag_w4a16_prefill : !!eng.diag_w4a16_prefill;
+      return { model: mdl, fast, knownFast: rowKnown ? fast : null, purity, flags, supported, diagW4a16, active };
+    }
+    const ps = (M && M.purity_summary) || {};
     const engKnown = typeof eng.lossy === "string" && eng.lossy.trim() !== "" && (!mdl || !eng.model || mdl === eng.model);
     const engFast = engKnown ? eng.lossy.trim().split(/[,;\s]+/).includes("--lossy-fp4-prefill") : null;
     const psKnown = !!(ps && Array.isArray(ps.active_lossy_flags) && ps.purity !== "loading" && ps.purity !== "starting" && ps.purity !== "unverified");
@@ -193,15 +210,16 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
   async function applyPrecision(mode, el, ctx) {
     const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null, pr = precisionState(M);
     if (!pr.model || busyPrec || (pr.knownFast !== null && (mode === "fast") === pr.knownFast)) return;
+    const myGen = gen;
     busyPrec = true; precMsg = t("ui.loadingEllipsis"); precBad = false; render(el, ctx);
     try {
       const hdr = { "Content-Type": "application/json", ...(typeof BTChat !== "undefined" && BTChat ? BTChat.auth() : {}) };
       const r = await fetch("api/precision", { method: "POST", headers: hdr, body: JSON.stringify({ model: pr.model, mode }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-      precMsg = t("chat.cfgApplied"); precBad = false;
-    } catch (e) { precMsg = e && e.message || String(e); precBad = true; }
-    finally { busyPrec = false; render(el, ctx); }
+      if (gen === myGen) { precMsg = t("chat.cfgApplied"); precBad = false; }
+    } catch (e) { if (gen === myGen) { precMsg = e && e.message || String(e); precBad = true; } }
+    finally { busyPrec = false; if (gen === myGen && lastCtx && lastCtx.el === el) render(el, lastCtx.ctx); }
   }
 
   async function applyConfig(el, ctx) {
@@ -211,13 +229,14 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const activeModel = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || ((M && M.engine) || {}).model || "";
     const plan = buildQuickChanges(draft, readQuickValues(parsed, resolveQuickTarget(parsed, activeModel), M), parsed);
     if (!Object.keys(plan.changes).length) return;
+    const myGen = gen;
     applyBusy = true; applyMsg = t("ui.loadingEllipsis"); applyBad = false; render(el, ctx);
     try {
       const res = await ctx.applyQuick(plan.target, plan.changes);
-      if (res && res.conflict) { applyMsg = ""; applyBad = false; return; }
-      applyMsg = t("cfg.saved"); applyBad = false; draftSig = "";
-    } catch (e) { applyMsg = t("cfg.notSaved", { error: e && e.message || String(e) }); applyBad = true; }
-    finally { applyBusy = false; if (lastCtx && lastCtx.el === el) render(el, lastCtx.ctx); }
+      if (res && res.conflict) { if (gen === myGen) { applyMsg = ""; applyBad = false; } return; }
+      if (gen === myGen) { applyMsg = t("cfg.saved"); applyBad = false; draftSig = ""; }
+    } catch (e) { if (gen === myGen) { applyMsg = t("cfg.notSaved", { error: e && e.message || String(e) }); applyBad = true; } }
+    finally { applyBusy = false; if (gen === myGen && lastCtx && lastCtx.el === el) render(el, lastCtx.ctx); }
   }
 
   function bind(el, getCtx) {
@@ -242,5 +261,5 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
   }
 
   BTI18N.onChange(() => { if (lastCtx && lastCtx.el && !lastCtx.el.hidden) render(lastCtx.el, lastCtx.ctx); });
-  return { render, bind, reset: () => { draft = null; draftSig = ""; precMsg = ""; applyMsg = ""; } };
+  return { render, bind, reset: () => { gen++; draft = null; draftSig = ""; precMsg = ""; precBad = false; applyMsg = ""; applyBad = false; lastCtx = null; } };
 })();

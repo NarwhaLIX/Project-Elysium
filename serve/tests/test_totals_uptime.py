@@ -119,3 +119,22 @@ class TotalsUptime(unittest.TestCase):
         self.assertEqual(metrics["totals"]["prompt"], 0)
         self.assertEqual(metrics["totals"]["written"], 0)
         self.assertGreaterEqual(metrics["totals"]["since"], reset_start)
+
+    def test_w8_totals_reset_oserror_returns_500_json_and_w7_config_bogus_404(self):
+        from urllib.error import HTTPError
+
+        with patch("serve.totals.totals_reset_file", side_effect=PermissionError("locked")):
+            req = Request(self.base + "/api/totals-reset", data=b"{}", headers={"Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 500)
+            body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("could not reset totals file", body["error"]["message"])
+            ctx.exception.close()
+
+        req_bogus = Request(self.base + "/api/config/bogus", data=b"{}",
+                            headers={"Content-Type": "application/json", "Origin": self.base})
+        with self.assertRaises(HTTPError) as ctx2:
+            urlopen(req_bogus, timeout=5)
+        self.assertEqual(ctx2.exception.code, 404)
+        ctx2.exception.close()

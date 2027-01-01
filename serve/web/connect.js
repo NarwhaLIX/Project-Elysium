@@ -124,7 +124,7 @@ const BTConnect = (typeof document === "undefined") ? null : (function () {
     const ctx = ((M && M.engine) || {}).max_context || (row && (row.context_length || (row.meta && row.meta.n_ctx))) || 32768;
     const hasKey = typeof BTLock !== "undefined" && BTLock ? !!BTLock.key() : false;
     return { ...ep, model, ctx, apiKeyNeeded: healthKeyNeeded !== null ? healthKeyNeeded : hasKey,
-             loaded: !!(row && row.status && row.status.value === "loaded") || !!((M && M.engine) || {}).model };
+             loaded: row ? (row.status?.value === "loaded" && row.parked_mib == null) : (!!((M && M.engine) || {}).model && !(M && Array.isArray(M.models) && M.models.length > 0)) };
   }
 
   function probeHealth() {

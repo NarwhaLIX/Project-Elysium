@@ -39,13 +39,20 @@ bool path_exists(const std::string& p) {
     std::vector<basalt::platform::DirFile> entries;
     return basalt::platform::file_size(p, sz) || basalt::platform::list_files(p, entries);
 }
+bool starts_with_tilde(const std::string& p) {
+    return p == "~" || (p.size() >= 2 && p[0] == '~' && (p[1] == '/' || p[1] == '\\'));
+}
 }  // namespace
 
 bool read_server_args(int argc, char** argv, ServerArgs& out) {
     bool have_model = false;
     const std::string tag = std::string("basalt ") + (argc >= 2 ? argv[1] : "serve");
-    // the working directory changes before the server starts: the paths it reads must not depend on it
+    // paths passed to the server are made absolute when they are not ~/ home references
     auto path_arg = [&](const char* flag, const std::string& path) {
+        if (starts_with_tilde(path)) {
+            out.args.insert(out.args.end(), {flag, path});
+            return;
+        }
         const bool model = std::strcmp(flag, "--model") == 0;
         std::string real;
         if (basalt::platform::absolute_path(path, real)) {
@@ -78,6 +85,13 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
         }
         if (const char* v = joined("--model")) { path_arg("--model", v); have_model = true; }
         else if (const char* v = joined("--config")) path_arg("--config", v);
+        else if (const char* v = joined("--python")) {
+            if (*v == '\0') {
+                basalt::log::error(tag.c_str(), "--python needs a value");
+                return false;
+            }
+            out.python = v;
+        }
         else if (a == "--python") out.python = value();
         else if (a == "--model") { path_arg("--model", value()); have_model = true; }
         else if (a == "--config") path_arg("--config", value());
@@ -100,15 +114,15 @@ int serve_subcommand(int argc, char** argv) {
     const std::string src_dir = basalt::platform::install_root();
     if (src_dir.empty()) { basalt::log::error("basalt serve", "cannot find the directory above this binary"); return 1; }
     if (sa.python.empty()) sa.python = basalt::platform::python_interpreter(src_dir);
-    if (basalt::platform::set_working_dir(src_dir) != 0) {
-        basalt::log::error("basalt serve", "cannot enter %s", src_dir.c_str());
-        return 1;
-    }
     // a request for the server's help needs nothing of the machine
     bool help = false;
     for (const std::string& a : sa.args) help = help || a == "--help" || a == "-h";
     if (!help && !run_checks("basalt serve", exe, src_dir, sa, /*quiet=*/true)) return 1;
-    std::vector<std::string> args = {sa.python, "-m", "serve.server", "--engine-bin", exe};
+    std::vector<std::string> args = {
+        sa.python, "-c",
+        "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)",
+        src_dir, "serve.server", "--engine-bin", exe,
+    };
     args.insert(args.end(), sa.args.begin(), sa.args.end());
     // Does not return when it works. Windows has no exec, so this process waits for the server and ends with the
     // server's exit code. Reaching the line below means the server never started, and errno says why.

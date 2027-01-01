@@ -15,7 +15,7 @@ The installers fetch `release.json`, verify archive SHA-256 hashes fail-closed, 
 **Windows (PowerShell 5.1+, published GA release):**
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; & $env:TEMP\elysium-install.ps1
+Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\elysium-install.ps1"
 ```
 
 **Linux (x64 & Arm64, published GA release):**
@@ -27,7 +27,7 @@ curl -fsSL --proto '=https' --tlsv1.2 https://github.com/NarwhaLIX/Project-Elysi
 > [!NOTE]
 > **Pre-release & repository visibility rule:** Prebuilt 1-line installs require a **published** release on a **public** repository. GitHub's `/releases/latest/download/` does not resolve to pre-releases — to install a published pre-release (for example `v0.11.0-rc1`), pass **both** the tagged download URL and the explicit tag flag:
 >
-> - **Windows PowerShell:** `Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/download/v0.11.0-rc1/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; & $env:TEMP\elysium-install.ps1 -Tag v0.11.0-rc1`
+> - **Windows PowerShell:** `Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/download/v0.11.0-rc1/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\elysium-install.ps1" -Tag v0.11.0-rc1`
 > - **Linux Bash:** `curl -fsSL --proto '=https' --tlsv1.2 https://github.com/NarwhaLIX/Project-Elysium/releases/download/v0.11.0-rc1/install.sh -o /tmp/elysium-install.sh && bash /tmp/elysium-install.sh --tag v0.11.0-rc1`
 
 ### 2. Or unpack a release archive manually (`START-HERE.bat` / `start-here.sh`)
@@ -92,7 +92,7 @@ Resolve any failed check before loading a model (for source builds on Windows, e
 Project Elysium accepts two model sources depending on the architecture (see [Adapters & Model Support Matrix](elysium/adapters-and-models.md)):
 
 1. **Direct Hugging Face `.safetensors` directory (zero conversion, text-only)** — supported across **`7` architectures**: `qwen35`, `qwen35moe`, `museglimmer`, `inkling2`, `gemma4`, `deepseek41`, and `qwen4exp` (pre-quantized checkpoints; see `serve/models/hf_layouts.py` and [Adapters & Model Support Matrix](elysium/adapters-and-models.md) for per-family format checks).
-2. **Local `.basalt` pack** — all **`11` registered architecture IDs** (required for `--vision` and the `4` `.basalt`-only families `ernie55`, `glm5next`, `hy4flash`, `mistral5`; build locally with `tools/convert/convert.py` — see [`.basalt` Model File](model-file.md)).
+2. **Local `.basalt` pack** — all **`11` registered architecture IDs** (required for the `4` `.basalt`-only families `ernie55`, `glm5next`, `hy4flash`, `mistral5`; build locally with `tools/convert/convert.py` — see [`.basalt` Model File](model-file.md)).
 
 You can launch in three ways:
 

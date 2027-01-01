@@ -140,7 +140,7 @@ $parent = Split-Path -Parent $fullInstall
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 $tmp = Join-Path $parent ('.elysium-install-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tmp) | Out-Null
-$preserveTmp = $false; $movedOld = $false; $installSucceeded = $false
+$preserveTmp = $false; $movedOld = $false; $movedModels = $false; $installSucceeded = $false
 $backup = Join-Path $tmp 'prev'
 try {
     $zipPath = Join-Path $tmp $assetName
@@ -171,7 +171,12 @@ try {
         if (-not $prevItem.PSIsContainer -or ($prevItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Refusing to replace non-directory or reparse point at $fullInstall."
         }
-        foreach ($cfg in @('basalt_config.json', 'basalt_config.prev.json')) {
+        $cfgNames = [System.Collections.Generic.List[string]]::new()
+        foreach ($n in @('basalt_config.json', 'basalt_config.prev.json')) { $cfgNames.Add($n) }
+        foreach ($tf in @(Get-ChildItem -LiteralPath $fullInstall -Filter 'basalt_config.totals*.json' -Force -ErrorAction SilentlyContinue)) {
+            if ($null -ne $tf -and -not $cfgNames.Contains($tf.Name)) { $cfgNames.Add($tf.Name) }
+        }
+        foreach ($cfg in $cfgNames) {
             $srcCfg = Join-Path $fullInstall $cfg
             $cfgItem = Get-Item -LiteralPath $srcCfg -Force -ErrorAction SilentlyContinue
             if ($null -ne $cfgItem -and -not $cfgItem.PSIsContainer -and -not ($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -217,27 +222,53 @@ try {
         if ($null -ne $prevUvEnv) { $env:UV_PROJECT_ENVIRONMENT = $prevUvEnv }
         if ($null -ne $prevVenv) { $env:VIRTUAL_ENV = $prevVenv }
     }
+    if ($movedOld) {
+        $prevModels = Join-Path $backup 'models'
+        $newModels = Join-Path $fullInstall 'models'
+        $pmItem = Get-Item -LiteralPath $prevModels -Force -ErrorAction SilentlyContinue
+        if ($null -ne $pmItem -and $pmItem.PSIsContainer -and -not ($pmItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-Path -LiteralPath $newModels)) {
+            $movedModels = $true
+            [IO.Directory]::Move($prevModels, $newModels)
+        }
+    }
     $installSucceeded = $true
 } finally {
     if ($movedOld -and -not $installSucceeded) {
-        if (Test-Path -LiteralPath $fullInstall) {
-            $failedDir = Join-Path $tmp 'failed'
-            for ($i = 0; $i -lt 3; $i++) {
-                try { [IO.Directory]::Move($fullInstall, $failedDir); break } catch { Start-Sleep -Milliseconds 250 }
+        $modelsOk = $true
+        if ($movedModels) {
+            $newModels = Join-Path $fullInstall 'models'
+            $prevModels = Join-Path $backup 'models'
+            if ((Test-Path -LiteralPath $newModels) -and -not (Test-Path -LiteralPath $prevModels)) {
+                $modelsOk = $false
+                for ($i = 0; $i -lt 3; $i++) {
+                    try { [IO.Directory]::Move($newModels, $prevModels); $modelsOk = $true; break } catch { Start-Sleep -Milliseconds 250 }
+                }
+                if (-not $modelsOk) {
+                    $preserveTmp = $true
+                    Write-Warning "Rollback could not restore models\ from $newModels; preserving $fullInstall and $backup"
+                }
             }
+        }
+        if ($modelsOk) {
             if (Test-Path -LiteralPath $fullInstall) {
-                Remove-Item -LiteralPath $fullInstall -Recurse -Force -ErrorAction SilentlyContinue
+                $failedDir = Join-Path $tmp 'failed'
+                for ($i = 0; $i -lt 3; $i++) {
+                    try { [IO.Directory]::Move($fullInstall, $failedDir); break } catch { Start-Sleep -Milliseconds 250 }
+                }
+                if (Test-Path -LiteralPath $fullInstall) {
+                    Remove-Item -LiteralPath $fullInstall -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
-        }
-        $restored = $false
-        if (Test-Path -LiteralPath $backup) {
-            for ($i = 0; $i -lt 3; $i++) {
-                try { [IO.Directory]::Move($backup, $fullInstall); $restored = $true; break } catch { Start-Sleep -Milliseconds 250 }
+            $restored = $false
+            if (Test-Path -LiteralPath $backup) {
+                for ($i = 0; $i -lt 3; $i++) {
+                    try { [IO.Directory]::Move($backup, $fullInstall); $restored = $true; break } catch { Start-Sleep -Milliseconds 250 }
+                }
             }
-        }
-        if (-not $restored) {
-            $preserveTmp = $true
-            Write-Warning "Rollback failed; previous installation preserved at $backup"
+            if (-not $restored) {
+                $preserveTmp = $true
+                Write-Warning "Rollback failed; previous installation preserved at $backup"
+            }
         }
     }
     if (-not $preserveTmp) {

@@ -428,6 +428,37 @@ class JsonReport(Settings):
         self.assertEqual(code, 0)
         self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
 
+    def test_help_gpu_plan_joined_models_dir_and_tilde_expansion(self):
+        # M2: doctor.main --help exits 0 cleanly; python_checks ignores SystemExit(0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(doctor.main(["--help"]), 0)
+        self.assertIn("usage:", out.getvalue())
+        with mock.patch.object(doctor, "environment_problems", return_value=[]), \
+             mock.patch.object(doctor, "settings_checks", side_effect=SystemExit(0)):
+            checks, _ = doctor.python_checks(["--help"], None)
+        self.assertTrue(all(c["status"] != "fail" for c in checks))
+
+        # M5: --gpu-plan skips port & web-port checks even when both ports are busy
+        with socket.socket() as s1, socket.socket() as s2:
+            s1.bind(("127.0.0.1", 0)); s1.listen(); p1 = s1.getsockname()[1]
+            s2.bind(("127.0.0.1", 0)); s2.listen(); p2 = s2.getsockname()[1]
+            checks = doctor.settings_checks(["--model", str(self.model), "--engine-bin", str(self.engine),
+                                             "--port", str(p1), "--web-port", str(p2), "--gpu-plan"])
+        self.assertTrue(all(ok for _, ok, _ in checks), checks)
+        self.assertFalse(any(cid in ("port", "web_port") for cid, _, _ in checks), checks)
+
+        # M6: --models-dir=DIR and ~/ expansion across --model, --config, and --models-dir
+        cfg = self.here / "tilde_cfg.json"
+        cfg.write_text(json.dumps({"version": 2, "models": [{"model": self.model.name}], "server": {"port": free_port()}}))
+        fake_home = str(self.here)
+        with mock.patch.dict(os.environ, {"HOME": fake_home, "USERPROFILE": fake_home}, clear=False):
+            code, doc, _ = self.report(f"--models-dir=~/sub_models", "--model", f"~/{self.model.name}", "--port", str(free_port()))
+            self.assertEqual(code, 0, doc)
+            self.assertEqual(Path(doc["disk"]["path"]), Path(self.here / "sub_models"))
+            checks_cfg = doctor.settings_checks(["--config", f"~/{cfg.name}", "--engine-bin", str(self.engine)])
+            self.assertTrue(all(ok for _, ok, _ in checks_cfg), checks_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

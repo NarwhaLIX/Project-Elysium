@@ -121,7 +121,7 @@ def is_ip(name: str) -> bool:
 
 def url_host(host: str) -> str:
     """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
-    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    here = "::1" if host == "::" else ("127.0.0.1" if host in ("0.0.0.0", "") else host)
     if ":" in here and not (here.startswith("[") and here.endswith("]")):
         return f"[{here}]"
     return here

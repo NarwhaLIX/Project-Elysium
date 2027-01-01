@@ -627,6 +627,46 @@ class IdleAndDynamicLoaderTests(unittest.TestCase):
         self.assertEqual(router.models()[0]["status"]["value"], "loaded")
         self.assertNotIn(id(svc), router.errors)
 
+    def test_w8_dash_prefixed_model_name_and_e1_monotonic_error_seq(self):
+        # W8: '-' prefixed model short_name does not trigger argparse SystemExit
+        ap = config.build_parser()
+        a, *_ = config.parse_settings(ap, ["--engine-bin", "bin/basalt"])
+        reg = Registry([])
+        reg.finish()
+        router = Router([], shared=Shared(None), registry=reg)
+        dash_item = discovery.DiscoveredModel(
+            id="f" * 16, name="-weird-model", short_name="-weird-model", path=str(self.m1),
+            format="basalt", arch="qwen35", size_gib=1.0, status="ready", reason="", fit="fits",
+        )
+        loader = router_ux.make_dynamic_loader(ap, a, "bin/basalt", None, router, lambda s, m: (lambda: None))
+        with mock.patch.object(router_ux, "engine_flags_of", return_value={"--model"}), \
+             mock.patch.object(server, "plan_of", return_value={"devices": "0", "cards": [{"smi": 0}]}), \
+             mock.patch.object(server, "check_model", side_effect=lambda m, *_: {"model_name": m.alias, "args": ["--model", m.model], "items": [], "start_lines": []}), \
+             mock.patch.object(server, "build_model", side_effect=lambda m, *_: _make_dynamic_svc(m.alias, m.model)):
+            svc = loader(dash_item)
+        self.assertEqual(svc.model, "-weird-model")
+
+        # E1: identical repeated failure bumps monotonic error_seq outside row["status"]
+        svc_f = _make_dynamic_svc("Flaky", str(self.m1), delay_load=0.0)
+        svc_f.load = lambda: (_ for _ in ()).throw(RuntimeError("same OOM"))
+        r2 = Router([svc_f], max_loaded=1)
+        r2.active.clear()
+        self.addCleanup(r2.stop)
+        r2.preload(svc_f)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and r2.models()[0]["status"]["value"] != "failed":
+            time.sleep(0.01)
+        row1 = r2.models()[0]
+        self.assertEqual(row1["status"], {"value": "failed", "error": "same OOM", "retryable": True})
+        seq1 = row1["error_seq"]
+        r2.preload(svc_f)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and r2.models()[0].get("error_seq", 0) <= seq1:
+            time.sleep(0.01)
+        row2 = r2.models()[0]
+        self.assertEqual(row2["status"], {"value": "failed", "error": "same OOM", "retryable": True})
+        self.assertGreater(row2["error_seq"], seq1)
+
 
 if __name__ == "__main__":
     unittest.main()

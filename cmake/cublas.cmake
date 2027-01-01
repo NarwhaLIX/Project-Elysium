@@ -21,4 +21,7 @@ if(BASALT_CUDA_RUNPATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # INTERFACE: every program that links cublas_library holds the dlopen call, so the path goes on the program;
   # --enable-new-dtags makes it a RUNPATH (searched after LD_LIBRARY_PATH), not an RPATH
   target_link_options(cublas_library INTERFACE "LINKER:--enable-new-dtags,-rpath,${CUDAToolkit_LIBRARY_DIR}")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Release builds (BASALT_CUDA_RUNPATH=OFF): search the executable's own bin/ folder for bundled cuBLAS
+  target_link_options(cublas_library INTERFACE "LINKER:--enable-new-dtags,-rpath,$ORIGIN")
 endif()

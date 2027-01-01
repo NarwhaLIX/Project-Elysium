@@ -1,6 +1,7 @@
 """The raw routes: text completions, KoboldAI generate, tokenize, detokenize, templates and token counts."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import time
 import uuid
@@ -144,15 +145,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as events:
+                for kind, x in events:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -161,11 +163,12 @@ class RawRoutes:
 
         if not stream:
             text, tail = [], None
-            for piece, done in pieces():
-                if piece:
-                    text.append(piece)
-                elif done is not None:
-                    tail = done
+            with closing(pieces()) as gen:
+                for piece, done in gen:
+                    if piece:
+                        text.append(piece)
+                    elif done is not None:
+                        tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
             body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
@@ -176,11 +179,16 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
-        stream_gen = primed(pieces(), prompt_text)
-        self._sse()
+        gen = pieces()
+        try:
+            stream_gen = primed(gen, prompt_text)
+        except BaseException:
+            gen.close()
+            raise
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -198,7 +206,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                gen.close()
 
     def _kobold_generate(self, req):
         """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
@@ -245,24 +257,28 @@ class RawRoutes:
 
         def collect():
             text, done = [], None
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                elif kind == "done":
-                    done = x
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                          session=self._session_id(req), live=self.live,
+                                          pin_session=self._pin_session())) as events:
+                for kind, x in events:
+                    if kind == "piece":
+                        text.append(x)
+                    elif kind == "done":
+                        done = x
             return "".join(text), done
 
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-        stream_gen = primed(
-            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
-            prompt_text,
-        )
-        self._sse()
+        raw = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                               session=self._session_id(req), live=self.live, pin_session=self._pin_session())
         try:
+            stream_gen = primed(raw, prompt_text)
+        except BaseException:
+            raw.close()
+            raise
+        try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -276,7 +292,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless

@@ -169,6 +169,45 @@ def tokens_known(prompt) -> bool:
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
+class _Primed:
+    """Replay items held while priming `events`, closing `events` even if iteration never starts."""
+
+    def __init__(self, events, held: list, later: BaseException | None):
+        self._events = events
+        self._held = held
+        self._idx = 0
+        self._later = later
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        if self._idx < len(self._held):
+            item = self._held[self._idx]
+            self._idx += 1
+            return item
+        if self._later is not None:
+            err, self._later = self._later, None
+            self.close()
+            raise err
+        try:
+            return next(self._events)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._events, "close", None)
+        if close is not None:
+            close()
+
+
 def primed(events, prompt):
     """`events` (a generator) advanced until the engine has counted a text prompt, so an error the count finds (a prompt
     over the context) is raised before a stream's headers go out, as it was when the server counted the tokens. The
@@ -182,17 +221,10 @@ def primed(events, prompt):
     except StopIteration:
         pass
     except ValueError:
-        events.close()
+        close = getattr(events, "close", None)
+        if close is not None:
+            close()
         raise
     except BaseException as e:      # a dead engine and the like reach the stream as they always did
         later = e
-
-    def replay():
-        try:
-            yield from held
-            if later is not None:
-                raise later
-            yield from events
-        finally:
-            events.close()
-    return replay()
+    return _Primed(events, held, later)

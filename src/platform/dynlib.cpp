@@ -130,7 +130,14 @@ DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) 
     if (!prefer_dir.empty() && prefer_dir[0] == '/') {
         const std::string full = prefer_dir + (prefer_dir.back() == '/' ? "" : "/") + file;
         lib.h_ = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (lib.h_ != nullptr) return lib;
+        if (lib.h_ != nullptr) { t_open_error.clear(); return lib; }
+    }
+    const std::string self = module_path();
+    const size_t cut = self.find_last_of('/');
+    if (cut != std::string::npos && !self.empty() && self[0] == '/') {
+        const std::string full = self.substr(0, cut + 1) + file;
+        lib.h_ = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (lib.h_ != nullptr) { t_open_error.clear(); return lib; }
     }
     lib.h_ = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
     const char* why = lib.h_ == nullptr ? dlerror() : nullptr;

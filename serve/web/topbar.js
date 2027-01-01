@@ -108,19 +108,46 @@ const BTBar = (function () {
   }
   function loadDiscovered(id) {
     if (pending || typeof fetch !== "function") return;
-    const path = "api/models/load-discovered", p = pending = { path, id, ok: false };
+    const path = "api/models/load-discovered", p = pending = { path, id, model: null, ok: false };
     render();
     fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
                   body: JSON.stringify({ id }) })
       .then(async r => {
-        if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
+        const j = await r.json().catch(() => null);
+        if (!r.ok) throw new Error((j && j.error && j.error.message) || `HTTP ${r.status}`);
+        p.model = j && typeof j.model === "string" ? j.model : null;
         p.ok = true; discFetched = false;
+        if (M) settle(M.models || []);
+        render();
       })
       .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
   }
 
+  function rowFor(mdl) {
+    return (M && Array.isArray(M.models) && mdl) ? M.models.find(m => m.id === mdl) || null : null;
+  }
+  function hasRowPrec(row) {
+    return !!(row && (typeof row.precision_supported === "boolean" || typeof row.purity === "string" || typeof row.lossy === "string"));
+  }
+  function modelPuritySummary(row) {
+    if (!hasRowPrec(row)) return currentPuritySummary();
+    const raw = typeof row.lossy === "string" ? row.lossy.trim() : "";
+    const clean = /^(none|0|false|off)$/i.test(raw);
+    const flags = raw ? raw.split(/[,;\s]+/).map(s => s.trim()).filter(s => s && !/^(none|0|false|off)$/i.test(s)) : [];
+    let tier = typeof row.purity === "string" && row.purity.trim() ? row.purity.trim().toLowerCase() : (flags.length ? "lossy" : clean ? "certified" : "unverified");
+    if (M && M.swap && (M.swap.to === row.id || (!M.swap.to && M.swap.from === row.id)) && tier !== "lossy") tier = "loading";
+    return { purity: tier, lossless_certified: clean && flags.length === 0 && tier === "certified", active_lossy_flags: flags };
+  }
+
   function precisionInfo(ps, mdlArg) {
-    const eng = (M && M.engine) || {}, mdl = mdlArg || model();
+    const eng = (M && M.engine) || {}, mdl = mdlArg || model(), row = rowFor(mdl);
+    if (hasRowPrec(row)) {
+      const rps = modelPuritySummary(row);
+      const raw = typeof row.lossy === "string" ? row.lossy.trim() : "";
+      const rowKnown = raw !== "" && rps.purity !== "loading" && rps.purity !== "starting" && rps.purity !== "unverified";
+      const isFast = rps.active_lossy_flags.includes("--lossy-fp4-prefill");
+      return { isFast, knownFast: rowKnown ? isFast : null };
+    }
     const engKnown = typeof eng.lossy === "string" && eng.lossy.trim() !== "" && (!mdl || !eng.model || mdl === eng.model);
     const engFast = engKnown ? eng.lossy.trim().split(/[,;\s]+/).includes("--lossy-fp4-prefill") : null;
     const psKnown = !!(ps && Array.isArray(ps.active_lossy_flags) && ps.purity !== "loading" && ps.purity !== "starting" && ps.purity !== "unverified");
@@ -180,7 +207,14 @@ const BTBar = (function () {
   // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
   function settle(models) {
     if (!pending) return;
-    if (pending.path === "api/models/load-discovered") { if (pending.ok && models.length > 0) pending = null; return; }
+    if (pending.path === "api/models/load-discovered") {
+      if (!pending.ok) return;
+      if (pending.model) {
+        const m = models.find(x => x.id === pending.model), v = m ? m.status?.value : null;
+        if (v === "loading" || v === "loaded" || v === "failed") pending = null;
+      } else if (models.length > 0) pending = null;
+      return;
+    }
     const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
     const took = pending.path === "v1/unload" ? v !== "loaded" : pending.path === "sleep" ? v === "loaded" && !!m.asleep
       : pending.path === "wake" ? v === "loaded" && !m.asleep : v === "loading" || (v === "loaded" && !m.asleep);
@@ -337,10 +371,13 @@ const BTBar = (function () {
     return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
-  function purityPop(v, ps) {
-    const eng = (M && M.engine) || {}, mdl = model(), supported = !!eng.precision_supported, diag = !!eng.diag_w4a16_prefill;
-    const flags = ps.active_lossy_flags || [], { isFast, knownFast } = precisionInfo(ps);
-    const reqBusy = v.busy || (mdl && rowBusy({ id: mdl }, v.live || {})) || !!precPending;
+  function purityPop(v, aggPs) {
+    const eng = (M && M.engine) || {}, mdl = model(), row = rowFor(mdl);
+    const ps = hasRowPrec(row) ? modelPuritySummary(row) : aggPs;
+    const supported = typeof row?.precision_supported === "boolean" ? row.precision_supported : !!eng.precision_supported;
+    const diag = typeof row?.diag_w4a16_prefill === "boolean" ? row.diag_w4a16_prefill : !!eng.diag_w4a16_prefill;
+    const flags = ps.active_lossy_flags || [], { isFast, knownFast } = precisionInfo(ps, mdl);
+    const reqBusy = v.busy || (mdl && rowBusy(row || { id: mdl }, v.live || {})) || !!precPending;
     const dis = !mdl || !supported || diag || reqBusy || ps.purity === "lossy-kv";
     const why = !mdl ? t("chat.noModel") : diag ? t("quick.precDiagBlocked") : !supported ? t("quick.precUnsupported")
       : reqBusy ? t("models.requestRunningOrQueued") : ps.purity === "lossy-kv" ? t("purity.lossyKvTip")
@@ -357,7 +394,9 @@ const BTBar = (function () {
     if (v.off || v.none || !M) return "";
     const ps = currentPuritySummary();
     if (!ps) return "";
-    const eng = (M && M.engine) || {}, mdl = model(), supported = !!eng.precision_supported, diag = !!eng.diag_w4a16_prefill;
+    const eng = (M && M.engine) || {}, mdl = model(), row = rowFor(mdl);
+    const supported = typeof row?.precision_supported === "boolean" ? row.precision_supported : !!eng.precision_supported;
+    const diag = typeof row?.diag_w4a16_prefill === "boolean" ? row.diag_w4a16_prefill : !!eng.diag_w4a16_prefill;
     const flags = ps.active_lossy_flags || [], tier = ps.purity;
     let cls = "purity-badge warn", label = "UNVERIFIED PURITY", tip = t("purity.unverifiedTip");
     if (flags.length) {
@@ -374,9 +413,9 @@ const BTBar = (function () {
       cls = "purity-badge neutral"; label = t("ui.loading"); tip = t("ui.loading");
     }
     const fp4Only = flags.length === 1 && flags[0] === "--lossy-fp4-prefill";
-    const { isFast, knownFast } = precisionInfo(ps);
-    const canSlide = supported && !diag && !!mdl && knownFast !== null && ((flags.length === 0 && tier === "certified") || fp4Only);
-    const reqBusy = v.busy || (mdl && rowBusy({ id: mdl }, v.live || {})) || !!precPending;
+    const { isFast, knownFast } = precisionInfo(ps, mdl);
+    const canSlide = supported && !diag && !!mdl && knownFast !== null && isFast === fp4Only && ((flags.length === 0 && tier === "certified") || fp4Only);
+    const reqBusy = v.busy || (mdl && rowBusy(row || { id: mdl }, v.live || {})) || !!precPending;
     const shortLbl = fp4Only ? (label.split(" · ")[1] || label)
       : (!flags.length && tier === "certified") ? label.split(" · ")[0]
       : (!flags.length && tier === "unverified-upstream") ? (label.split(" · ")[1] || label)
@@ -434,7 +473,8 @@ const BTBar = (function () {
         const pBtn = `<button type="button" class="ib${r.power.on ? " on" : ""}" data-cm-act="${r.power.act}" data-id="${esc(m.id)}"${r.power.off ? ' aria-disabled="true"' : ""} title="${esc(r.power.title)}" aria-label="${esc(r.power.title)}">${ICO.power}</button>`;
         const sBtn = `<button type="button" class="ib${r.sleep.on ? " on" : ""}" data-cm-act="${r.sleep.act}" data-id="${esc(m.id)}"${r.sleep.off ? ' aria-disabled="true"' : ""} title="${esc(r.sleep.title)}" aria-label="${esc(r.sleep.title)}">${ICO.sleep}</button>`;
         const rowAttr = canLoad ? `role="menuitem" data-cm-act="rload" data-id="${esc(m.id)}"` : `role="menuitemradio" aria-checked="${picked}" data-cm-pick="${esc(m.id)}"${!loaded ? " disabled" : ""}`;
-        return `<div class="mi md${picked ? " on" : ""}" role="group"><button type="button" class="tx" ${rowAttr} title="${esc(m.id)}">`
+        const rowTitle = m.status?.error ? `${m.id}\n${m.status.error}` : m.id;
+        return `<div class="mi md${picked ? " on" : ""}" role="group"><button type="button" class="tx" ${rowAttr} title="${esc(rowTitle)}">`
           + `<span class="nm"><span>${esc(shortModel(m.id))}</span>${picked ? ICO.check : ""}</span>${meta ? `<small>${esc(meta)}</small>` : ""}</button>${pBtn}${sBtn}</div>`;
       }).join("");
       const readyDisc = discovered.filter(d => d.status === "ready" && !d.configured && !cfgIds.has(d.short_name) && !cfgIds.has(d.name));
@@ -458,13 +498,15 @@ const BTBar = (function () {
       if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
     }
   }
-  function precisionState() {
+  function precisionState(mdlArg) {
     if (!M) return null;
-    const v = view(), ps = currentPuritySummary();
+    const v = view(), mdl = mdlArg || model(), row = rowFor(mdl);
+    const ps = hasRowPrec(row) ? modelPuritySummary(row) : currentPuritySummary();
     if (v.off || v.none || !ps) return null;
-    const eng = M.engine || {}, mdl = model(), { isFast, knownFast } = precisionInfo(ps);
-    const supported = !!eng.precision_supported, diag = !!eng.diag_w4a16_prefill;
-    const reqBusy = v.busy || (mdl && rowBusy({ id: mdl }, v.live || {})) || !!precPending;
+    const eng = M.engine || {}, { isFast, knownFast } = precisionInfo(ps, mdl);
+    const supported = typeof row?.precision_supported === "boolean" ? row.precision_supported : !!eng.precision_supported;
+    const diag = typeof row?.diag_w4a16_prefill === "boolean" ? row.diag_w4a16_prefill : !!eng.diag_w4a16_prefill;
+    const reqBusy = v.busy || (mdl && rowBusy(row || { id: mdl }, v.live || {})) || !!precPending;
     return { ps, mdl, isFast, knownFast, supported, diag, reqBusy, pending: precPending, err: precErr };
   }
   function render() {
@@ -571,8 +613,8 @@ const BTBar = (function () {
     const asleep = ms.find(x => x.status?.value === "loaded" && x.parked_mib == null);
     if (asleep) return asleep.id;
     const em = (M.engine || {}).model || "";
-    if (em && ms.some(x => x.id === em && x.status?.value === "failed")) return "";
-    return em;
+    if (!em) return "";
+    return (ms.length === 0 || (ms.length === 1 && ms[0].id === em && ms[0].status?.value === "unloaded")) ? em : "";
   }
   return { init, update, setPage, rig, follow, control, model, setPrecision, clearPrecErr: () => { precErr = ""; }, precisionState, chatModelHtml, chatModelOpen: () => fetchDiscovered(false), chatModelAct, snapshot: () => M, copy: copyText, refresh: () => render(), settle, rowView, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
 })();

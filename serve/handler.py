@@ -618,7 +618,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return self._precision(req)
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
-                if path.startswith("/api/config/"):
+                if path in ("/api/config/read", "/api/config/check", "/api/config/merge", "/api/config/save"):
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
@@ -714,13 +714,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path == "/api/totals-reset":
                     shown = router.shown()
                     from serve.totals import totals_reset_file
-                    with shown.status_lock:
-                        prev = totals_reset_file(shown.totals_path) if shown.totals_path else None
-                        shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
-                        shown.requests_done = 0
-                        shown.totals_since = time.time()
-                        if shown.totals_path:
-                            shown._save_totals()
+                    try:
+                        with shown.status_lock:
+                            prev = totals_reset_file(shown.totals_path) if shown.totals_path else None
+                            shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                            shown.requests_done = 0
+                            shown.totals_since = time.time()
+                            if shown.totals_path:
+                                shown._save_totals()
+                    except OSError as e:
+                        return self._json(500, {"error": {"message": f"could not reset totals file: {e}"}})
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return
                 if path == "/v1/answer_now":

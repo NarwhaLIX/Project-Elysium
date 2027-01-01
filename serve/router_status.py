@@ -5,7 +5,7 @@ import time
 
 from serve.flag_table import load as load_flag_table
 from serve.models import normalize_arch
-from serve.purity import aggregate_purity
+from serve.purity import _PURITY_SEVERITY, aggregate_purity, purity_fields
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
@@ -15,6 +15,42 @@ LOSSY_FP4_ARCHS = frozenset(load_flag_table()["engine"]["lossy-fp4-prefill"]["fl
 
 class RouterStatus:
     """Router's reports: slot rows, metrics and the Prometheus snapshot; Router supplies the queue, pools and services."""
+
+    def _row_precision(self, svc) -> dict:
+        """Per-model precision & purity fields attached to each Router._row() entry."""
+        replicas = tuple(self.replicas_for(svc)) or (svc,)
+        arch = normalize_arch(getattr(svc, "arch", None))
+        diag_w4a16 = any(
+            isinstance(getattr(getattr(r, "engine", None), "spawn", None), tuple)
+            and len(r.engine.spawn) >= 2
+            and "--diag-w4a16-prefill" in r.engine.spawn[1]
+            for r in replicas
+        )
+        results = [purity_fields(r) for r in replicas]
+        flags = sorted({f for res in results for f in res["active_lossy_flags"]})
+        worst = max((res["purity"] for res in results), key=lambda p: _PURITY_SEVERITY.get(p, 3))
+        if flags:
+            lossy = ",".join(flags)
+        elif all(
+            (bool(r.loaded()) if callable(getattr(r, "loaded", None)) else bool(getattr(r, "loaded", False)))
+            and not bool(getattr(r, "loading", False))
+            and res["purity"] not in ("unverified", "loading")
+            for r, res in zip(replicas, results)
+        ):
+            lossy = "none"
+        else:
+            lossy = ""
+        out = {
+            "precision_supported": bool(arch in LOSSY_FP4_ARCHS and not diag_w4a16),
+            "diag_w4a16_prefill": diag_w4a16,
+            "lossy": lossy,
+            "purity": worst,
+        }
+        errs = getattr(self, "errors", None)
+        seqs = getattr(self, "_error_seqs", None)
+        if isinstance(errs, dict) and isinstance(seqs, dict) and id(svc) in errs and id(svc) in seqs:
+            out["error_seq"] = seqs[id(svc)]
+        return out
 
     def _slot_offsets(self, svc):
         offsets = {}

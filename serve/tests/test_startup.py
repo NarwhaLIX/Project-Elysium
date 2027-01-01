@@ -439,6 +439,19 @@ class ListFlags(unittest.TestCase):
         self.assertIn("--gpu-plan", known)
         self.assertNotIn("--python", known)
 
+    def test_m4_first_healthy_slot_selected_when_models_0_fails(self):
+        # M4: when models[0] fails check_model, models[1] is selected for preload & boot_error monitoring
+        reg = Registry([("bad", "bad.basalt"), ("good", "good.basalt")])
+        reg.failed(0, "bad pack")
+        good_svc = Service(MockEngine(ByteTokenizer(), ["ok"]), ByteTokenizer(), ChatTemplate.from_file(TEMPLATE), model_name="good")
+        reg.ready(1, good_svc)
+        reg.finish()
+        first = next((s.svc for s in reg.slots_snapshot() if s.svc is not None), None)
+        self.assertIs(first, good_svc)
+        src = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("registry.slots[0].svc", src)
+        self.assertNotIn("slots[0].svc", src)
+
 
 if __name__ == "__main__":
     unittest.main()

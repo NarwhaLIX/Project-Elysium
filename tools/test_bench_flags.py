@@ -306,6 +306,15 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("--kld-base", r.stderr)
 
+    def test_joined_model_flag_form(self):
+        r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model=m.basalt", "--fixtures", str(self.fixtures),
+                            "--print-command"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmd = r.stdout.split()
+        self.assertEqual(Path(cmd[cmd.index("--model") + 1]).name, "m.basalt")
+        r_empty = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model="], capture_output=True, text=True)
+        self.assertEqual(r_empty.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

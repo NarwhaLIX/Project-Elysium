@@ -62,6 +62,43 @@ class RecoveryHttp(Server):
         self.assertEqual(status, 200, response)
         self.assertIn(response["status"], ("completed", "incomplete"))
 
+    def test_header_disconnect_releases_primed_inference_across_chat_and_raw_routes(self):
+        # W1: _openai, _anthropic, _completions, and _kobold_generate all close primed streams on _sse() BrokenPipeError
+        cases = [
+            ("/v1/chat/completions", "run", {"model": "basalt", "stream": True, "max_tokens": 8,
+                                             "messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/messages", "run", {"model": "basalt", "stream": True, "max_tokens": 8,
+                                     "messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/completions", "run_raw", {"model": "basalt", "stream": True, "max_tokens": 8, "prompt": "hi"}),
+            ("/api/extra/generate/stream", "run_raw", {"prompt": "hi", "max_length": 8}),
+        ]
+        for route, method_name, payload in cases:
+            with self.subTest(route=route):
+                self.svc.engine = TextEngine(self.tok, "ok", max_context=4096)
+                orig = getattr(self.svc, method_name)
+                retained = []
+
+                def retain(*args, _orig=orig, _ret=retained, **kwargs):
+                    it = _orig(*args, **kwargs)
+                    _ret.append(it)
+                    return it
+
+                with patch.object(self.svc, method_name, side_effect=retain), \
+                     patch.object(self.httpd.RequestHandlerClass, "end_headers", side_effect=BrokenPipeError), \
+                     patch.object(self.httpd, "handle_error") as err_fn:
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                    try:
+                        conn.request("POST", route, json.dumps(payload), {"Content-Type": "application/json"})
+                        with self.assertRaises(http.client.RemoteDisconnected):
+                            conn.getresponse()
+                    finally:
+                        conn.close()
+                self.assertEqual(len(retained), 1)
+                self.addCleanup(retained[0].close)
+                err_fn.assert_not_called()
+                self.assertTrue(self.svc.fifo.acquire(blocking=False), f"{route} leaked svc.fifo lock!")
+                self.svc.fifo.release()
+
 
 if __name__ == "__main__":
     unittest.main()

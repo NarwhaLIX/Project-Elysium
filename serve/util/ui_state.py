@@ -24,8 +24,12 @@ class UIState:
     def _key(self):
         router = self.router
         with router.cv:
+            errs = getattr(router, "errors", None)
             key = [id(router.current), tuple((id(t), t.state) for t in router.queue),
-                   None if not router.swap else (id(router.swap["svc"]), router.swap["phase"])]
+                   None if not router.swap else (id(router.swap["svc"]), router.swap["phase"]),
+                   tuple(sorted(errs.items())) if isinstance(errs, dict) else (),
+                   bool(getattr(router, "paused", False)),
+                   getattr(router, "error_seq", 0)]
             svcs = list(router.services)
         if router.registry is not None:                  # the start-up checks' progress is part of the picture
             with router.registry.cv:

@@ -525,7 +525,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
   const failedModels = () => (BTBar.snapshot()?.models || []).filter(m => m.status?.value === "failed" && m.status.error);
-  const failSig = () => failedModels().map(m => `${m.id}:${m.status.error}`).join("|");
+  const failSig = () => failedModels().map(m => `${m.id}:${m.status.error}:${m.error_seq ?? ""}`).join("|");
   function clearDiscLoad() { clearTimeout(discLoadTimer); discLoadTimer = 0; discLoadingId = ""; discLoadingOk = false; discSawLoad = false; discPreFailSig = ""; }
   function armDiscTimer(id) {
     clearTimeout(discLoadTimer);
@@ -533,7 +533,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (discLoadingId !== id) return;
       if (serverLoading()) { armDiscTimer(id); return; }
       clearDiscLoad(); lastEmptySig = ""; renderLoad(); if (!S.msgs.length) draw(false);
-    }, 15000);
+    }, discPreFailSig ? 2000 : 15000);
   }
   function settleDiscLoad() {
     if (!discLoadingId) return;
@@ -725,7 +725,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function renderPrec() {
     const host = root && root.querySelector(".prec-dd");
     if (!host) return;
-    const st = typeof BTBar !== "undefined" && BTBar && BTBar.precisionState ? BTBar.precisionState() : null;
+    const st = typeof BTBar !== "undefined" && BTBar && BTBar.precisionState ? BTBar.precisionState(target()) : null;
     if (!st) { precOpen = false; lastPrecErr = ""; if (host._h !== "") { host.innerHTML = ""; host._h = ""; } return; }
     const { ps, mdl, isFast, knownFast, supported, diag, reqBusy, pending, err } = st;
     if (err && err !== lastPrecErr && (docked || S.open)) precOpen = true;
@@ -746,8 +746,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const menu = !precOpen ? "" : `<div class="pp prec-pop" role="menu" aria-label="${chatEsc(t("quick.precision"))}">`
       + `<button type="button" class="mi${cleanOn ? " on" : ""}" role="menuitemradio" aria-checked="${cleanOn}" data-cprec="lossless"${dis ? " disabled" : ""}>`
       + `<i class="pd ok" aria-hidden="true"></i><span class="tx"><b>${chatEsc(llParts[0])}</b>${llParts[1] ? `<small>${chatEsc(llParts[1])}</small>` : ""}</span>${cleanOn ? CHAT_CHECK : ""}</button>`
-      + `<button type="button" class="mi warn${isFast && fp4 ? " on" : ""}" role="menuitemradio" aria-checked="${isFast && fp4}" data-cprec="fast"${dis ? " disabled" : ""}>`
-      + `<i class="pd bad" aria-hidden="true"></i><span class="tx"><b>${chatEsc(fpParts[0])}</b>${fpParts[1] ? `<small>${chatEsc(fpParts[1])}</small>` : ""}</span>${isFast && fp4 ? CHAT_CHECK : ""}</button>`
+      + `<button type="button" class="mi warn${isFast ? " on" : ""}" role="menuitemradio" aria-checked="${isFast}" data-cprec="fast"${dis ? " disabled" : ""}>`
+      + `<i class="pd bad" aria-hidden="true"></i><span class="tx"><b>${chatEsc(fpParts[0])}</b>${fpParts[1] ? `<small>${chatEsc(fpParts[1])}</small>` : ""}</span>${isFast ? CHAT_CHECK : ""}</button>`
       + `${why ? `<div class="prec-note">${chatEsc(why)}</div>` : ""}${err ? `<div class="prec-err" role="alert">${chatEsc(err)}</div>` : ""}</div>`;
     const h = `<button type="button" class="prec-btn ${tone}${pending ? " busy" : ""}" data-cprec-tog aria-haspopup="menu" aria-expanded="${precOpen}" title="${chatEsc(why || t("quick.precision"))}">`
       + `<i class="pd ${tone}" aria-hidden="true"></i><span>${chatEsc(lbl)}</span><i class="chev" aria-hidden="true"></i></button>${menu}`;

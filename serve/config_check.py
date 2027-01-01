@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 
@@ -39,6 +40,7 @@ def raising_parser() -> argparse.ArgumentParser:
 def problems(path: str, engine_bin: str | None = None, text: str | None = None) -> list[dict]:
     """The errors of the config file at `path`, each {"path", "message"}; empty when it is fine. `text` stands for what
     the file holds."""
+    path = os.path.expanduser(path)
     messages: list[str] = []
     ap = raising_parser()
     try:
@@ -76,6 +78,7 @@ def main(argv: list[str]) -> int:
         a = ap.parse_args(argv)
     except SystemExit:
         return 2
+    a.file = os.path.expanduser(a.file)
     errors = problems(a.file, a.engine_bin)
     if a.json:
         print(json.dumps({"file": a.file, "ok": not errors, "errors": errors}, indent=2))

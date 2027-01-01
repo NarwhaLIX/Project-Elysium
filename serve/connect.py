@@ -1,7 +1,7 @@
 """1-command CLI agent hookup (`basalt connect`) for Claude Code, Codex CLI, OpenCode, and curl."""
 from __future__ import annotations
 
-import argparse, difflib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, tomllib
+import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, tomllib
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -24,6 +24,12 @@ def validate_url(raw: str) -> str:
     parsed = urllib.parse.urlsplit(_check_safe("url", raw.strip()))
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
         raise ValueError(f"invalid server URL {raw!r}: expected http(s)://HOST[:PORT]")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"invalid port in server URL {raw!r}: {e}") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"invalid port {port} in server URL {raw!r}: expected 1..65535")
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
         path = path[:-3].rstrip("/")
@@ -71,7 +77,7 @@ def probe_server(url: str, api_key: str | None = None, timeout: float = 2.0) -> 
     """Auto-probe /health and /v1/models on `url`, returning online status, active model, context, and purity."""
     base, hdrs = validate_url(url), ({"Authorization": f"Bearer {api_key}"} if api_key else {})
     h_code, health, _ = _http_json(f"{base}/health", headers=hdrs, timeout=timeout)
-    m_code, models_doc, _ = _http_json(f"{base}/v1/models", headers=hdrs, timeout=timeout)
+    m_code, models_doc = (0, None) if h_code == 0 else _http_json(f"{base}/v1/models", headers=hdrs, timeout=timeout)[:2]
     online = isinstance(health, dict) and health.get("service") == "basalt"
     rows = (models_doc.get("data") if isinstance(models_doc, dict) else None) or []
     ids = [r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]
@@ -250,6 +256,59 @@ def _find_tool(name: str) -> str | None:
     return str(cand) if name == "claude" and os.name == "nt" and cand.is_file() else None
 
 
+_CMD_META_RE = re.compile(r"[&|<>^%!\r\n]")
+
+
+def _resolve_node_cmd_shim(shim_path: str) -> list[str] | None:
+    """Resolve a standard npm/pnpm/yarn Windows .cmd Node wrapper to [node_exe, script_js] without cmd.exe."""
+    p = Path(shim_path)
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")[:65536]
+    except OSError:
+        return None
+    m = re.search(
+        r'(?:node(?:\.exe)?|%_prog%)["\s]+(?:"(?:%~dp0|%dp0%)[\\/]?([^"\r\n]+\.(?:[cm]?js))"|(?:%~dp0|%dp0%)[\\/]?([^\s"\r\n]+\.(?:[cm]?js)))\s+%\*',
+        text, re.IGNORECASE,
+    )
+    if not m:
+        return None
+    rel = (m.group(1) or m.group(2) or "").replace("/", "\\").lstrip("\\")
+    script = (p.parent / rel).resolve()
+    if not script.is_file():
+        return None
+    local_node = p.parent / "node.exe"
+    node = str(local_node) if local_node.is_file() else shutil.which("node")
+    return [node, str(script)] if node else None
+
+
+def _exec_child(cmd: list[str], env: dict[str, str]) -> int:
+    """Replace this process on POSIX (direct TTY/SIGINT delivery); on Windows bypass .cmd Node shims or reject unsafe metacharacters and ignore SIGINT while waiting."""
+    if os.name != "nt":
+        os.execvpe(cmd[0], cmd, env)
+    run_cmd = list(cmd)
+    if run_cmd and run_cmd[0].lower().endswith((".cmd", ".bat")):
+        resolved = _resolve_node_cmd_shim(run_cmd[0])
+        if resolved is not None:
+            run_cmd = [*resolved, *run_cmd[1:]]
+        else:
+            for arg in run_cmd[1:]:
+                if _CMD_META_RE.search(arg):
+                    raise ValueError(f"refusing unsafe cmd.exe metacharacter in argument for {run_cmd[0]!r}: {arg!r}")
+    prev_sigint = None
+    try:
+        prev_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError, AttributeError):
+        prev_sigint = None
+    try:
+        return subprocess.Popen(run_cmd, env=env).wait()
+    finally:
+        if prev_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_sigint)
+            except (ValueError, OSError, AttributeError):
+                pass
+
+
 def build_exec_invocation(target: str, url: str, model: str, context: int, api_key: str | None,
                           extra_args: list[str], exe: str) -> tuple[list[str], dict[str, str]]:
     """Build `(cmd, extra_env)` for `--exec` on `claude` or `codex`."""
@@ -412,9 +471,16 @@ def main(argv: list[str] | None = None) -> int:
     if (extra and not args.do_exec) or (args.do_exec and args.do_write):
         print(f"basalt connect: error: {'extra arguments after -- require --exec' if extra else 'use --exec or --write separately'}", file=sys.stderr); return 2
     if args.dry_run: args.do_write = True
-    try: base_url = validate_url(args.url or (f"http://127.0.0.1:{args.port}" if args.port else DEFAULT_URL))
+    try: base_url = validate_url(args.url or (f"http://127.0.0.1:{args.port}" if args.port is not None else DEFAULT_URL))
     except ValueError as e: print(f"basalt connect: error: {e}", file=sys.stderr); return 2
+    if args.do_exec:
+        if args.target is None:
+            print("basalt connect: error: name a target (claude, codex)", file=sys.stderr); return 2
+        if args.target not in ("claude", "codex"):
+            print(f"basalt connect: error: --exec is supported for claude and codex, not {args.target!r}", file=sys.stderr); return 2
     info = probe_server(base_url, args.api_key)
+    if info.get("api_key_required") and not args.api_key:
+        print("basalt connect: warning: server requires an API key; pass --api-key KEY", file=sys.stderr)
     status = info.get("status")
     gen_model = args.model or info.get("model") or "basalt"
     gen_ctx = info["context"] if (info.get("context") or 0) > 0 else DEFAULT_CTX
@@ -440,7 +506,9 @@ def main(argv: list[str] | None = None) -> int:
         if not (exe := _find_tool(args.target)): print(f"basalt connect: error: {args.target!r} executable not found on PATH", file=sys.stderr); return 1
         try: cmd, extra_env = build_exec_invocation(args.target, base_url, gen_model, gen_ctx, args.api_key, extra, exe)
         except ValueError as e: print(f"basalt connect: error: {e}", file=sys.stderr); return 2
-        return subprocess.call(cmd, env={**os.environ, **extra_env})
+        try: return _exec_child(cmd, {**os.environ, **extra_env})
+        except ValueError as e: print(f"basalt connect: error: {e}", file=sys.stderr); return 2
+        except OSError as e: print(f"basalt connect: error: could not launch {cmd[0]!r}: {e}", file=sys.stderr); return 1
     if args.do_write:
         try:
             dest = config_path_for(args.target)

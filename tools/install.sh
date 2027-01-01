@@ -16,12 +16,19 @@ TMP_DIR=""
 BACKUP=""
 HAD_PREV=0
 SWAPPED=0
+MODELS_MOVED=0
 INSTALL_DONE=0
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 cleanup() {
   trap '' INT TERM
   if [ "$INSTALL_DONE" -eq 0 ] && [ "$SWAPPED" -eq 1 ] && [ "$HAD_PREV" -eq 1 ] && [ -n "$BACKUP" ] && [ -e "$BACKUP" ]; then
+    if [ "$MODELS_MOVED" -eq 1 ] && [ -e "$INSTALL_DIR/models" ] && [ ! -e "$BACKUP/models" ]; then
+      if ! mv -- "$INSTALL_DIR/models" "$BACKUP/models"; then
+        printf 'install.sh: WARNING: rollback could not restore models/; preserving %s and %s\n' "$INSTALL_DIR" "$BACKUP" >&2
+        return 0
+      fi
+    fi
     if [ -e "$INSTALL_DIR" ]; then
       mv -- "$INSTALL_DIR" "$TMP_DIR/failed" 2>/dev/null || rm -rf -- "$INSTALL_DIR" 2>/dev/null || true
     fi
@@ -212,6 +219,9 @@ if [ -e "$INSTALL_DIR" ]; then
   for cfg in basalt_config.json basalt_config.prev.json; do
     if [ -f "$INSTALL_DIR/$cfg" ] && [ ! -L "$INSTALL_DIR/$cfg" ]; then cp -p -- "$INSTALL_DIR/$cfg" "$STAGED_ROOT/$cfg"; fi
   done
+  for tf in "$INSTALL_DIR"/basalt_config.totals*.json; do
+    if [ -f "$tf" ] && [ ! -L "$tf" ]; then cp -p -- "$tf" "$STAGED_ROOT/${tf##*/}"; fi
+  done
   mv -- "$INSTALL_DIR" "$BACKUP"; HAD_PREV=1; SWAPPED=1
 fi
 mv -- "$STAGED_ROOT" "$INSTALL_DIR" || die "failed to install into $INSTALL_DIR"
@@ -257,6 +267,10 @@ if [ "$NO_PATH" -eq 0 ]; then
   write_wrapper basalt basalt
   write_wrapper basalt-bench basalt-bench
   case ":$PATH:" in *":$BIN_DIR:"*) ;; *) printf 'Add to PATH: export PATH="$HOME/.local/bin:$PATH"\n' ;; esac
+fi
+if [ "$HAD_PREV" -eq 1 ] && [ -d "$BACKUP/models" ] && [ ! -L "$BACKUP/models" ] && [ ! -e "$INSTALL_DIR/models" ]; then
+  MODELS_MOVED=1
+  mv -- "$BACKUP/models" "$INSTALL_DIR/models"
 fi
 INSTALL_DONE=1
 if [ "$NO_PATH" -eq 0 ]; then

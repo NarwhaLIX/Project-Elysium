@@ -835,6 +835,6 @@ fixtures.doc_in = "engine"
 help.flag = {section = "output"}
 
 [launcher]
-python.flag = {value = "PY", type = "string"}
+python.flag = {value = "PY", eq = true, type = "string"}
 model.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
 config.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}

@@ -250,6 +250,8 @@ def page_routes(router, shared):
             if what == "merge":
                 change = (req["target"], req.get("changes"), req.get("remove") is True) if "target" in req else None
                 return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
+            if what != "save":
+                return self._json(404, {"error": {"message": "not found"}})
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
                                                              "browser on the server's own machine or its private network"}})
@@ -309,6 +311,9 @@ def page_routes(router, shared):
                 return self._json(404, {"error": {"message": "discovered model not found"}})
             if item.status != "ready":
                 return self._json(400, {"error": {"message": f"model is not ready ({item.status}): {item.redact_text(item.reason)}"}})
+            with router.cv:
+                if router.paused or router.slept or router._sleep_control:
+                    return self._json(503, {"error": {"message": "server is paused or GPU control is held"}})
             try:
                 svc = loader(item)
             except Exception as e:  # noqa: BLE001

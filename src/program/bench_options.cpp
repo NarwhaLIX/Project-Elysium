@@ -97,8 +97,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
                 if (std::string(argv[k]) == "--engine") engine = argv[k + 1];
             usage(engine);
             std::exit(0);
-        } else if (a == "--model") o.model = next("--model");
-        else if (a == "--config" || a.rfind("--config=", 0) == 0) {
+        } else if (a == "--model" || a.rfind("--model=", 0) == 0) {
+            o.model = a == "--model" ? next("--model") : a.substr(8);
+            if (err.empty() && o.model.empty()) { err = "--model needs a value"; return false; }
+        } else if (a == "--config" || a.rfind("--config=", 0) == 0) {
             if (!o.config.empty()) { err = "give --config only once"; return false; }
             o.config = a == "--config" ? next("--config") : a.substr(9);
             if (o.config.empty() || o.config.rfind("--", 0) == 0) { err = "--config needs a file"; return false; }

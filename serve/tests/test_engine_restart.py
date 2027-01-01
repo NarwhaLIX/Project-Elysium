@@ -673,7 +673,7 @@ class UrlHostFormatting(unittest.TestCase):
 
         self.assertEqual(url_host("0.0.0.0"), "127.0.0.1")
         self.assertEqual(url_host(""), "127.0.0.1")
-        self.assertEqual(url_host("::"), "127.0.0.1")
+        self.assertEqual(url_host("::"), "[::1]")
         self.assertEqual(url_host("::1"), "[::1]")
         self.assertEqual(url_host("[::1]"), "[::1]")
         self.assertEqual(url_host("fe80::1"), "[fe80::1]")

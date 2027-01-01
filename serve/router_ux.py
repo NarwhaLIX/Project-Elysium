@@ -97,28 +97,36 @@ class RouterUx:
         """What the page shows before any model is registered (starting or zero-arg idle picker)."""
         ps = {"purity": "starting" if self.registering else "unverified", "lossless_certified": False,
               "active_lossy_flags": []}
+        tel_obj = getattr(getattr(self, "shared", None), "telemetry", None)
+        if callable(getattr(tel_obj, "snapshot", None)):
+            from serve.engine.console import hardware_view
+            tel = tel_obj.snapshot()
+            hw = {"hardware": hardware_view(tel["now"], tel["static"], {}, {}, []),
+                  "hardware_static": tel["static"], "history": tel["history"]}
+        else:
+            hw = {"history": {}}
         if not self.services_snapshot() and self.registry is not None and self.registry.done:
             return {
                 "live": {"state": "unloaded"},
                 "engine": {},
-                "history": {},
                 "requests": [],
                 "slots": [],
                 "models": [],
                 "swap": None,
                 "purity_summary": ps,
+                **hw,
                 "build": self.build(),
             }
         return {
             "live": {"state": "starting"},
             "engine": {},
-            "history": {},
             "requests": [],
             "slots": [],
             "models": self.models(),
             "swap": None,
             "purity_summary": ps,
             "startup": self.registry.status(),
+            **hw,
             "build": self.build(),
         }
 
@@ -300,7 +308,7 @@ def _unique_alias(base: str, item_id: str, used: set[str]) -> str:
 
 def _build_dynamic_cli(a, engine_bin: str, item_path: str, alias: str) -> list[str]:
     """Sanitized CLI list parsed via canonical parse_settings() for a dynamically loaded model."""
-    cli = ["--engine-bin", engine_bin, "--model", item_path, "--alias", alias]
+    cli = [f"--engine-bin={engine_bin}", f"--model={item_path}", f"--alias={alias}"]
     if a.debug:
         cli.append("--debug")
     if a.fit_max_tokens:
@@ -349,7 +357,8 @@ def make_dynamic_loader(ap, a, engine_bin: str, logs, router, announcer):
             used_names = {s.model for s in router.services_snapshot()}
             alias = _unique_alias(item.short_name, item.id, used_names)
             dyn_cli = _build_dynamic_cli(a, engine_bin, item.path, alias)
-            m, used, file_engine, cli_engine = parse_settings(ap, dyn_cli)
+            from serve.config_check import raising_parser
+            m, used, file_engine, cli_engine = parse_settings(raising_parser(), dyn_cli)
             plan = srv.plan_of(m, file_engine, cli_engine)
             cfg = srv.check_model(m, file_engine, cli_engine, used, known, plan)
             configs = srv.replica_configs(cfg)

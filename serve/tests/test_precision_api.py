@@ -419,6 +419,69 @@ class PrecisionHttpAndLifecycle(unittest.TestCase):
         self.assertNotIn(svc_b, r.cache)
         self.assertIn("--lossy-fp4-prefill", eng_b.spawn[1])
 
+    def test_w3_zero_arg_idle_pause_wake_and_load_discovered_precheck(self):
+        reg = Registry([])
+        reg.finish()
+        sh = Shared(LogBuffer())
+        loader_calls = []
+        fake_item = SimpleNamespace(id="a" * 16, status="ready", path="/tmp/m.basalt", reason="", redact_text=lambda s: s)
+        sh.discovery = SimpleNamespace(lookup=lambda _id: fake_item, snapshot=lambda force=False: [fake_item])
+        sh.dynamic_loader = lambda item: (loader_calls.append(item), None)[1]
+        r = Router([], shared=sh, registry=reg)
+        port = self._serve(r)
+        # Zero-arg idle: POST /pause -> 200 paused, load-discovered returns 503 BEFORE calling loader
+        c_p, b_p = _http(port, "POST", "/pause", {}, _own_headers(port))
+        self.assertEqual((c_p, b_p["status"]), (200, "paused"))
+        c_ld, _ = _http(port, "POST", "/api/models/load-discovered", {"id": "a" * 16}, _own_headers(port))
+        self.assertEqual((c_ld, loader_calls), (503, []))
+        # POST /wake unblocks zero-arg idle cleanly (200 awake, not 503 ServerStarting)
+        c_w, b_w = _http(port, "POST", "/wake", {}, _own_headers(port))
+        self.assertEqual((c_w, b_w["status"]), (200, "awake"))
+        self.assertFalse(r.paused)
+
+    def test_w4_row_precision_e1_ui_state_key_and_e2_starting_frame_telemetry(self):
+        from serve.util.ui_state import UIState
+        from serve.tests.test_sse_streams import FakeRouter
+
+        # W4: Router._row() exposes per-model precision_supported, diag_w4a16_prefill, lossy, purity
+        svc_a, _ = _make_svc("A", arch="qwen35moe", loaded=True)
+        svc_b, _ = _make_svc("B", arch="qwen35moe", args=["--model", "b.basalt", "--lossy-fp4-prefill"], loaded=True)
+        svc_c, _ = _make_svc("C", arch="deepseek41", loaded=True)
+        svc_a.gpu_indices, svc_b.gpu_indices, svc_c.gpu_indices = [0], [1], [2]
+        r = Router([svc_a, svc_b, svc_c], max_loaded=3)
+        rows = {row["id"]: row for row in r.models()}
+        self.assertEqual((rows["A"]["precision_supported"], rows["A"]["lossy"], rows["A"]["purity"]), (True, "none", "certified"))
+        self.assertEqual((rows["B"]["precision_supported"], rows["B"]["lossy"], rows["B"]["purity"]), (True, "--lossy-fp4-prefill", "lossy"))
+        self.assertEqual((rows["C"]["precision_supported"], rows["C"]["lossy"], rows["C"]["purity"]), (False, "none", "certified"))
+
+        # E1: UIState._key() works safely on FakeRouter (no errors/paused/error_seq) and detects errors/paused/error_seq on Router
+        fk = UIState(FakeRouter())._key()
+        self.assertIsInstance(fk, list)
+        ui = UIState(r)
+        k0 = ui._key()
+        r.paused = True
+        k1 = ui._key()
+        self.assertNotEqual(k0, k1)
+        r.errors[id(svc_a)] = "OOM"
+        r.error_seq += 1
+        k2 = ui._key()
+        self.assertNotEqual(k1, k2)
+
+        # E2: starting_frame includes guarded hardware telemetry when shared.telemetry is present, and survives without shared
+        reg = Registry([])
+        reg.finish()
+        sh = Shared(LogBuffer())
+        sh.telemetry = SimpleNamespace(snapshot=lambda: {
+            "now": {"gpus": [{"index": 0, "util": 12, "mem_used": 100, "mem_total": 1000}], "ram_used": 100, "ram_total": 1000},
+            "static": {"gpus": [{"index": 0, "name": "RTX 5070 Ti", "bus": "0000:01:00.0"}]},
+            "history": {"t": [1]},
+        })
+        r_idle = Router([], shared=sh, registry=reg)
+        sf = r_idle.starting_frame()
+        self.assertEqual(sf["hardware_static"]["gpus"][0]["name"], "RTX 5070 Ti")
+        self.assertEqual(sf["hardware"]["gpus"][0]["util"], 12)
+        self.assertEqual(sf["history"], {"t": [1]})
+
 
 if __name__ == "__main__":
     unittest.main()

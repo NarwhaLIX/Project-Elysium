@@ -91,7 +91,7 @@ Requires **NVIDIA driver R580+** (`R616+` on Windows Arm64) only — **no CUDA T
 **Windows (PowerShell 5.1+, published GA release):**
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; & $env:TEMP\elysium-install.ps1
+Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile $env:TEMP\elysium-install.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\elysium-install.ps1"
 ```
 
 **Linux (x64 & Arm64, published GA release):**

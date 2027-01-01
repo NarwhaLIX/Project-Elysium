@@ -88,7 +88,7 @@ Finding check_wsl(const std::string& os_name) {
     if (os_name != "WSL2") return {};
     return {false,
             "WSL2 limits CUDA page-locked host memory far below guest RAM: lower --conversation-cache-mib / "
-            "--checkpoint-pool-mib or use --vision cpu if pinned allocations fail",
+            "--checkpoint-pool-mib if pinned allocations fail",
             true, "wsl"};
 }
 

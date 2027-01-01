@@ -139,6 +139,7 @@ class Router(RouterUx, RouterStatus):
         self._pause_generation = 0
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
+        self.error_seq, self._error_seqs = 0, {}
         self.stopping = False
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
@@ -292,6 +293,7 @@ class Router(RouterUx, RouterStatus):
             with self.cv:
                 model["running"] = self.busy[svc]
                 model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
+        model.update(self._row_precision(svc))
         return model
 
     def build(self) -> dict | None:
@@ -439,7 +441,7 @@ class Router(RouterUx, RouterStatus):
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
             generation = self._pause_generation
-            if (self.multi or self.pools) and not self.slept and not self.active:
+            if (self.multi or self.pools or not self.services) and not self.slept and not self.active:
                 if wake and self.paused:    # a pause unloaded everything, the next request can load its model
                     self.paused = False
                     self.cv.notify_all()
@@ -850,6 +852,7 @@ class Router(RouterUx, RouterStatus):
                     self._grant_batch(head)
                 else:
                     self.errors[id(head)] = str(failure)
+                    self.error_seq += 1; self._error_seqs[id(head)] = self.error_seq
                     self._fail_batch(head, load_failure(head.model, failure))
                 self.swap = None
                 self.cv.notify_all()

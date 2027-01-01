@@ -551,4 +551,118 @@ const quick = require("../web/quick-config.js");
   })().catch(e => { console.error(e); process.exit(1); });
 }
 
+// ---- 8. W2, W4, W6, E3, E4, E5 regression tests ----
+{
+  const enCtx = { window: {} };
+  vm.runInNewContext(web("i18n-en.js"), enCtx);
+  const en = enCtx.window.BASALT_LOCALES.en;
+
+  // W2: failed 2nd-model swap returns "" from BTBar.model() & includes error in chatModelHtml row title
+  const barW = { innerHTML: "", addEventListener() {}, contains: () => false, querySelector: () => null };
+  let loadDiscResp = async () => ({ ok: true, status: 200, json: async () => ({ status: "loading", model: "B" }) });
+  const wCtx = {
+    document: { addEventListener() {}, activeElement: null },
+    window: { addEventListener() {} }, location: { host: "127.0.0.1:8080" },
+    CSS: { escape: x => x }, BTLock: { key: () => "" }, console,
+    BTI18N: { t: k => en.strings[k] || k, names: { en: "English" }, lang: "en", onChange() {} },
+    fetch: (url) => url === "api/models/load-discovered" ? loadDiscResp() : Promise.resolve({ ok: true, json: async () => ({ models: [] }) }),
+  };
+  vm.runInNewContext(web("topbar.js") + "\nglobalThis.BTBar = BTBar;", wCtx);
+  wCtx.BTBar.init(barW, "chat");
+  wCtx.BTBar.update({
+    live: { state: "unloaded", slots: {} },
+    engine: { model: "A" },
+    models: [
+      { id: "A", status: { value: "unloaded" } },
+      { id: "B", status: { value: "failed", error: "VRAM OOM", retryable: true } },
+    ],
+  });
+  assert.equal(wCtx.BTBar.model(), "", "W2: failed 2nd-model swap must not fall back to unloaded A");
+  const w2Menu = wCtx.BTBar.chatModelHtml(true, "", false);
+  assert.ok(w2Menu.includes('title="B\nVRAM OOM"'), "W2: chatModelHtml row title includes status.error");
+
+  // W4: multi-model per-row precisionState(target) & rowBusy
+  wCtx.BTBar.update({
+    live: { state: "idle", slots: {} },
+    engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true },
+    models: [
+      { id: "A", status: { value: "loaded" }, precision_supported: true, diag_w4a16_prefill: false, lossy: "none", purity: "certified", running: 0, queued: 0 },
+      { id: "B", status: { value: "loaded" }, precision_supported: true, diag_w4a16_prefill: false, lossy: "--lossy-fp4-prefill", purity: "lossy", running: 1, queued: 0 },
+      { id: "C", status: { value: "loaded" }, precision_supported: false, diag_w4a16_prefill: false, lossy: "none", purity: "certified", running: 0, queued: 0 },
+    ],
+    purity_summary: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] },
+  });
+  const stA = wCtx.BTBar.precisionState("A"), stB = wCtx.BTBar.precisionState("B"), stC = wCtx.BTBar.precisionState("C");
+  assert.equal(stA.isFast, false); assert.equal(stA.reqBusy, false); assert.equal(stA.supported, true);
+  assert.equal(stB.isFast, true); assert.equal(stB.reqBusy, true); assert.equal(stB.supported, true);
+  assert.equal(stC.supported, false);
+
+  // E4: chat.js Fast stays checked even alongside other lossy flags
+  const chatSrc = web("chat.js");
+  assert.ok(!chatSrc.includes("isFast && fp4"), "E4: chat.js uses isFast without && fp4");
+  assert.ok(chatSrc.includes("BTBar.precisionState(target())"), "W4: chat.js passes target() into precisionState");
+
+  // W6: connect.js activeInfo().loaded is false for failed or parked models
+  let verifyHits = 0;
+  const connDoc = {
+    activeElement: null, body: { append() {} }, addEventListener() {}, removeEventListener() {}, contains: () => false,
+    createElement() {
+      const el = { className: "", innerHTML: "", listeners: {}, addEventListener(k, f) { this.listeners[k] = f; }, querySelector: () => ({ focus() {} }), remove() {} };
+      this._host = el; return el;
+    },
+  };
+  let connSnap = { engine: { model: "A", max_context: 8192 }, models: [{ id: "A", status: { value: "unloaded" } }, { id: "B", status: { value: "failed", error: "OOM" } }] };
+  const cnCtx = {
+    document: connDoc, location: { origin: "http://127.0.0.1:8080", pathname: "/" },
+    window: {}, navigator: { platform: "Linux" }, console, setTimeout: () => 1, clearTimeout() {},
+    BTLock: { key: () => "" }, BTI18N: { t: k => en.strings[k] || k, onChange() {} },
+    BTBar: { snapshot: () => connSnap, model: () => "", refresh() {} },
+    fetch: async url => { if (url.includes("/v1/")) verifyHits++; return { ok: true, json: async () => ({ api_key: false }) }; },
+  };
+  vm.runInNewContext(web("connect.js") + "\nglobalThis.BTConnect = BTConnect;", cnCtx);
+  cnCtx.BTConnect.open();
+  connDoc._host.listeners.click({ target: { closest: () => ({ dataset: {}, getAttribute: () => null, hasAttribute: a => a === "data-verify" }) } });
+  assert.equal(verifyHits, 0, "W6: connect.js must not treat failed/unloaded model as loaded");
+  assert.ok(connDoc._host.innerHTML.includes(en.strings["chat.noModel"]), "W6: connect.js reports no model loaded");
+
+  // E3 (quick-config.js close mid-applyPrecision does not leak Applied) & E5 (topbar loadDiscovered settles on j.model)
+  (async () => {
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+    let resolvePrec;
+    let qcClick = null;
+    const qcEl = { innerHTML: "", hidden: false, addEventListener(k, f) { if (k === "click") qcClick = f; } };
+    const qcM = {
+      live: { state: "idle", slots: { total: 1, active: 0 } },
+      engine: { model: "A", lossy: "none", purity: "certified", precision_supported: true },
+      models: [{ id: "A", status: { value: "loaded" }, precision_supported: true, diag_w4a16_prefill: false, lossy: "none", purity: "certified", running: 0, queued: 0 }],
+      purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+    };
+    const qcCtx = {
+      document: {}, BTI18N: { t: k => en.strings[k] || k, onChange() {} }, BTChat: { auth: () => ({}) },
+      BTBar: { snapshot: () => qcM, model: () => "A" },
+      fetch: () => new Promise(res => { resolvePrec = res; }),
+    };
+    vm.runInNewContext(web("quick-config.js") + "\nglobalThis.BTQuickConfig = BTQuickConfig;", qcCtx);
+    const fCtx = { file: { revision: "r1", text: "{}", why: "" }, draft: "{}" };
+    qcCtx.BTQuickConfig.bind(qcEl, () => fCtx);
+    qcCtx.BTQuickConfig.render(qcEl, fCtx);
+    qcClick({ target: { closest: () => ({ dataset: { qprec: "fast" }, getAttribute: () => null, hasAttribute: () => false }) } });
+    qcCtx.BTQuickConfig.reset(); // modal closed mid-request
+    resolvePrec({ ok: true, json: async () => ({}) });
+    await flush();
+    qcCtx.BTQuickConfig.render(qcEl, fCtx); // reopen modal
+    assert.ok(!qcEl.innerHTML.includes(en.strings["chat.cfgApplied"]), "E3: closing modal mid-request must not leak stale Applied banner");
+
+    // E5: topbar loadDiscovered settles against target model B even when model A is already present
+    wCtx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { model: "A" }, models: [{ id: "A", status: { value: "loaded" } }] });
+    wCtx.BTBar.chatModelAct("dload", "disc-b");
+    await flush();
+    assert.ok(wCtx.BTBar.state().pending, "E5: pending stays set while only A is in models[]");
+    wCtx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { model: "A" }, models: [{ id: "A", status: { value: "loaded" } }, { id: "B", status: { value: "unloaded" } }] });
+    assert.ok(wCtx.BTBar.state().pending, "E5: pending stays set while B is still unloaded");
+    wCtx.BTBar.update({ live: { state: "loading", slots: {} }, engine: { model: "B" }, models: [{ id: "A", status: { value: "unloaded" } }, { id: "B", status: { value: "loading" } }] });
+    assert.equal(wCtx.BTBar.state().pending, null, "E5: pending clears once B enters loading");
+  })().catch(e => { console.error(e); process.exit(1); });
+}
+
 console.log("Web UX tests: passed");

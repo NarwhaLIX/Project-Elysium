@@ -56,14 +56,19 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        chunks = primed(self.svc.monitor.capture(
-            openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                          session=self._session_id(req), live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
-        if not req.get("stream"):
-            return self._json(200, openai_collect(chunks))
-        self._sse()
+        raw = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                            session=self._session_id(req), live=self.live, include_usage=include_usage,
+                            pin_session=self._pin_session())
         try:
+            chunks = primed(self.svc.monitor.capture(raw, "openai"), ids)
+        except BaseException:
+            raw.close()
+            raise
+        if not req.get("stream"):
+            with closing(raw), closing(chunks):
+                return self._json(200, openai_collect(chunks))
+        try:
+            self._sse()
             for c in chunks:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
@@ -74,15 +79,27 @@ class ChatRoutes:
             self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
-            chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self.svc.monitor.json(503, err)
+            try:
+                self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self.svc.monitor.json(500, err)
+            try:
+                self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+        finally:
+            try:
+                chunks.close()
+            finally:
+                raw.close()
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -169,9 +186,9 @@ class ChatRoutes:
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
-            self._responses_failed(asm, self._died(e), "server_error", send)
+            self._responses_failed(asm, self._died(e), "server_error", send, status=503)
         except ValueError as e:                          # engine ERR after the stream started
-            self._responses_failed(asm, str(e), "server_error", send)
+            self._responses_failed(asm, str(e), "server_error", send, status=500)
         finally:
             try:
                 items.close()
@@ -179,8 +196,9 @@ class ChatRoutes:
                 # A primed replay may never have started if writing the headers failed.
                 generation.close()
 
-    def _responses_failed(self, asm, message, code, send):
+    def _responses_failed(self, asm, message, code, send, status: int = 500):
         e = asm.failed(message, code)
+        self.svc.monitor.json(status, e["response"])
         try:
             send(e)
             self.wfile.flush()
@@ -287,14 +305,19 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        events = primed(self.svc.monitor.capture(
-            anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live,
-                              pin_session=self._pin_session()), "anthropic"), ids)
-        if not req.get("stream"):
-            return self._json(200, anthropic_collect(events))
-        self._sse()
+        raw = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                               session=self._session_id(req), live=self.live,
+                               pin_session=self._pin_session())
         try:
+            events = primed(self.svc.monitor.capture(raw, "anthropic"), ids)
+        except BaseException:
+            raw.close()
+            raise
+        if not req.get("stream"):
+            with closing(raw), closing(events):
+                return self._json(200, anthropic_collect(events))
+        try:
+            self._sse()
             for item in events:
                 if item is None:
                     self.wfile.write(b": keep-alive\n\n")
@@ -305,13 +328,25 @@ class ChatRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self.svc.monitor.json(503, err)
+            try:
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
             err = {"type": "error", "error": {"type": "api_error", "message": message}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self.svc.monitor.json(500, err)
+            try:
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+        finally:
+            try:
+                events.close()
+            finally:
+                raw.close()

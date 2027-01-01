@@ -842,7 +842,7 @@ def main() -> int:
         if router.cache is not None:
             router.start_guard()
         registry.finish()
-        first = registry.slots[0].svc
+        first = next((s.svc for s in registry.slots_snapshot() if s.svc is not None), None)
         if a.mock_engine:
             for s in services:
                 s.on_loaded()
@@ -900,7 +900,7 @@ def main() -> int:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
             slots = registry.slots_snapshot()
-            first = slots[0].svc if slots else None
+            first = next((s.svc for s in slots if s.svc is not None), None)
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
                 raise KeyboardInterrupt

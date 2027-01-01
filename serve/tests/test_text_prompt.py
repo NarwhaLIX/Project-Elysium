@@ -139,6 +139,44 @@ class TextPrompt(unittest.TestCase):
             primed(failing(), PromptText(ByteTokenizer(), "hi"))
         self.assertIs(primed(iter(()), [1, 2]).__class__, iter(()).__class__)
 
+    def test_primed_close_closes_uniterated_and_later_error_streams(self):
+        # W1: closing a primed stream before iteration starts must close the underlying generator
+        prompt = PromptText(ByteTokenizer(), "hi")
+        closed = []
+
+        def events():
+            try:
+                yield "first"
+                prompt.set_counted(2, 10)
+                yield "second"
+                yield "third"
+            finally:
+                closed.append("closed")
+
+        p = primed(events(), prompt)
+        self.assertEqual(closed, [])
+        p.close()
+        self.assertEqual(closed, ["closed"])
+        p.close()  # idempotent
+        self.assertEqual(closed, ["closed"])
+
+        # Deferred non-ValueError exception closes underlying generator before raising
+        prompt2 = PromptText(ByteTokenizer(), "hi")
+        closed2 = []
+
+        def late_err():
+            try:
+                yield "a"
+                raise RuntimeError("engine died")
+            finally:
+                closed2.append("closed")
+
+        p2 = primed(late_err(), prompt2)
+        self.assertEqual(next(p2), "a")
+        with self.assertRaisesRegex(RuntimeError, "engine died"):
+            next(p2)
+        self.assertEqual(closed2, ["closed"])
+
     def test_byte_spans_handles_ascii_non_ascii_unsorted_overlapping_and_edge_indices(self):
         tok = ByteTokenizer()
         self.assertEqual(PromptText(tok, "hello", []).byte_spans(), [])

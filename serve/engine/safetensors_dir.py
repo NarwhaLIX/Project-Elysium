@@ -112,7 +112,7 @@ def hf_model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """Build the server `cfg` dict for a direct Hugging Face .safetensors checkpoint directory."""
     from serve.engine import modelfile
     if spec.vision:
-        raise ValueError("direct .safetensors serving is text-only; drop --vision or use a .basalt pack")
+        raise ValueError("Project Elysium is text-only; drop --vision")
     root = Path(os.path.abspath(spec.path))
     config_bytes = (root / "config.json").read_bytes()
     config = json.loads(config_bytes.decode("utf-8"))

@@ -560,6 +560,56 @@ class MonitorTest(unittest.TestCase):
             sys.setswitchinterval(prev_interval)
         self.assertEqual(errors, [])
 
+    def test_w5_midstream_engine_died_recorded_as_error_and_stale_timings_not_copied(self):
+        from pathlib import Path
+        import time
+        from serve.engine.errors import EngineDied
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        class DyingEngine(MockEngine):
+            def _run(self, ids, max_new, sampling, cancel, embeddings=None):
+                yield from self.tok.encode("hello")
+                raise EngineDied("engine crashed mid-stream")
+
+        tok = ByteTokenizer()
+        tpl = Path(__file__).resolve().parents[1] / "chat_template.jinja"
+        svc = Service(DyingEngine(tok, "hi", max_context=4096), tok, ChatTemplate.from_file(tpl), model_name="m")
+        svc.last_timings = {"predicted_per_second": 99.0, "at": int(time.time()) - 100}
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        cases = [
+            ("/v1/chat/completions", {"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/responses", {"model": "m", "stream": True, "input": "hi"}),
+            ("/v1/messages", {"model": "m", "stream": True, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}),
+        ]
+        for path, body in cases:
+            with self.subTest(path=path):
+                svc.monitor.clear()
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    r.read()
+                recs = svc.monitor.snapshot()["requests"]
+                self.assertEqual(len(recs), 1)
+                det = svc.monitor.snapshot(recs[0]["id"])
+                self.assertEqual(det["state"], "error")
+                self.assertEqual(det["http_status"], 503)
+                self.assertIsNotNone(det["error"])
+                self.assertEqual(det["timings"], {}, "stale last_timings must not copy onto errored request")
+
+        # Stale last_timings from before started_at also must not copy onto a completed request
+        mon = _monitor()
+        mon.svc.last_timings = {"predicted_per_second": 50.0, "at": int(time.time()) - 60}
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+        mon.finish()
+        self.assertEqual(rec["state"], "completed")
+        self.assertEqual(rec["timings"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

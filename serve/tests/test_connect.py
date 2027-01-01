@@ -231,7 +231,7 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
         orig_anth = os.environ.get("ANTHROPIC_BASE_URL")
         with mock.patch.object(connect, "probe_server", return_value={"online": False, "model": "m", "context": 32768}), \
              mock.patch.object(connect, "_find_tool", return_value="/bin/claude"), \
-             mock.patch.object(connect.subprocess, "call",
+             mock.patch.object(connect, "_exec_child",
                                side_effect=lambda cmd, env: (captured.update(cmd=cmd, env=env, cwd=os.getcwd()), 0)[1]):
             rc = connect.main(["claude", "--url", "http://127.0.0.1:8080", "--exec", "--", "--print", "hi"])
         self.assertEqual(rc, 0)
@@ -314,6 +314,69 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
                               capture_output=True, env=env, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         self.assertIn("模型_🚀", proc.stdout.decode("utf-8"))
+
+    def test_h4_exec_child_posix_windows_sigint_cmd_shim_and_l1_validation(self):
+        # H4: POSIX uses os.execvpe directly
+        with mock.patch.object(connect.os, "name", "posix"), \
+             mock.patch.object(connect.os, "execvpe", side_effect=RuntimeError("execvpe-called")) as ex:
+            with self.assertRaisesRegex(RuntimeError, "execvpe-called"):
+                connect._exec_child(["/usr/bin/claude", "--print"], {"A": "1"})
+            ex.assert_called_once_with("/usr/bin/claude", ["/usr/bin/claude", "--print"], {"A": "1"})
+
+        # H4: Windows resolves npm .cmd Node shim to [node, script.js] & ignores/restores SIGINT around Popen.wait
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            js = root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            js.parent.mkdir(parents=True)
+            js.write_text("console.log('ok');\n", encoding="utf-8")
+            shim = root / "codex.cmd"
+            shim.write_text(
+                '@ECHO off\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+                encoding="utf-8",
+            )
+            fake_proc = mock.MagicMock(wait=mock.MagicMock(return_value=0))
+            sig_calls = []
+            def fake_sig(sig, handler):
+                sig_calls.append((sig, handler))
+                return "PREV_HANDLER"
+            with mock.patch.object(connect.os, "name", "nt"), \
+                 mock.patch.object(connect.shutil, "which", return_value=r"C:\node\node.exe"), \
+                 mock.patch.object(connect.signal, "signal", side_effect=fake_sig), \
+                 mock.patch.object(connect.subprocess, "Popen", return_value=fake_proc) as popen:
+                rc = connect._exec_child([str(shim), "-c", "model=\"a&b\""], {"OPENAI_API_KEY": "k"})
+            self.assertEqual(rc, 0)
+            self.assertEqual(popen.call_args.args[0], [r"C:\node\node.exe", str(js.resolve()), "-c", 'model="a&b"'])
+            self.assertEqual(sig_calls[0][1], connect.signal.SIG_IGN)
+            self.assertEqual(sig_calls[-1][1], "PREV_HANDLER")
+
+            # H4: Non-Node .cmd/.bat rejects unsafe cmd.exe metacharacters fail-closed
+            bat = root / "custom.cmd"
+            bat.write_text("@echo off\r\necho %*\r\n", encoding="utf-8")
+            with mock.patch.object(connect.os, "name", "nt"), \
+                 mock.patch.object(connect.subprocess, "Popen") as popen_bad:
+                with self.assertRaisesRegex(ValueError, "metacharacter"):
+                    connect._exec_child([str(bat), "foo&calc"], {})
+                popen_bad.assert_not_called()
+
+        # L1: URL port validation, --port 0 rejection, --exec target check before probe_server, fast offline skip, api_key warning
+        for bad_url in ("http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:abc"):
+            with self.assertRaises(ValueError):
+                connect.validate_url(bad_url)
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf), \
+             mock.patch.object(connect, "probe_server") as probe_mock:
+            self.assertEqual(connect.main(["claude", "--port", "0"]), 2)
+            self.assertEqual(connect.main(["curl", "--exec"]), 2)
+            probe_mock.assert_not_called()
+        with mock.patch.object(connect, "_http_json", return_value=(0, None, "refused")) as hj:
+            info_off = connect.probe_server("http://127.0.0.1:8080")
+            self.assertFalse(info_off["online"])
+            self.assertEqual(hj.call_count, 1, "skip /v1/models when /health returned h_code == 0")
+        warn_err, out_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(connect, "probe_server", return_value={"online": True, "status": "ok", "model": "m", "context": 8192, "api_key_required": True}), \
+             mock.patch.object(sys, "stderr", warn_err), redirect_stdout(out_buf):
+            self.assertEqual(connect.main(["claude", "--url", "http://127.0.0.1:8080"]), 0)
+        self.assertIn("requires an API key", warn_err.getvalue())
 
 
 if __name__ == "__main__":

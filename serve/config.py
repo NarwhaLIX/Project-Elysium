@@ -200,12 +200,13 @@ def config_name(key) -> str:
 def config_dir(path: str) -> Path:
     """The directory a config file's relative paths resolve against: where the file is named, not where a symlink's
     target lives. A config that is itself a symlink (a Hugging Face cache snapshot, say) finds the files beside it."""
-    return Path(os.path.abspath(path)).parent
+    return Path(os.path.abspath(os.path.expanduser(path))).parent
 
 
 def read_config(path: str, text: str | None = None) -> dict:
     """The file's object, of this format and version; ValueError for anything else. `text` stands for what the file holds:
     a change is checked before it is written."""
+    path = os.path.expanduser(path)
     try:
         raw = load_config_json(path) if text is None else json.loads(without_comments(text))
     except OSError as e:
@@ -273,8 +274,9 @@ def settings_view(config: str | None, cli: list[str]) -> dict:
     the command line as typed, with every secret's value hidden."""
     view = {"command_line": words_without_secrets(cli)}
     if config:
-        view["config_path"] = os.path.abspath(config)
-        view["config"] = without_secrets(read_config(config))
+        cfg_path = os.path.expanduser(config)
+        view["config_path"] = os.path.abspath(cfg_path)
+        view["config"] = without_secrets(read_config(cfg_path))
     return view
 
 
@@ -286,6 +288,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     are relative to the file; ValueError for anything else. Given `errors`, a setting that is wrong adds its message there
     and the rest is still read (the file's structure must be right to get that far); without it the first one is raised.
     `text`: as in read_config."""
+    path = os.path.expanduser(path)
     def refuse(e: ValueError) -> None:
         if errors is None:
             raise e
@@ -400,6 +403,10 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     cli_words = split_engine_extras(extras)
     file_argv, file_words = [*server_argv, *model_argv], list(words)
     a = ap.parse_known_args(file_argv + cli)[0]
+    if a.model:
+        a.model = os.path.expanduser(a.model)
+    if a.config:
+        a.config = os.path.expanduser(a.config)
     a.skipped = []
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}

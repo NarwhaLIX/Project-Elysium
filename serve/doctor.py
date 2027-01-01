@@ -138,6 +138,8 @@ def settings_checks(argv: list[str]) -> list[Check]:
         return [("model", False, str(e))]
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
+    if config:
+        config = os.path.expanduser(config)
     if config and not os.path.isfile(config):
         return [("config", False, f"config file not found: {config} (--config): give the path of your basalt_config.json")]
     try:
@@ -152,6 +154,8 @@ def settings_checks(argv: list[str]) -> list[Check]:
     ]
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
+    if "--gpu-plan" in settings[0][3]:
+        return checks
     a = settings[0][0]
     if a.listen_fd is not None:                         # the socket is passed in at start: no port to bind
         checks.append(("port", True, f"--listen-fd {a.listen_fd}: the socket is passed in, no port is bound"))
@@ -185,7 +189,7 @@ def model_dirs(argv: list[str]) -> list[Path]:
     try:
         argv = resolve_cli_argv(argv)
         ap = build_parser()
-        return [Path(m.model).resolve().parent for m, *_rest in model_settings(ap, argv) if m.model]
+        return [Path(m.model).expanduser().resolve().parent for m, *_rest in model_settings(ap, argv) if m.model]
     except (ValueError, SystemExit, OSError):
         return []
 
@@ -225,9 +229,10 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
         try:
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
-        except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
-        folders = [Path(models_dir)] if models_dir else model_dirs(argv)
+        except SystemExit as e:                     # argparse has printed what is wrong with the arguments
+            if e.code != 0:
+                add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
+        folders = [Path(models_dir).expanduser()] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
             add(id_, ok, text, warn=ok and disk["free_bytes"] < DISK_WARN_BYTES)
@@ -245,6 +250,9 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
 
 
 def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print("usage: python -m serve.doctor [--tag TAG] [--quiet] [--json --machine JSON] [--models-dir DIR] [server args...]")
+        return 0
     tag, quiet, as_json, machine, models_dir = "basalt doctor", False, False, None, None
     rest = []
     i = 0
@@ -257,6 +265,10 @@ def main(argv: list[str]) -> int:
             else:
                 models_dir = argv[i + 1]
             i += 2
+            continue
+        if argv[i].startswith("--models-dir="):
+            models_dir = argv[i].split("=", 1)[1]
+            i += 1
             continue
         if argv[i] == "--quiet":
             quiet = True

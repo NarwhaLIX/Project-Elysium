@@ -339,3 +339,24 @@ def test_install_sh_validate_tar_archive_rejects_tarslip_symlink_and_forbidden(t
         bad = _make_tar(name, entries)
         res = subprocess.run([bash, "-c", helper, "_", bad.name], cwd=tmp_path, capture_output=True, text=True)
         assert res.returncode != 0 and "refusing" in res.stderr.lower(), (name, res.stderr)
+
+
+def test_installers_preserve_models_after_sync_and_wrappers_with_rollback_and_totals():
+    ps1 = (REPO / "tools/install.ps1").read_text(encoding="utf-8")
+    sh = (REPO / "tools/install.sh").read_text(encoding="utf-8")
+    # Both installers preserve basalt_config.totals*.json alongside basalt_config.json
+    assert "basalt_config.totals*.json" in ps1
+    assert "basalt_config.totals*.json" in sh
+    # install.ps1: models\ moved strictly AFTER uv sync and BEFORE $installSucceeded = $true, with rollback guard
+    idx_sync_ps = ps1.index("uv sync failed")
+    idx_move_ps = ps1.index("[IO.Directory]::Move($prevModels, $newModels)")
+    idx_done_ps = ps1.index("$installSucceeded = $true")
+    assert idx_sync_ps < idx_move_ps < idx_done_ps
+    assert "$movedModels" in ps1 and "[IO.Directory]::Move($newModels, $prevModels)" in ps1
+    # install.sh: models/ moved strictly AFTER uv sync AND write_wrapper, BEFORE INSTALL_DONE=1, with cleanup rollback guard
+    idx_sync_sh = sh.index("sync --locked --inexact --no-dev")
+    idx_wrap_sh = sh.index("write_wrapper basalt-bench basalt-bench")
+    idx_move_sh = sh.index('mv -- "$BACKUP/models" "$INSTALL_DIR/models"')
+    idx_done_sh = sh.index("INSTALL_DONE=1")
+    assert idx_sync_sh < idx_wrap_sh < idx_move_sh < idx_done_sh
+    assert 'mv -- "$INSTALL_DIR/models" "$BACKUP/models"' in sh and "MODELS_MOVED=1" in sh
