@@ -373,7 +373,7 @@ def spec(version: str | None = None) -> dict:
         "openapi": OPENAPI,
         "info": {"title": "Project Elysium", "version": version or "0",
                  "summary": "a lossless-first local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
-                 "license": {"name": "MIT"}},
+                 "license": {"name": "Apache-2.0"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],
         "tags": [{"name": t} for t in ("Chat", "Messages", "Responses", "Models", "Tokenization", "Server",

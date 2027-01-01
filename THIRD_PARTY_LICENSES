@@ -1,4 +1,31 @@
-Project Elysium (built on MIT-licensed Basalt) includes or is derived from the following projects.
+Project Elysium (Apache-2.0, built on MIT-licensed Basalt) includes or is derived from the following projects.
+
+================================================================================
+Basalt (v0.11.0, imported at commit 8799025)
+Upstream C++/CUDA runtime, serving stack, web console, .basalt format, and base model adapters
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ================================================================================
 Strata (https://github.com/Niko1221/Strata)
@@ -697,9 +724,10 @@ NVIDIA CUDA Toolkit Redistributable Libraries (cuBLAS / cuBLASLt) — CUDA Toolk
 
 Copyright (c) NVIDIA Corporation. All rights reserved.
 
-Project Elysium's MIT LICENSE does NOT apply to the bundled NVIDIA binary
-libraries. These libraries are governed exclusively by the NVIDIA CUDA Toolkit
-End User License Agreement (EULA), Attachment A (Redistributable Software):
+Project Elysium's Apache-2.0 LICENSE does NOT apply — and upstream Basalt's
+MIT LICENSE does NOT apply — to the bundled NVIDIA binary libraries. These
+libraries are governed exclusively by the NVIDIA CUDA Toolkit End User License
+Agreement (EULA), Attachment A (Redistributable Software):
 https://docs.nvidia.com/cuda/eula/index.html
 
 Scope of redistribution:

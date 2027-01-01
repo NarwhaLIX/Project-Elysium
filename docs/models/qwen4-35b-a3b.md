@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 > [!NOTE]
-> **Elysium Support (`qwen4exp` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/qwen4exp/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting pure-FP32 GDN prefill default (`prefill/gdn.cpp`) and `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) plus shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+> **Elysium Support (`qwen4exp` — Direct-HF + `Ozaki-S3`):** Supports local `.basalt` packs and supported pre-quantized Hugging Face `.safetensors` directories (text-only; NVFP4, NVFP4-CSF, or MXFP8 MoE experts), with `Ozaki-FP4 (S=3)` exact prefill + TP=2, pure-FP32 GDN prefill, and `RLS_ExactC_v05` adaptive tiering. See [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
 
 Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
 widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:

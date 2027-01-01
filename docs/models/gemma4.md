@@ -1,7 +1,7 @@
 # Gemma 4
 
 > [!NOTE]
-> **Elysium Support (`gemma4` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/gemma4/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) and shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+> **Elysium Support (`gemma4` — Direct-HF + `Ozaki-S3`):** Supports local `.basalt` packs and supported pre-quantized Hugging Face `.safetensors` directories (text-only; FP8 attention/MLP + NVFP4 or MXFP8 MoE experts), with `Ozaki-FP4 (S=3)` exact prefill, `RLS_ExactC_v05`, and `--preload-mode`. See [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
 
 Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B and the 12B (dense). One adapter
 runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:

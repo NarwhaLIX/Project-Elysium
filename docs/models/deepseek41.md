@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash
 
 > [!NOTE]
-> **Elysium Support (`deepseek41` — Transitive Upstream `.basalt`-Only Adapter):** `src/models/deepseek41/` is untouched upstream Basalt code (`.basalt` only), transitively inheriting `core::ExpertTier` upgrades (`RLS_ExactC_v05`, `kBusShareMin=0.0f`, portable staging) and shared `--serve` features. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+> **Elysium Support (`deepseek41` — Direct-HF + `ExpertTier`):** Supports local `.basalt` packs and official pre-quantized MXFP4+FP8 Hugging Face `.safetensors` directories (text-only), with `core::ExpertTier`, `--preload-mode`, and `--max-itl-ms` admission control. See [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
 
 Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/deepseek41.md).

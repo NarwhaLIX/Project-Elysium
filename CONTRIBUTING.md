@@ -51,4 +51,4 @@ Every non-trivial change should include verifiable evidence matching what it tou
 
 ## License & Attribution
 
-Project Elysium is MIT licensed and built on **Basalt** (MIT, `Copyright (c) 2026 Jesús Gulfo`), which includes code from **Strata** (MIT, `Copyright (c) 2026 Niko1221 and the Strata contributors`) and other third-party projects. By contributing, you agree your contribution is licensed under the MIT License. See [LICENSE](LICENSE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES), and [docs/elysium/attribution.md](docs/elysium/attribution.md).
+Project Elysium is licensed under the Apache License, Version 2.0, and built on **Basalt** (MIT, `Copyright (c) 2026 Jesús Gulfo`), which includes code from **Strata** (MIT, `Copyright (c) 2026 Niko1221 and the Strata contributors`) and other third-party projects. By contributing, you agree your contribution is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES), and [docs/elysium/attribution.md](docs/elysium/attribution.md).

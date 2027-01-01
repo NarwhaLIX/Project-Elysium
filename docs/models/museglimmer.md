@@ -1,7 +1,7 @@
 # Muse Glimmer 1.5
 
 > [!NOTE]
-> **Elysium Support (`museglimmer` — Upstream `.basalt`-Only Adapter):** `src/models/museglimmer/` is untouched upstream Basalt code (`.basalt` only, dense) and does not link `core::ExpertTier` or `tiers`. Receives shared `--serve` features only. Legacy upstream Basalt pack links and benchmark figures have been removed/blanked; see [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
+> **Elysium Support (`museglimmer` — Direct-HF ModelOpt NVFP4):** Supports local `.basalt` packs and ModelOpt `MIXED_PRECISION` NVFP4 Hugging Face `.safetensors` directories (text-only; `0-ULP` bitwise parity vs. `.basalt`) using upstream dense `fp4_dense` prefill plus shared `--serve` features. See [Adapters & Model Support Matrix](../elysium/adapters-and-models.md) and [Benchmarks](../elysium/benchmarks.md).
 
 Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DFlash 2 drafter. Runs with the same command
 as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality:

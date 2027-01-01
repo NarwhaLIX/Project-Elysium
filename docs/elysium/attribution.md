@@ -34,9 +34,9 @@ The following upstream Basalt branding, fundraising, and community artifacts wer
 
 ## Licenses (`LICENSE` & `THIRD_PARTY_LICENSES`)
 
-- **[LICENSE](../../LICENSE):** Preserves `Copyright (c) 2026 Jesús Gulfo` and the full MIT License permission notice and warranty disclaimer verbatim, with Project Elysium's modification copyright notice recorded underneath. (Because no individual source file carries a Jesús Gulfo header, root `LICENSE` is the sole copy of the upstream MIT notice and must remain intact in every source and binary distribution.)
-- **[THIRD_PARTY_LICENSES](../../THIRD_PARTY_LICENSES):** Contains `18` notices total — all `17` upstream Basalt third-party notices preserved verbatim plus the appended **NVIDIA CUDA Toolkit EULA Attachment A** notice (added in `e0bbe08` for bundled cuBLAS/cuBLASLt runtime libraries in prebuilt release archives):
-  - **MIT:** Strata (`Niko1221`), Project Maya (`mw00`), ggml / llama.cpp, llama.cpp `gguf-py`, ExLlamaV3, sushi (`STQ PAIR1`), stb_image (`v2.34`), DeepSeek-V4.1 chat encoding, `marked` (`v18.4.1`)
+- **[LICENSE](../../LICENSE):** Project Elysium is licensed under the **Apache License, Version 2.0** (`Copyright 2026 Project Elysium contributors`).
+- **[THIRD_PARTY_LICENSES](../../THIRD_PARTY_LICENSES):** Contains `19` notices total — upstream **Basalt**'s full verbatim MIT License (`Copyright (c) 2026 Jesús Gulfo`, packaged alongside `LICENSE` in every source, Docker, and binary release distribution), all `17` upstream Basalt third-party notices preserved verbatim, plus the appended **NVIDIA CUDA Toolkit EULA Attachment A** notice (added in `e0bbe08` for bundled cuBLAS/cuBLASLt runtime libraries in prebuilt release archives):
+  - **MIT:** Basalt (`Jesús Gulfo`), Strata (`Niko1221`), Project Maya (`mw00`), ggml / llama.cpp, llama.cpp `gguf-py`, ExLlamaV3, sushi (`STQ PAIR1`), stb_image (`v2.34`), DeepSeek-V4.1 chat encoding, `marked` (`v18.4.1`)
   - **Apache-2.0:** Infernix, ninfer, ingine-batch, ERNIE-5.5-Flash-Preview, Mistral 5 Nano Preview (note: model weights carry Mistral's separate license), Qwen4 chat encoding, Qwen Sharp Chat Templates
   - **LGPL-2.1+ (runtime-loaded only):** FFmpeg (`include/basalt/vision/ffmpeg_abi.hpp`)
   - **NVIDIA CUDA Toolkit EULA Attachment A (binary redistributables in prebuilt release archives only):** App-local `bin/cublas64_*.dll` + `bin/cublasLt64_*.dll` (Windows) and `bin/libcublas.so.*` + `bin/libcublasLt.so.*` (Linux), governed exclusively by NVIDIA's EULA Attachment A (never display drivers or `cudart`).
