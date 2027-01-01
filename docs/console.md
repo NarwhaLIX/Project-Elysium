@@ -27,7 +27,7 @@ The footer displays the running token and request totals (below).
 
 **Chat** (`/`) is the default full-view landing page (and also opens as a slide-over drawer from Console or Requests via the Chat toolbar button). It runs one conversation streamed from `POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop cancels a reply, `+` starts a new chat, and Escape closes the drawer on non-Chat views. The conversation and both toggles persist for the browser tab.
 
-- **Idle discovery cards:** when the server starts with zero models loaded (for example via zero-arg `basalt serve --open`), Chat displays **"Discovered on This PC"** cards with `Direct-HF` / `.basalt` badges, architecture, size, and hardware fit tags (`VRAM`, `VRAM+RAM`, `3-Tier NVMe`), each with a **Load** action.
+- **Idle discovery cards:** when the server starts with zero models loaded (for example via zero-arg `basalt serve --open`), Chat displays **"No model loaded"** discovery cards with `Direct-HF` / `basalt` badges, size, and hardware fit tags (`VRAM`, `VRAM+RAM`, `3-Tier NVMe`), each with a **Load** action.
 - **Loaded empty state:** once a model is loaded, Chat offers quick-start prompts and a direct shortcut to the **Connect** popover.
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's thinking folds into a Thinking row above the answer.
 - **Assistant on or off:** the built-in read-only inspection assistant (below). Off, a request carries no system message and no tools, only the conversation's user and assistant text.

@@ -36,7 +36,7 @@ exit /b 1
 :missing_uv
 echo [Project Elysium] Error: uv was not found on PATH and tools\uv\uv.exe is absent.
 echo Install Project Elysium (with pinned uv 0.12.19) using PowerShell:
-echo   Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile "$env:TEMP\elysium-install.ps1"; ^& "$env:TEMP\elysium-install.ps1"
+echo   Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile "$env:TEMP\elysium-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\elysium-install.ps1"
 echo Or install uv from https://docs.astral.sh/uv/getting-started/installation/ and re-run START-HERE.bat.
 pause
 exit /b 1

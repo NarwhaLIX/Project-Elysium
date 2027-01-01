@@ -100,7 +100,7 @@ You can launch in three ways:
 
 - **Zero-arg picker:** run `basalt serve --open` (or `START-HERE.bat` / `./start-here.sh`) and pick any local model discovered from your Hugging Face cache or `models/` folder.
 - **Short-name launch:** run `basalt models` to list discovered ready models, then launch with `basalt serve <short-name>`.
-- **Explicit config file:** create `basalt_config.json` (passed via `--config /path/to/basalt_config.json`; relative paths resolve from the current working directory):
+- **Explicit config file:** create `basalt_config.json` (passed via `--config /path/to/basalt_config.json`; relative `--config` paths resolve from the current working directory):
 
 ```json
 {

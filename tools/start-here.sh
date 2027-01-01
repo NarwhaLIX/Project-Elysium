@@ -11,8 +11,6 @@ if [ ! -x "$BASE/bin/basalt" ]; then
   exit 1
 fi
 
-export LD_LIBRARY_PATH="$BASE/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
 if [ ! -x "$BASE/.venv/bin/python" ]; then
   UV=""
   if [ -x "$BASE/tools/uv/uv" ]; then
@@ -30,4 +28,4 @@ if [ ! -x "$BASE/.venv/bin/python" ]; then
   (cd -- "$BASE" && env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV "$UV" sync --locked --inexact --no-dev)
 fi
 
-exec "$BASE/bin/basalt" serve --open "$@"
+LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$BASE/bin" exec "$BASE/bin/basalt" serve --open "$@"
