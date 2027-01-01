@@ -326,6 +326,7 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
         # H4: Windows resolves npm .cmd Node shim to [node, script.js] & ignores/restores SIGINT around Popen.wait
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            native_path = type(root)
             js = root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
             js.parent.mkdir(parents=True)
             js.write_text("console.log('ok');\n", encoding="utf-8")
@@ -340,6 +341,7 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
                 sig_calls.append((sig, handler))
                 return "PREV_HANDLER"
             with mock.patch.object(connect.os, "name", "nt"), \
+                 mock.patch.object(connect, "Path", native_path), \
                  mock.patch.object(connect.shutil, "which", return_value=r"C:\node\node.exe"), \
                  mock.patch.object(connect.signal, "signal", side_effect=fake_sig), \
                  mock.patch.object(connect.subprocess, "Popen", return_value=fake_proc) as popen:
@@ -353,6 +355,7 @@ class ConnectLiveWireCheckAndExecTests(unittest.TestCase):
             bat = root / "custom.cmd"
             bat.write_text("@echo off\r\necho %*\r\n", encoding="utf-8")
             with mock.patch.object(connect.os, "name", "nt"), \
+                 mock.patch.object(connect, "Path", native_path), \
                  mock.patch.object(connect.subprocess, "Popen") as popen_bad:
                 with self.assertRaisesRegex(ValueError, "metacharacter"):
                     connect._exec_child([str(bat), "foo&calc"], {})
