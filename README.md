@@ -64,7 +64,50 @@ irm https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/instal
 curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash
 ```
 
-Would you rather unzip it yourself, or keep an existing Basalt install side-by-side? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux) — or pass `-NoPath` (Windows) / `--no-path` (Linux) to the installer so your existing `PATH` stays untouched. Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
+Would you rather unzip it yourself? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux). Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
+
+<details>
+<summary><b>Already using Basalt? Keep both side-by-side</b></summary>
+
+<br>
+
+Elysium installs into its own directory (`%LOCALAPPDATA%\ProjectElysium` on Windows, `~/.local/share/project-elysium` on Linux) and never touches your existing Basalt folder, `.basalt` packs, or `basalt_config.json`.
+
+To leave your existing `basalt` command on `PATH` untouched, install with `-NoPath` (Windows) or `--no-path` (Linux):
+
+**Windows** (PowerShell 5.1+)
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 -OutFile "$env:TEMP\elysium-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\elysium-install.ps1" -NoPath
+```
+
+**Linux** (x64 and Arm64)
+
+```sh
+curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash -s -- --no-path
+```
+
+Then run Elysium directly against your existing packs or config:
+
+```sh
+# Linux
+"$HOME/.local/share/project-elysium/bin/basalt" doctor
+"$HOME/.local/share/project-elysium/bin/basalt" models --dir /path/to/your/basalt/models
+"$HOME/.local/share/project-elysium/bin/basalt" serve /path/to/model.basalt --open
+"$HOME/.local/share/project-elysium/bin/basalt" serve --config /path/to/basalt_config.json
+```
+
+```powershell
+# Windows
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" doctor
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" models --dir C:\path\to\your\basalt\models
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve C:\path\to\model.basalt --open
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve --config C:\path\to\basalt_config.json
+```
+
+Zero-arg `basalt models` and `basalt serve --open` also auto-discover `.basalt` packs in `./models`, `~/models`, and `~/.cache/basalt/models` alongside your Hugging Face cache. If you later want Elysium as your default `basalt` on `PATH`, just re-run the standard 1-line install above.
+
+</details>
 
 ## Use it
 
