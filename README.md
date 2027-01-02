@@ -25,8 +25,8 @@
 
 - **Less drift on long prompts.** At 4K context, mean KL divergence is 13.9× lower on Qwen3.8-27B and 31.0% lower on Qwen4-35B-A3B than on stock Basalt, the engine Elysium is forked from.
 - **Runs models that don't fit.** Qwen3.6-35B-A3B is 22.6 GB. On a 12 GB laptop GPU, stock Basalt runs out of memory and Elysium decodes at 98.7 tok/s.
-- **Starts in one line.** There's no CUDA Toolkit to install. On 7 architectures there's no conversion step either, so you can point it at a Hugging Face `.safetensors` folder and go.
-- **The catch: careful reading is slower.** Cold prefill drops 21% to 43% on MoEs that fit in VRAM and 76% on the dense 27B. One toggle gets it back.
+- **Plug-and-play upgrade for Basalt.** Installs into its own folder, auto-detects your existing `.basalt` packs (`./models`, `~/models`, `~/.cache/basalt/models`) and Hugging Face `.safetensors` folders across 7 architectures, keeps your `basalt_config.json` and APIs, and needs no CUDA Toolkit.
+- **The catch: careful reading is slower.** Cold prefill drops 21% to 43% on MoEs that fit in VRAM and 76% on the dense 27B. One toggle brings back the fast FP4 path whenever you want it.
 
 <p align="center">
   <img alt="The Project Elysium chat UI, a midnight sky with one message box, running Qwen3.6-35B-A3B in Lossless mode" src="assets/ui-chat-lossless.png" width="820">
@@ -64,7 +64,7 @@ irm https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/instal
 curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash
 ```
 
-Would you rather unzip it yourself? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux). Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
+Would you rather unzip it yourself, or keep an existing Basalt install side-by-side? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux) — or pass `-NoPath` (Windows) / `--no-path` (Linux) to the installer so your existing `PATH` stays untouched. Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
 
 ## Use it
 
