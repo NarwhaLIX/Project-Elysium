@@ -39,13 +39,17 @@ Every release archive includes a root launcher (`START-HERE.bat` on Windows, `st
 ### 3. Discover models, launch, and connect agents
 
 ```sh
-basalt models                   # read-only scan of HF cache & local .basalt dirs (--all, --json, --dir DIR)
-basalt serve --open             # start in zero-arg idle picker mode and open the chat-first web UI
-basalt serve <short-name>       # or launch a discovered model directly by short name
-basalt connect claude --exec    # launch Claude Code against the local server (also: codex)
-basalt connect opencode --write # merge local server config for claude, codex, or opencode (--dry-run previews)
-basalt connect claude --check   # verify live streaming + tool calling (also: codex, opencode, curl)
+basalt models                                          # read-only scan of HF cache & local .basalt dirs (--all, --json, --dir DIR)
+basalt serve --open                                    # start in zero-arg idle picker mode (scans ./models, ~/models, ~/.cache/basalt/models, HF cache)
+basalt serve <short-name> --max-context 65536 --open   # launch a discovered model directly with custom context (default is 8192)
+basalt serve --config /path/to/basalt_config.json --open  # reuse an existing Basalt config & unlock Web UI Quick Controls
+basalt connect claude --exec                           # launch Claude Code against the local server (also: codex)
+basalt connect opencode --write                        # merge local server config for claude, codex, or opencode (--dry-run previews)
+basalt connect claude --check                          # verify live streaming + tool calling (also: codex, opencode, curl)
 ```
+
+> [!TIP]
+> **Migrating from Basalt:** Pass `-NoPath` (Windows) or `--no-path` (Linux) to install side-by-side without shadowing your existing `basalt` on `PATH`. Your `.basalt` packs and `basalt_config.json` carry straight over (only drop `--vision` / `"vision"`, since Elysium is text-only). If you run zero-arg `basalt serve --open` from inside your existing Basalt folder, `./models/*.basalt` is discovered automatically.
 
 ---
 
@@ -98,22 +102,23 @@ Project Elysium accepts two model sources depending on the architecture (see [Ad
 
 You can launch in three ways:
 
-- **Zero-arg picker:** run `basalt serve --open` (or `START-HERE.bat` / `./start-here.sh`) and pick any local model discovered from your Hugging Face cache or `models/` folder.
-- **Short-name launch:** run `basalt models` to list discovered ready models, then launch with `basalt serve <short-name>`.
-- **Explicit config file:** create `basalt_config.json` (passed via `--config /path/to/basalt_config.json`; relative `--config` paths resolve from the current working directory):
+- **Zero-arg picker:** run `basalt serve --open` (or `START-HERE.bat` / `./start-here.sh`) and pick any local model discovered from `./models` (current working directory), `~/models`, `~/.cache/basalt/models`, or your Hugging Face cache. Note: engine flags such as `--max-context` and `--kv` require naming a model or using `--config`.
+- **Short-name launch:** run `basalt models` to list discovered ready models, then launch with `basalt serve <short-name> --max-context 65536 --open` (omitting `--max-context` defaults to `8192`).
+- **Explicit config file (persists settings & unlocks Web UI Quick Controls / Raw Config):** create `basalt_config.json` (or reuse your existing Basalt one) and pass `--config /path/to/basalt_config.json` (relative `--config` paths resolve from the current working directory):
 
 ```json
 {
   "version": 2,
-  "models": [{"model": "<PATH_TO_MODEL_DIR_OR_BASALT_FILE>", "alias": "local-model", "gpu": 0, "max-context": 8192}],
+  "engine": {"max-context": 65536},
+  "models": [{"model": "<PATH_TO_MODEL_DIR_OR_BASALT_FILE>", "alias": "local-model", "gpu": 0}],
   "server": {"port": 8080}
 }
 ```
 
 | System | Start the server |
 | :--- | :--- |
-| Windows | `.\bin\basalt.exe serve --config basalt_config.json` |
-| Linux | `./bin/basalt serve --config basalt_config.json` |
+| Windows | `.\bin\basalt.exe serve --config basalt_config.json --open` |
+| Linux | `./bin/basalt serve --config basalt_config.json --open` |
 
 ---
 

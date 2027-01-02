@@ -71,7 +71,7 @@ Would you rather unzip it yourself? Grab an archive from the [release page](http
 
 <br>
 
-Elysium installs into its own directory (`%LOCALAPPDATA%\ProjectElysium` on Windows, `~/.local/share/project-elysium` on Linux) and never touches your existing Basalt folder, `.basalt` packs, or `basalt_config.json`.
+Elysium installs into its own directory (`%LOCALAPPDATA%\ProjectElysium` on Windows, `~/.local/share/project-elysium` on Linux) and never touches your existing Basalt folder, `.basalt` packs, or `basalt_config.json`. Your packs, config files, OpenAI/Anthropic endpoints, and `basalt connect` setup carry straight over. Only drop `--vision` (or `"vision"` in your config), because Elysium is text only.
 
 To leave your existing `basalt` command on `PATH` untouched, install with `-NoPath` (Windows) or `--no-path` (Linux):
 
@@ -87,40 +87,90 @@ Invoke-WebRequest -UseBasicParsing https://github.com/NarwhaLIX/Project-Elysium/
 curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash -s -- --no-path
 ```
 
-Then run Elysium directly against your existing packs or config:
+Then point Elysium at your existing Basalt setup:
 
 ```sh
-# Linux
+# Linux: reuse your existing basalt_config.json (keeps context, KV, GPUs and unlocks Web UI settings)
+"$HOME/.local/share/project-elysium/bin/basalt" serve --config /path/to/basalt_config.json --open
+
+# Linux: or cd into your existing Basalt folder so zero-arg serve auto-discovers ./models/*.basalt
+cd /path/to/your/basalt
+"$HOME/.local/share/project-elysium/bin/basalt" serve --open
+
+# Linux: inspect or serve a single pack directly
 "$HOME/.local/share/project-elysium/bin/basalt" doctor
 "$HOME/.local/share/project-elysium/bin/basalt" models --dir /path/to/your/basalt/models
-"$HOME/.local/share/project-elysium/bin/basalt" serve /path/to/model.basalt --open
-"$HOME/.local/share/project-elysium/bin/basalt" serve --config /path/to/basalt_config.json
+"$HOME/.local/share/project-elysium/bin/basalt" serve /path/to/model.basalt --max-context 65536 --open
 ```
 
 ```powershell
-# Windows
+# Windows: reuse your existing basalt_config.json (keeps context, KV, GPUs and unlocks Web UI settings)
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve --config C:\path\to\basalt_config.json --open
+
+# Windows: or cd into your existing Basalt folder so zero-arg serve auto-discovers .\models\*.basalt
+cd C:\path\to\your\basalt
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve --open
+
+# Windows: inspect or serve a single pack directly
 & "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" doctor
 & "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" models --dir C:\path\to\your\basalt\models
-& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve C:\path\to\model.basalt --open
-& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve --config C:\path\to\basalt_config.json
+& "$env:LOCALAPPDATA\ProjectElysium\bin\basalt.exe" serve C:\path\to\model.basalt --max-context 65536 --open
 ```
 
-Zero-arg `basalt models` and `basalt serve --open` also auto-discover `.basalt` packs in `./models`, `~/models`, and `~/.cache/basalt/models` alongside your Hugging Face cache. If you later want Elysium as your default `basalt` on `PATH`, just re-run the standard 1-line install above.
+Zero-arg `basalt models` and `basalt serve --open` automatically scan `./models` (your current working directory), `~/models`, `~/.cache/basalt/models`, and your Hugging Face cache. If you later want Elysium as your default `basalt` on `PATH`, re-run the standard 1-line install above.
 
 </details>
 
 ## Use it
 
 ```sh
-basalt serve --open                  # open the chat UI and pick a model there
+basalt serve --open                  # open the chat UI and pick from ./models, ~/models, or your HF cache
 basalt models                        # list the models already on this machine
-basalt serve <short-name>            # start one of them by name
+basalt serve <short-name> --open     # start one by name (defaults to 8K context)
 basalt serve /path/to/hf-model-dir   # or point at a Hugging Face .safetensors folder
 basalt serve /path/to/model.basalt   # or at a .basalt pack
 basalt doctor                        # something's off? start here
 ```
 
 The command is still `basalt`, and that's on purpose ([here's why](#credits-and-license)).
+
+**Raising the context window (default is 8K).** Pass `--max-context` alongside a model name or path. Engine flags like `--max-context` and `--kv` need a model or `--config` (they can't be passed to zero-arg `basalt serve --open`):
+
+```sh
+basalt serve <short-name> --max-context 65536 --open             # exact fp16 KV cache
+basalt serve <short-name> --max-context 65536 --kv int8 --open   # half KV VRAM on Qwen models (sets INFO purity=lossy-kv)
+```
+
+To keep your context and KV settings across restarts, and unlock the Web UI **Quick Controls** (Context, KV Cache, Slots, GPUs) and **Raw Config** editor, start with a `basalt_config.json` (or reuse your existing Basalt one):
+
+<details>
+<summary><b>Minimal <code>basalt_config.json</code> starter (context, KV, and Web UI config editing)</b></summary>
+
+<br>
+
+Save a `basalt_config.json` (replace the path with a `.basalt` file or Hugging Face `.safetensors` folder):
+
+```json
+{
+  "version": 2,
+  "engine": {
+    "max-context": 65536
+  },
+  "models": [
+    { "model": "/path/to/model.basalt" }
+  ]
+}
+```
+
+Then start with `--config`:
+
+```sh
+basalt serve --config basalt_config.json --open
+```
+
+Add `"kv": "int8"` (on Qwen, Inkling 2, Mistral 5, or Muse Glimmer) or `"kv": "fp8"` (on Gemma 4, DeepSeek, ERNIE 5.5, or Hy4-flash) under `"engine"` if you want more context room in VRAM. Leaving `"kv"` unset keeps each model's default (`fp16` on Qwen and Gemma). Edits saved in the Web UI write back to this file and apply on restart; **Precision** (`Lossless · Exact` / `Fast · Lossy FP4`) toggles live without a config file. Full options: [docs/configuration/index.md](docs/configuration/index.md).
+
+</details>
 
 **Hook up a coding agent.** With a model running:
 
