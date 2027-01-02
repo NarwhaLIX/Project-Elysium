@@ -26,7 +26,7 @@
 - **Less drift on long prompts.** At 4K context, mean KL divergence is 13.9× lower on Qwen3.8-27B and 31.0% lower on Qwen4-35B-A3B than on stock Basalt, the engine Elysium is forked from.
 - **Runs models that don't fit.** Qwen3.6-35B-A3B is 22.6 GB. On a 12 GB laptop GPU, stock Basalt runs out of memory and Elysium decodes at 98.7 tok/s.
 - **Starts in one line.** There's no CUDA Toolkit to install. On 7 architectures there's no conversion step either, so you can point it at a Hugging Face `.safetensors` folder and go.
-- **The catch: careful reading is slower.** Cold prefill drops 21% to 43% on MoEs that fit in VRAM and 76% on the dense 27B. One toggle gets most of it back.
+- **The catch: careful reading is slower.** Cold prefill drops 21% to 43% on MoEs that fit in VRAM and 76% on the dense 27B. One toggle gets it back.
 
 <p align="center">
   <img alt="The Project Elysium chat UI, a midnight sky with one message box, running Qwen3.6-35B-A3B in Lossless mode" src="assets/ui-chat-lossless.png" width="820">
