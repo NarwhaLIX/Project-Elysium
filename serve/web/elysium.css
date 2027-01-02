@@ -162,6 +162,10 @@ body.chat-page:not(:has(#chat .nil[data-empty="unloaded"])) .top .dd.model { dis
 .purity-badge.pur-slider.fast .pur-track { background: rgba(245, 137, 158, .24); border-color: rgba(245, 137, 158, .58); }
 .purity-badge.pur-slider.fast .pur-thumb { transform: translateX(2px); background: var(--err); box-shadow: 0 0 8px rgba(245, 137, 158, .60); }
 .purity-badge.pur-slider.ok .pur-lbl { color: var(--fg); }
+.purity-badge.pur-slider.neutral { border-color: rgba(148, 163, 184, .34); }
+.purity-badge.pur-slider.neutral .pur-track { background: rgba(148, 163, 184, .18); border-color: rgba(148, 163, 184, .46); }
+.purity-badge.pur-slider.neutral .pur-thumb { background: #CBD5E1; box-shadow: 0 0 6px rgba(203, 213, 225, .42); }
+.purity-badge.pur-slider.neutral .pur-lbl { color: var(--fg-2); }
 html[dir="rtl"] .pur-thumb { transform: translateX(-14px); }
 html[dir="rtl"] .purity-badge.pur-slider.fast .pur-thumb { transform: translateX(-2px); }
 .purity-badge.pur-pill {

@@ -953,6 +953,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     const precHtml = h.aside.querySelector(".prec-dd").innerHTML;
     assert.ok(precHtml.includes('class="pp prec-pop"') && precHtml.includes("model busy"), "BUG-6: drawer surfaces precision error");
     assert.ok(precHtml.includes('class="prec-btn neutral"'), "BUG-8: unverified-upstream stays neutral tone");
+    assert.ok(precHtml.includes(">Exact Defaults<") && !precHtml.includes(">Unverified Arch<"), "v0.11.1: composer pill shows Exact Defaults");
+    assert.ok(precHtml.includes("unverified upstream architecture"), "v0.11.1: popover keeps candid upstream note");
     assert.ok(precHtml.includes('aria-checked="true" data-cprec="lossless"'), "BUG-8: exact-default highlighted when supported");
     precSt = { ...precSt, supported: false };
     h.ctx.BTChat.sync();

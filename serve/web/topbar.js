@@ -414,15 +414,16 @@ const BTBar = (function () {
     }
     const fp4Only = flags.length === 1 && flags[0] === "--lossy-fp4-prefill";
     const { isFast, knownFast } = precisionInfo(ps, mdl);
-    const canSlide = supported && !diag && !!mdl && knownFast !== null && isFast === fp4Only && ((flags.length === 0 && tier === "certified") || fp4Only);
+    const canSlide = supported && !diag && !!mdl && knownFast !== null && isFast === fp4Only
+      && ((flags.length === 0 && (tier === "certified" || tier === "unverified-upstream")) || fp4Only);
     const reqBusy = v.busy || (mdl && rowBusy(row || { id: mdl }, v.live || {})) || !!precPending;
     const shortLbl = fp4Only ? (label.split(" · ")[1] || label)
       : (!flags.length && tier === "certified") ? label.split(" · ")[0]
-      : (!flags.length && tier === "unverified-upstream") ? (label.split(" · ")[1] || label)
+      : (!flags.length && tier === "unverified-upstream") ? label.split(" · ")[0]
       : (!flags.length && tier === "lossy-kv") ? "Lossy KV"
       : (!flags.length && tier !== "loading" && tier !== "starting") ? "Unverified" : label;
     const btn = canSlide
-      ? `<button type="button" class="${cls} pur-slider${isFast ? " fast" : ""}${precPending ? " busy" : ""}" data-k="purity" data-act="prec" data-id="${isFast ? "lossless" : "fast"}" role="switch" aria-checked="${!isFast}" aria-label="${esc(t("purity.losslessPill"))}" title="${esc(`${label}: ${tip}`)}"${reqBusy ? " disabled" : ""}><span class="pur-track" aria-hidden="true"><i class="pur-thumb"></i></span><span class="pur-lbl">${esc(shortLbl)}</span></button>`
+      ? `<button type="button" class="${cls} pur-slider${isFast ? " fast" : ""}${precPending ? " busy" : ""}" data-k="purity" data-act="prec" data-id="${isFast ? "lossless" : "fast"}" role="switch" aria-checked="${!isFast}" aria-label="${esc(isFast ? t("purity.losslessPill") : label)}" title="${esc(`${label}: ${tip}`)}"${reqBusy ? " disabled" : ""}><span class="pur-track" aria-hidden="true"><i class="pur-thumb"></i></span><span class="pur-lbl">${esc(shortLbl)}</span></button>`
       : `<button type="button" class="${cls} pur-pill" data-k="purity" data-dd="purity" role="status" aria-haspopup="dialog" aria-expanded="${open === "purity"}" aria-label="${esc(label)}" title="${esc(tip)}"><i class="pur-dot" aria-hidden="true"></i><span>${esc(shortLbl)}</span>${ICO.down}</button>`;
     return `<div class="dd purity"${open === "purity" ? " data-open" : ""}>${btn}${open === "purity" ? purityPop(v, ps) : ""}</div>`;
   }

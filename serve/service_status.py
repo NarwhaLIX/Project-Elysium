@@ -251,7 +251,9 @@ class ServiceStatus:
         spill = spill_of(info)
         cards, l3 = engine_facts(info)
         # a start under way reads 0; the last READY's context stands in until the new one arrives
-        engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
+        engine = {"model": self.model,
+                  "max_context": (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                  or getattr(self.engine, "configured_ctx", 0)), **info,
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}

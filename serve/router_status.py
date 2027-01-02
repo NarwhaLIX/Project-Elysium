@@ -6,6 +6,7 @@ import time
 from serve.flag_table import load as load_flag_table
 from serve.models import normalize_arch
 from serve.purity import _PURITY_SEVERITY, aggregate_purity, purity_fields
+from serve.router_ux import _supports_spawn_edit
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
@@ -42,6 +43,7 @@ class RouterStatus:
             lossy = ""
         out = {
             "precision_supported": bool(arch in LOSSY_FP4_ARCHS and not diag_w4a16),
+            "context_supported": bool(replicas and all(_supports_spawn_edit(getattr(r, "engine", None)) for r in replicas)),
             "diag_w4a16_prefill": diag_w4a16,
             "lossy": lossy,
             "purity": worst,
@@ -133,15 +135,17 @@ class RouterStatus:
         if live_state in ("loading", "unloaded") and ps["purity"] not in ("lossy", "loading"):
             ps = {**ps, "purity": "loading" if live_state == "loading" else "unverified", "lossless_certified": False}
         arch = normalize_arch(getattr(svc, "arch", None))
+        replicas = tuple(self.replicas_for(svc)) or (svc,)
         diag_w4a16 = any(
             isinstance(getattr(r.engine, "spawn", None), tuple) and len(r.engine.spawn) >= 2
             and "--diag-w4a16-prefill" in r.engine.spawn[1]
-            for r in self.replicas_for(svc)
+            for r in replicas
         )
         eng = dict(m.get("engine") or {})
         eng["arch"] = arch
         eng["diag_w4a16_prefill"] = diag_w4a16
         eng["precision_supported"] = bool(arch in LOSSY_FP4_ARCHS and not diag_w4a16)
+        eng["context_supported"] = bool(replicas and all(_supports_spawn_edit(getattr(r, "engine", None)) for r in replicas))
         return {**m, "engine": eng, "models": self.models(), "swap": swap, "purity_summary": ps,
                 **startup, **self.extra_fields(), "build": self.build()}
 

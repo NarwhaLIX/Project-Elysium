@@ -9,7 +9,7 @@
 <h3 align="center">Local LLM inference for NVIDIA Blackwell that reads your prompt carefully.</h3>
 
 <p align="center">
-  <a href="https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0"><img alt="Release v0.11.0" src="https://img.shields.io/github/v/release/NarwhaLIX/Project-Elysium?label=release&color=475569"></a>
+  <a href="https://github.com/NarwhaLIX/Project-Elysium/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/NarwhaLIX/Project-Elysium?label=release&color=475569"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
   <a href="https://github.com/NarwhaLIX/Project-Elysium/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/NarwhaLIX/Project-Elysium/actions/workflows/ci.yml/badge.svg"></a>
   <a href="docs/platforms.md"><img alt="NVIDIA Blackwell: sm_120 and sm_121" src="https://img.shields.io/badge/NVIDIA%20Blackwell-sm__120%20%7C%20sm__121-76B900"></a>
@@ -64,7 +64,143 @@ irm https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/instal
 curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash
 ```
 
-Would you rather unzip it yourself? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux). Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
+Would you rather unzip it yourself? Grab an archive from the [latest release page](https://github.com/NarwhaLIX/Project-Elysium/releases/latest) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux). Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
+
+<details>
+<summary><b>New to local models? Step-by-step guide (fresh Windows or Linux)</b></summary>
+
+<br>
+
+This walkthrough starts from a brand-new Windows 10/11 PC (no Python, `pip`, `git`, or CUDA Toolkit installed) or a fresh Linux machine, and ends with a local model answering in your browser.
+
+#### 1. Check your GPU and NVIDIA driver
+
+You need an **NVIDIA Blackwell (RTX 50-series)** GPU (`RTX 5060` through `RTX 5090`, desktop or laptop, or RTX PRO / DGX Spark Blackwell) and NVIDIA driver **580 or newer** (`616+` on Windows Arm64). Prebuilt Linux archives require **Ubuntu 24.04+ / glibc 2.38+**. Older NVIDIA cards (RTX 40/30-series), AMD, Intel, and Mac GPUs are not supported. You do **not** need the CUDA Toolkit.
+
+- **Windows:** Press **Win + X** and open **Terminal** (or open Start, search **PowerShell**, and open **Windows PowerShell**).
+- **Linux:** Open a terminal.
+
+Run:
+
+```sh
+nvidia-smi
+```
+
+Check the GPU name (`RTX 50...`, `RTX PRO`, or `GB10`) and `Driver Version` at the top right (`580+`, or `616+` on Windows Arm64). If `nvidia-smi` is not recognized or your driver is too old, update your driver from [nvidia.com/drivers](https://www.nvidia.com/drivers) (or the NVIDIA App on Windows), restart your PC, and run `nvidia-smi` again.
+
+#### 2. Install Project Elysium
+
+**Windows** (PowerShell 5.1+, no admin required):
+
+```powershell
+irm https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 | iex
+```
+
+**Linux** (Bash, no root required; on a minimal Debian/Ubuntu install without `curl`, run `sudo apt-get update && sudo apt-get install -y curl ca-certificates` first, or omit `sudo` if root):
+
+```sh
+curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash
+```
+
+If the installer prints `Add to PATH first` (or if `basalt`/`hf` says `command not found`), add `~/.local/bin` to your `PATH` and save it to `~/.bashrc` (or `~/.zshrc` for Zsh):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+```
+
+The installer puts Elysium in a user folder, bundles cuBLAS and its own Python server environment (`.venv`), adds `basalt` to your `PATH`, and runs `basalt doctor`. If `basalt doctor` reports your Blackwell GPU and Python environment as ready, move on. (Not having a model yet is expected.)
+
+#### 3. Install Python, `pip`, and the Hugging Face downloader (`hf`)
+
+AI models are multi-file `.safetensors` folders (often 5 to 50 GB) hosted on [Hugging Face](https://huggingface.co). Downloading shards one by one in a browser breaks easily; the official `hf` CLI downloads the full repo with automatic resume straight into the Hugging Face cache where `basalt` discovers it automatically.
+
+**Windows** (fresh Windows 10/11):
+
+1. Install Python 3.12 (includes `pip`):
+
+   ```powershell
+   winget install -e --id Python.Python.3.12
+   ```
+
+   *(If `winget` asks to accept source terms, type `Y` and press Enter. If `winget` isn't available or you prefer a manual installer, download Python 3.12 from [python.org/downloads](https://www.python.org/downloads/) and check **"Add python.exe to PATH"** at the bottom of the first screen before clicking Install.)*
+
+2. **Close and reopen PowerShell** so Windows loads your updated `PATH`.
+3. Verify Python and `pip`:
+
+   ```powershell
+   python --version
+   python -m pip --version
+   ```
+
+   *(If `python --version` opens the Microsoft Store instead of printing `Python 3.12...`, open Start, search **Manage app execution aliases**, turn **Off** `python.exe` and `python3.exe`, and reopen PowerShell.)*
+
+4. Install the Hugging Face CLI via `pip` and check it:
+
+   ```powershell
+   python -m pip install -U huggingface_hub
+   hf --version
+   ```
+
+   *(If PowerShell says `hf` is not recognized, close and reopen PowerShell, or replace `hf` in Step 4 with `python -m huggingface_hub.cli.hf`.)*
+
+**Linux** (reuses the `uv` Elysium already installed — avoids distro `pip` / PEP 668 errors and needs no `sudo`):
+
+```sh
+UV="$(command -v uv || echo "${XDG_DATA_HOME:-$HOME/.local/share}/project-elysium/tools/uv/uv")"
+"$UV" tool install huggingface_hub
+export PATH="$("$UV" tool dir --bin):$HOME/.local/bin:$PATH"
+hf --version
+```
+
+*(Prefer `pip` on Linux? Install `python3-venv` if needed — e.g. `sudo apt-get update && sudo apt-get install -y python3-venv` on Debian/Ubuntu — then run `python3 -m venv ~/.hf-venv && ~/.hf-venv/bin/pip install -U huggingface_hub` and use `~/.hf-venv/bin/hf` below.)*
+
+#### 4. Pick and download a model from Hugging Face
+
+On [huggingface.co](https://huggingface.co), every model's ID is the `owner/model-name` part of its URL (for example `https://huggingface.co/Qwen/Qwen3.5-4B` has ID `Qwen/Qwen3.5-4B`).
+
+- **What works (and what doesn't):** Do **not** download `.gguf` files (those are for `llama.cpp`/Ollama). Elysium runs `.basalt` packs and supported Hugging Face `.safetensors` folders directly. Dense Qwen3.5 (`qwen35`) loads raw `BF16`, `FP8`, or `NVFP4` checkpoints directly; MoE models (like Qwen3.6-35B-A3B and Qwen4-35B-A3B) need a supported pre-quantized checkpoint (such as NVFP4) or a `.basalt` pack (see [adapters and models](docs/elysium/adapters-and-models.md)).
+- **Verified public starter models (no Hugging Face account or login needed):**
+
+| Hardware | Model | Download size | Command |
+| :--- | :--- | :---: | :--- |
+| **8 GB+ VRAM** (small fast starter) | [AxionML/Qwen3.5-4B-NVFP4](https://huggingface.co/AxionML/Qwen3.5-4B-NVFP4) (dense 4B NVFP4, ~5 GiB VRAM, Lossless default) | 4.2 GB | `hf download AxionML/Qwen3.5-4B-NVFP4` |
+| **12 GB+ VRAM** (official BF16 starter) | [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) (dense 4B BF16, ~10 GiB VRAM, Lossless default) | 9.3 GB | `hf download Qwen/Qwen3.5-4B` |
+| **12–16 GB VRAM + 32 GB RAM, or 32 GB VRAM** | [Cadododoom/Qwen3.6-35B-A3B-TextOnly-FP4](https://huggingface.co/Cadododoom/Qwen3.6-35B-A3B-TextOnly-FP4) (35B MoE, auto-offloads, Lossless default) | 21.0 GB | `hf download Cadododoom/Qwen3.6-35B-A3B-TextOnly-FP4` |
+| **32 GB VRAM + SSD, or 12+ GB VRAM + 32+ GB RAM + SSD** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (flagship Qwen4 35B MoE, Ozaki-S3 exact defaults; n-gram table streams from SSD) | 46.9 GB | `hf download RadixArk/Qwen4-35B-A3B-NVFP4` |
+
+- **Download notes:** On Windows, `hf download` may print a yellow warning about symlinks or Developer Mode — you can safely ignore it, the download still works. Without a Hugging Face login, `hf` may also print an unauthenticated rate-limit warning; public downloads still work, and if interrupted, re-run the exact same `hf download` command to resume.
+- **Faster downloads & gated models (optional):** For higher download speeds or gated repos that ask you to accept a license (for example Gemma 4), create a free account on [huggingface.co](https://huggingface.co), accept the model license on its page if gated, create a Read token under **Settings -> Access Tokens**, and run `hf auth login` before `hf download`.
+
+#### 5. Verify discovery and start chatting
+
+1. Confirm Elysium sees your downloaded model:
+
+   ```sh
+   basalt models
+   ```
+
+   Look for your model with `STATUS` = `ready` (the `NAME` column is the short name you can pass to `basalt serve`).
+
+2. Launch the chat UI:
+
+   ```sh
+   basalt serve --open
+   ```
+
+   Your browser opens `http://127.0.0.1:8080`. Click **Load** next to your model, wait for the progress bar, and start chatting. *(On a headless Linux server with no browser, omit `--open` and check `curl http://127.0.0.1:8080/health` or SSH-forward port `8080`.)*
+
+3. **Need a longer context window? (Default is 8K tokens.)** Click the gear icon (**Settings**) -> **Quick Controls** -> **Context** (`8K` / `32K` / `64K` / `128K`) to switch live without a config file, or press `Ctrl+C` and launch with `--max-context` using the `NAME` from `basalt models`:
+
+   ```sh
+   basalt serve AxionML/Qwen3.5-4B-NVFP4 --max-context 32768 --open
+   ```
+
+   *(Tight on VRAM at long context on Qwen models? Add `--kv int8`. Note that on Qwen3.5/Qwen3.6, `--kv int8` sets purity to `Lossy KV` and disables the Web UI precision toggle below — pass `--lossy-fp4-prefill` on the CLI if you want both.)*
+
+4. **Try Lossless vs Fast FP4:** On NVFP4 models (like `AxionML/Qwen3.5-4B-NVFP4`, `Cadododoom/Qwen3.6-35B-A3B-TextOnly-FP4`, or `RadixArk/Qwen4-35B-A3B-NVFP4`), click the **Lossless** (or **Exact Defaults** on Qwen4) pill in the chat bar, open the gear icon -> **Quick Controls -> Precision**, or add `--lossy-fp4-prefill` on the CLI to compare exact prefill against fast lossy FP4 prefill. *(On Qwen3.5/Qwen3.6, the Web UI toggle requires default `fp16` KV.)* Press `Ctrl+C` in your terminal whenever you want to stop the server.
+
+</details>
 
 <details>
 <summary><b>Already using Basalt? Keep both side-by-side</b></summary>
@@ -134,14 +270,14 @@ basalt doctor                        # something's off? start here
 
 The command is still `basalt`, and that's on purpose ([here's why](#credits-and-license)).
 
-**Raising the context window (default is 8K).** Pass `--max-context` alongside a model name or path. Engine flags like `--max-context` and `--kv` need a model or `--config` (they can't be passed to zero-arg `basalt serve --open`):
+**Raising the context window (default is 8K).** Switch preset context sizes (`8K` / `32K` / `64K` / `128K`) live in the Web UI under **Settings -> Quick Controls -> Context** (no config file required), or pass `--max-context` alongside a model name or path. Engine flags like `--max-context` and `--kv` need a model or `--config` (they can't be passed to zero-arg `basalt serve --open`):
 
 ```sh
 basalt serve <short-name> --max-context 65536 --open             # exact fp16 KV cache
 basalt serve <short-name> --max-context 65536 --kv int8 --open   # half KV VRAM on Qwen models (sets INFO purity=lossy-kv)
 ```
 
-To keep your context and KV settings across restarts, and unlock the Web UI **Quick Controls** (Context, KV Cache, Slots, GPUs) and **Raw Config** editor, start with a `basalt_config.json` (or reuse your existing Basalt one):
+To keep your context and KV settings across restarts, and unlock the remaining Web UI **Quick Controls** (KV Cache, Slots, GPUs) and **Raw Config** editor, start with a `basalt_config.json` (or reuse your existing Basalt one):
 
 <details>
 <summary><b>Minimal <code>basalt_config.json</code> starter (context, KV, and Web UI config editing)</b></summary>
@@ -168,7 +304,7 @@ Then start with `--config`:
 basalt serve --config basalt_config.json --open
 ```
 
-Add `"kv": "int8"` (on Qwen, Inkling 2, Mistral 5, or Muse Glimmer) or `"kv": "fp8"` (on Gemma 4, DeepSeek, ERNIE 5.5, or Hy4-flash) under `"engine"` if you want more context room in VRAM. Leaving `"kv"` unset keeps each model's default (`fp16` on Qwen and Gemma). Edits saved in the Web UI write back to this file and apply on restart; **Precision** (`Lossless · Exact` / `Fast · Lossy FP4`) toggles live without a config file. Full options: [docs/configuration/index.md](docs/configuration/index.md).
+Add `"kv": "int8"` (on Qwen, Inkling 2, Mistral 5, or Muse Glimmer) or `"kv": "fp8"` (on Gemma 4, DeepSeek, ERNIE 5.5, or Hy4-flash) under `"engine"` if you want more context room in VRAM. Leaving `"kv"` unset keeps each model's default (`fp16` on Qwen and Gemma). Edits saved in the Web UI write back to this file and apply on restart; **Precision** (`Lossless · Exact` / `Fast · Lossy FP4`) and **Context** (`8K` / `32K` / `64K` / `128K`) switch live without a config file. Full options: [docs/configuration/index.md](docs/configuration/index.md).
 
 </details>
 

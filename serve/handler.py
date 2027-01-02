@@ -78,6 +78,7 @@ OWN_PAGE_ROUTES = {
     "/api/config/save": "the config can be changed",
     "/api/models/load-discovered": "a local model can be loaded",
     "/api/precision": "model precision can be changed",
+    "/api/context": "model context can be changed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -103,7 +104,7 @@ WEB_PATHS = frozenset({
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
-    "/api/config/merge", "/api/config/save", "/api/discovered", "/api/models/load-discovered", "/api/precision",
+    "/api/config/merge", "/api/config/save", "/api/discovered", "/api/models/load-discovered", "/api/precision", "/api/context",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -616,6 +617,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return self._load_discovered(req)
                 if path == "/api/precision":
                     return self._precision(req)
+                if path == "/api/context":
+                    return self._context(req)
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
                 if path in ("/api/config/read", "/api/config/check", "/api/config/merge", "/api/config/save"):

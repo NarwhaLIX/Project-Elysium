@@ -734,7 +734,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const tone = flags.length ? "bad" : tier === "certified" ? "ok" : tier === "lossy-kv" ? "warn" : (tier === "unverified-upstream" || tier === "loading" || tier === "starting") ? "neutral" : "warn";
     const lbl = pending ? t("ui.loading") : flags.length ? (fp4 ? (t("purity.fastPill").split(" · ")[1] || t("purity.fastPill")) : "Lossy")
       : tier === "certified" ? t("purity.losslessPill").split(" · ")[0] : tier === "lossy-kv" ? "Lossy KV"
-      : tier === "unverified-upstream" ? (t("purity.upstreamPill").split(" · ")[1] || t("purity.upstreamPill"))
+      : tier === "unverified-upstream" ? t("purity.upstreamPill").split(" · ")[0]
       : tier === "loading" || tier === "starting" ? t("ui.loading") : "Unverified";
     const dis = !mdl || !supported || diag || reqBusy || tier === "lossy-kv";
     const why = !mdl ? t("chat.noModel") : diag ? t("quick.precDiagBlocked") : !supported ? t("quick.precUnsupported")

@@ -40,7 +40,8 @@ class UIState:
                 key.append((svc.loading, svc.requests_done, tuple(svc.waiting),
                             tuple((s.get("started"), s.get("busy"), s.get("first_token"),
                                    s.get("phase"), s.get("queued")) for s in states)))
-            key.append((svc.loaded(), getattr(svc.engine, "asleep", False)))
+            key.append((svc.loaded(), getattr(svc.engine, "asleep", False),
+                        getattr(svc.engine, "max_context", 0), getattr(svc.engine, "configured_ctx", 0)))
         return key
 
     def _run(self):

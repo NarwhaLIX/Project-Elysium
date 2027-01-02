@@ -58,23 +58,32 @@ function parseGpuList(raw, avail) {
   return avail.length ? [avail[0]] : [0];
 }
 
-function readQuickValues(parsed, targetInfo, state) {
+function readQuickValues(parsed, targetInfo, state, activeModel) {
   const eng = (parsed && parsed.engine && typeof parsed.engine === "object") ? parsed.engine : {};
   const ent = (targetInfo && targetInfo.entry && typeof targetInfo.entry === "object") ? targetInfo.entry : null;
   const pick = k => (ent && ent[k] !== undefined) ? ent[k] : eng[k];
   const gpusMeta = (state && state.hardware_static && Array.isArray(state.hardware_static.gpus)) ? state.hardware_static.gpus : [];
   const availGpus = gpusMeta.map((g, i) => Number.isInteger(g && g.index) ? g.index : i);
   const models = (state && Array.isArray(state.models)) ? state.models : [];
-  const activeName = ((state && state.engine) || {}).model || (models.find(m => m.status && m.status.value === "loaded") || {}).id || "";
-  const activeRow = models.find(m => m.id === activeName) || models[0] || null;
+  const activeName = activeModel || ((state && state.engine) || {}).model
+    || (models.find(m => m.status && m.status.value === "loaded" && m.parked_mib == null && !m.asleep)
+        || models.find(m => m.status && m.status.value === "loaded" && m.parked_mib == null) || {}).id || "";
+  const activeRow = (activeName ? models.find(m => m.id === activeName) : null) || (!activeModel ? models[0] : null) || null;
   const kvSupported = (activeRow && activeRow.kv && Array.isArray(activeRow.kv.supported) && activeRow.kv.supported.length)
     ? activeRow.kv.supported.slice() : QC_DEFAULT_KV.slice();
-  const maxContext = Number(pick("max-context")) || ((state && state.engine) || {}).max_context || 8192;
+  const rowCtx = activeRow ? (Number(activeRow.context_length) || Number(activeRow.meta && activeRow.meta.n_ctx) || 0) : 0;
+  const sameEng = !!(state && state.engine && (!activeName || !state.engine.model || state.engine.model === activeName));
+  const engCtx = sameEng ? (Number(state.engine.max_context) || 0) : 0;
+  const knownCtx = rowCtx || engCtx;
+  const maxContext = Number(pick("max-context")) || knownCtx || 8192;
+  const contextSupported = typeof activeRow?.context_supported === "boolean"
+    ? activeRow.context_supported : !!(sameEng && state.engine.context_supported);
   const kv = String(pick("kv") || ((state && state.engine) || {}).kv || (activeRow && activeRow.kv && activeRow.kv.default) || kvSupported[0] || "fp16");
   const maxRunning = Number(pick("max-running")) || (((state && state.live && state.live.slots) || {}).total) || 1;
   const gpuRaw = pick("gpu"), gpus = parseGpuList(gpuRaw, availGpus), gpuMode = pick("gpu-mode") || null;
   return {
-    target: targetInfo ? targetInfo.target : "engine", maxContext, kv, kvSupported, maxRunning, gpus, gpuMode,
+    target: targetInfo ? targetInfo.target : "engine", maxContext, knownCtx, activeModel: activeName, contextSupported,
+    kv, kvSupported, maxRunning, gpus, gpuMode,
     gpusMeta, availGpus, rawGpu: gpuRaw,
     inheritedGpuMode: !!(ent && ent["gpu-mode"] === undefined && eng["gpu-mode"] != null),
     inheritedGpuShare: !!(ent && ent["gpu-share"] === undefined && eng["gpu-share"] != null),
@@ -114,16 +123,17 @@ if (typeof module !== "undefined") {
 
 const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
-  let draft = null, draftSig = "", busyPrec = false, precMsg = "", precBad = false, applyBusy = false, applyMsg = "", applyBad = false, lastCtx = null, gen = 0;
+  let draft = null, draftSig = "", busyPrec = false, precMsg = "", precBad = false, busyCtx = false, ctxMsg = "", ctxBad = false, applyBusy = false, applyMsg = "", applyBad = false, lastCtx = null, gen = 0;
 
   function precisionState(M) {
     const eng = (M && M.engine) || {}, live = (M && M.live) || {};
     const mdl = typeof BTBar !== "undefined" && BTBar && BTBar.model ? BTBar.model() : (eng.model || "");
     const row = (M && Array.isArray(M.models) && mdl) ? M.models.find(m => m.id === mdl) || null : null;
     const hasRow = !!(row && (typeof row.precision_supported === "boolean" || typeof row.purity === "string" || typeof row.lossy === "string"));
-    const active = typeof row?.running === "number"
+    const active = (typeof row?.running === "number"
       ? (row.running > 0 || row.queued > 0 || live.state === "loading")
-      : (live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0);
+      : (live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0))
+      || !!(M && M.swap) || row?.status?.value === "loading";
     if (hasRow) {
       const raw = typeof row.lossy === "string" ? row.lossy.trim() : "";
       const clean = /^(none|0|false|off)$/i.test(raw);
@@ -153,17 +163,25 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const file = ctx.file, none = !file || file.why === "no-file", readOnly = !!file && file.why !== "";
     const parsed = !none ? parseJsonc(ctx.draft || file.text) : null;
     const activeModel = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || ((M && M.engine) || {}).model || "";
-    const cur = readQuickValues(parsed, resolveQuickTarget(parsed, activeModel), M);
+    const cur = readQuickValues(parsed, resolveQuickTarget(parsed, activeModel), M, activeModel);
     const sig = `${file ? file.revision : "none"}|${cur.target}|${cur.maxContext}|${cur.kv}|${cur.maxRunning}|${cur.gpus.join(",")}|${cur.gpuMode || ""}`;
     if (!draft || draftSig !== sig) {
       draftSig = sig;
       draft = { maxContext: cur.maxContext, kv: cur.kv, maxRunning: cur.maxRunning, gpus: cur.gpus.slice(), gpuMode: cur.gpuMode || (cur.gpus.length >= 2 ? "peer" : null) };
     }
-    const pr = precisionState(M), precDisabled = !pr.model || !pr.supported || pr.diagW4a16 || pr.active || pr.purity === "lossy-kv" || busyPrec;
-    const precWhy = !pr.model ? t("chat.noModel") : pr.diagW4a16 ? t("quick.precDiagBlocked") : !pr.supported ? t("quick.precUnsupported")
+    const pr = precisionState(M), liveCtx = !!file && file.why === "no-file";
+    const reloading = !!(M && (M.swap || (M.live && M.live.state === "loading")
+      || (Array.isArray(M.models) && M.models.some(m => m.status && m.status.value === "loading"))));
+    const precDisabled = !pr.model || !pr.supported || pr.diagW4a16 || pr.active || pr.purity === "lossy-kv" || busyPrec || busyCtx || reloading;
+    const precWhy = busyPrec ? "" : (busyCtx || reloading) ? t("ui.loading")
+      : !pr.model ? t("chat.noModel") : pr.diagW4a16 ? t("quick.precDiagBlocked") : !pr.supported ? t("quick.precUnsupported")
       : pr.active ? t("models.requestRunningOrQueued") : pr.purity === "lossy-kv" ? t("purity.lossyKvTip") : "";
     const cleanOn = !pr.fast && !pr.flags.length && (pr.purity === "certified" || (pr.purity === "unverified-upstream" && pr.supported));
-    const ctxOpts = [...new Set([...QC_CTX_PRESETS, cur.maxContext])].sort((a, b) => a - b);
+    const ctxDisabled = liveCtx ? (!pr.model || !cur.contextSupported || pr.active || busyCtx || busyPrec || reloading) : (none || readOnly);
+    const ctxWhy = !liveCtx ? "" : busyCtx ? "" : (busyPrec || reloading) ? t("ui.loading")
+      : !pr.model ? t("chat.noModel") : pr.active ? t("models.requestRunningOrQueued") : "";
+    const liveKnownCtx = pr.model ? cur.knownCtx : 0;
+    const ctxOpts = [...new Set([...QC_CTX_PRESETS, ...(liveCtx ? (liveKnownCtx > 0 ? [liveKnownCtx] : []) : [cur.maxContext])])].sort((a, b) => a - b);
     const ctxLabel = n => n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
     const kvOpts = [...new Set([...cur.kvSupported, cur.kv])];
     const slotOpts = [...new Set([...QC_SLOTS_PRESETS, cur.maxRunning])].sort((a, b) => a - b);
@@ -184,8 +202,9 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
       + `<div class="qc-ctl"><button type="button" class="qc-chip ok${cleanOn ? " on" : ""}" data-qprec="lossless" aria-pressed="${cleanOn}"${precDisabled ? " disabled" : ""}>${qcEsc(t("purity.losslessPill"))}</button>`
       + `<button type="button" class="qc-chip warn${pr.fast ? " on" : ""}" data-qprec="fast" aria-pressed="${pr.fast}"${precDisabled ? " disabled" : ""}>${qcEsc(t("purity.fastPill"))}</button></div>`
       + `${precWhy ? `<p class="qc-note">${qcEsc(precWhy)}</p>` : ""}${precMsg ? `<p class="qc-note${precBad ? " bad" : " ok"}">${qcEsc(precMsg)}</p>` : ""}</div>`
-      + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.contextDesc"))}">${qcEsc(t("slots.context"))}</b></div>`
-      + `<div class="qc-ctl">${ctxOpts.map(n => `<button type="button" class="qc-chip${draft.maxContext === n ? " on" : ""}" data-qctx="${n}" aria-pressed="${draft.maxContext === n}"${dis}>${ctxLabel(n)}</button>`).join("")}</div></div>`
+      + `<div class="qc-row${liveCtx ? " qc-live" : dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(liveCtx ? t("quick.precisionDesc") : t("quick.contextDesc"))}">${qcEsc(t("slots.context"))}</b></div>`
+      + `<div class="qc-ctl">${ctxOpts.map(n => { const ctxOn = liveCtx ? (liveKnownCtx > 0 && liveKnownCtx === n) : (draft.maxContext === n); return `<button type="button" class="qc-chip${ctxOn ? " on" : ""}" data-qctx="${n}" aria-pressed="${ctxOn}"${ctxDisabled ? " disabled" : ""}>${ctxLabel(n)}</button>`; }).join("")}</div>`
+      + `${ctxWhy ? `<p class="qc-note">${qcEsc(ctxWhy)}</p>` : ""}${liveCtx && ctxMsg ? `<p class="qc-note${ctxBad ? " bad" : " ok"}">${qcEsc(ctxMsg)}</p>` : ""}</div>`
       + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.kvDesc"))}">${qcEsc(t("topbar.factKv"))}</b></div>`
       + `<div class="qc-ctl">${kvOpts.map(k => `<button type="button" class="qc-chip${k !== "fp16" ? " kv-lossy" : ""}${draft.kv === k ? " on" : ""}" data-qkv="${qcEsc(k)}" aria-pressed="${draft.kv === k}"${dis}>${qcEsc(k)}</button>`).join("")}</div></div>`
       + `<div class="qc-row${dis ? " dim" : ""}"><div class="qc-h"><b title="${qcEsc(t("quick.slotsDesc"))}">${qcEsc(t("tabs.slots"))}</b></div>`
@@ -209,7 +228,7 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
 
   async function applyPrecision(mode, el, ctx) {
     const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null, pr = precisionState(M);
-    if (!pr.model || busyPrec || (pr.knownFast !== null && (mode === "fast") === pr.knownFast)) return;
+    if (!pr.model || busyPrec || busyCtx || (pr.knownFast !== null && (mode === "fast") === pr.knownFast)) return;
     const myGen = gen;
     busyPrec = true; precMsg = t("ui.loadingEllipsis"); precBad = false; render(el, ctx);
     try {
@@ -219,7 +238,23 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
       if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
       if (gen === myGen) { precMsg = t("chat.cfgApplied"); precBad = false; }
     } catch (e) { if (gen === myGen) { precMsg = e && e.message || String(e); precBad = true; } }
-    finally { busyPrec = false; if (gen === myGen && lastCtx && lastCtx.el === el) render(el, lastCtx.ctx); }
+    finally { busyPrec = false; if (lastCtx && lastCtx.el === el) render(lastCtx.el, lastCtx.ctx); }
+  }
+
+  async function applyContext(maxContext, el, ctx) {
+    const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null, pr = precisionState(M);
+    const cur = readQuickValues(null, { target: "engine", entry: null }, M, pr.model);
+    if (!pr.model || !cur.contextSupported || pr.active || busyCtx || busyPrec || (cur.knownCtx > 0 && maxContext === cur.knownCtx)) return;
+    const myGen = gen;
+    busyCtx = true; ctxMsg = t("ui.loadingEllipsis"); ctxBad = false; render(el, ctx);
+    try {
+      const hdr = { "Content-Type": "application/json", ...(typeof BTChat !== "undefined" && BTChat ? BTChat.auth() : {}) };
+      const r = await fetch("api/context", { method: "POST", headers: hdr, body: JSON.stringify({ model: pr.model, max_context: maxContext }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+      if (gen === myGen) { ctxMsg = t("chat.cfgApplied"); ctxBad = false; }
+    } catch (e) { if (gen === myGen) { ctxMsg = e && e.message || String(e); ctxBad = true; } }
+    finally { busyCtx = false; if (lastCtx && lastCtx.el === el) render(lastCtx.el, lastCtx.ctx); }
   }
 
   async function applyConfig(el, ctx) {
@@ -227,7 +262,7 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
     const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null;
     const parsed = parseJsonc(ctx.draft || (ctx.file && ctx.file.text));
     const activeModel = (typeof BTBar !== "undefined" && BTBar && BTBar.model()) || ((M && M.engine) || {}).model || "";
-    const plan = buildQuickChanges(draft, readQuickValues(parsed, resolveQuickTarget(parsed, activeModel), M), parsed);
+    const plan = buildQuickChanges(draft, readQuickValues(parsed, resolveQuickTarget(parsed, activeModel), M, activeModel), parsed);
     if (!Object.keys(plan.changes).length) return;
     const myGen = gen;
     applyBusy = true; applyMsg = t("ui.loadingEllipsis"); applyBad = false; render(el, ctx);
@@ -245,8 +280,9 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
       if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return;
       const ctx = getCtx();
       if (b.dataset.qprec) return applyPrecision(b.dataset.qprec, el, ctx);
+      if (b.dataset.qctx && ctx.file && ctx.file.why === "no-file") return applyContext(Number(b.dataset.qctx), el, ctx);
       if (b.hasAttribute("data-qapply")) return applyConfig(el, ctx);
-      if (!draft) return;
+      if (!draft || !ctx.file || ctx.file.why !== "") return;
       if (b.dataset.qctx) draft.maxContext = Number(b.dataset.qctx);
       else if (b.dataset.qkv) draft.kv = b.dataset.qkv;
       else if (b.dataset.qslots) draft.maxRunning = Number(b.dataset.qslots);
@@ -261,5 +297,5 @@ const BTQuickConfig = (typeof document === "undefined") ? null : (function () {
   }
 
   BTI18N.onChange(() => { if (lastCtx && lastCtx.el && !lastCtx.el.hidden) render(lastCtx.el, lastCtx.ctx); });
-  return { render, bind, reset: () => { gen++; draft = null; draftSig = ""; precMsg = ""; precBad = false; applyMsg = ""; applyBad = false; lastCtx = null; } };
+  return { render, bind, reset: () => { gen++; draft = null; draftSig = ""; precMsg = ""; precBad = false; ctxMsg = ""; ctxBad = false; applyMsg = ""; applyBad = false; lastCtx = null; } };
 })();

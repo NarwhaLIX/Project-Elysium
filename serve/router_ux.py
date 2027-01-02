@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 
@@ -12,13 +13,112 @@ from serve.purity import parse_lossy_flags
 from serve.service_core import Outcome
 
 LOSSY_FP4_ARCHS = frozenset(load_flag_table()["engine"]["lossy-fp4-prefill"]["flag"]["models"])
+MIN_LIVE_CONTEXT = 512
+MAX_LIVE_CONTEXT = 2_097_152
+_RUNTIME_INFO_KEYS = (
+    "lossy", "purity", "context", "slot_context", "elastic_kv_ceiling",
+    "preempted", "preemptions", "preempted_slots", "running",
+    "vram", "vram_free_mib", "expert_slots", "expert_slots_primary",
+    "peer_slots", "cards", "ram_experts_mib",
+    "spill_experts", "spill_total", "spill_bytes", "kv_room", "kv_floor",
+    "continuous", "slot_cache", "slot0_solo", "solo_any_slot", "slot_bias",
+)
+_ASCII_INT_RE = re.compile(r"-?[0-9]+")
+
+
+def _supports_spawn_edit(engine) -> bool:
+    sp = getattr(engine, "spawn", None)
+    return isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list)
 
 
 def _supports_precision(engine) -> bool:
-    sp = getattr(engine, "spawn", None)
-    return (isinstance(sp, tuple) and len(sp) >= 2 and isinstance(sp[1], list)) or callable(
-        getattr(engine, "set_precision_flag", None)
+    return _supports_spawn_edit(engine) or callable(getattr(engine, "set_precision_flag", None))
+
+
+def _strip_flag_with_value(args: list[str], flag: str) -> list[str]:
+    prefix = f"{flag}="
+    out: list[str] = []
+    i, n = 0, len(args)
+    while i < n:
+        w = args[i]
+        if w.startswith(prefix):
+            i += 1
+        elif w == flag:
+            i += 2 if (i + 1 < n and not args[i + 1].startswith("--")) else 1
+        else:
+            out.append(w)
+            i += 1
+    return out
+
+
+def _configured_context(engine) -> int | None:
+    if not _supports_spawn_edit(engine):
+        return None
+    args = engine.spawn[1]
+    for i in range(len(args) - 1, -1, -1):
+        w = args[i]
+        if w == "--max-context":
+            val = args[i + 1] if (i + 1 < len(args) and not args[i + 1].startswith("--")) else None
+            return int(val) if (val is not None and _ASCII_INT_RE.fullmatch(val)) else None
+        if w.startswith("--max-context="):
+            val = w[len("--max-context="):]
+            return int(val) if _ASCII_INT_RE.fullmatch(val) else None
+    return None
+
+
+def _clear_runtime_info(engine) -> None:
+    info = getattr(engine, "info", None)
+    if isinstance(info, dict):
+        for k in _RUNTIME_INFO_KEYS:
+            info.pop(k, None)
+        for k in [k for k in info if k.startswith("batch_slots")]:
+            info.pop(k, None)
+
+
+def _snapshot_context(engine) -> tuple:
+    sp = engine.spawn
+    has_known = hasattr(engine, "known_ctx")
+    has_cfg = hasattr(engine, "configured_ctx")
+    return (
+        (sp[0], list(sp[1]), *sp[2:]),
+        getattr(engine, "max_context", 0),
+        (has_known, getattr(engine, "known_ctx", 0) if has_known else None),
+        (has_cfg, getattr(engine, "configured_ctx", 0) if has_cfg else None),
     )
+
+
+def _apply_context_spawn(engine, max_context: int, *, update_unloaded_attrs: bool) -> None:
+    sp = engine.spawn
+    new_args = _strip_flag_with_value(sp[1], "--max-context") + ["--max-context", str(max_context)]
+    engine.spawn = (sp[0], new_args, *sp[2:])
+    engine.configured_ctx = max_context
+    if update_unloaded_attrs:
+        engine.max_context = max_context
+        if getattr(engine, "known_ctx", 0):
+            engine.known_ctx = max_context
+
+
+def _restore_context(engine, snap: tuple, *, spawn_only: bool = False) -> None:
+    prev_spawn, prev_max, (has_known, prev_known), (has_cfg, prev_cfg) = snap
+    engine.spawn = prev_spawn
+    if has_cfg:
+        engine.configured_ctx = prev_cfg
+    elif hasattr(engine, "configured_ctx"):
+        delattr(engine, "configured_ctx")
+    if spawn_only:
+        return
+    engine.max_context = prev_max
+    if has_known:
+        engine.known_ctx = prev_known
+    elif hasattr(engine, "known_ctx"):
+        delattr(engine, "known_ctx")
+
+
+def _reset_slot_stats(r) -> None:
+    with r.status_lock:
+        r.best = {}
+        if hasattr(r, "slot_last"):
+            r.slot_last.clear()
 
 
 def _has_diag_w4a16(engine) -> bool:
@@ -254,6 +354,181 @@ class RouterUx:
                     raise
                 if not respawned and drop_active:
                     with self.cv:
+                        self.active.pop(svc, None)
+                return "ok"
+            finally:
+                for ctl in reversed(list(held_ctl.values())):
+                    ctl.release()
+                for r in reversed(held_fifo):
+                    r.fifo.release()
+        finally:
+            with self.cv:
+                self.swap = None
+                self._unloading = None
+                self.cv.notify_all()
+
+    def set_context(self, svc, max_context: int) -> str:
+        """Update --max-context safely across unloaded, parked, asleep, or loaded replicas."""
+        if isinstance(max_context, bool) or not isinstance(max_context, int):
+            raise ValueError("max_context must be an integer")
+        if not (MIN_LIVE_CONTEXT <= max_context <= MAX_LIVE_CONTEXT):
+            raise ValueError(f"max_context must be between {MIN_LIVE_CONTEXT} and {MAX_LIVE_CONTEXT}")
+        replicas = list(self.replicas_for(svc))
+        if not replicas or not all(_supports_spawn_edit(r.engine) for r in replicas):
+            return "unsupported"
+        with self.cv:
+            if self.stopping or self.slept or self._sleep_control or self.paused:
+                return Outcome("busy", "server is paused, stopping, or GPU control is held")
+            if self.swap is not None or self._unloading is not None:
+                return Outcome("busy", "another model is swapping, unloading, or changing settings")
+            if self.busy[svc] > 0 or any(t.svc is svc for t in self.queue):
+                return Outcome("busy", "a request is running or queued for this model")
+            self._unloading = svc
+            self.cv.notify_all()
+        try:
+            # Phase 1: idle probe & conservative idempotency check (NO park_lock, NO self.swap flash).
+            held_fifo: list = []
+            try:
+                for r in replicas:
+                    if not r.fifo.acquire(blocking=False):
+                        return Outcome("busy", "a request is running or queued")
+                    held_fifo.append(r)
+                if any(r.loading or getattr(r, "booting", False) for r in replicas):
+                    return Outcome("busy", "model is loading")
+                for r in replicas:
+                    with r.status_lock:
+                        if r.live_reqs or r.status.get("busy") or r.status.get("queued"):
+                            return Outcome("busy", "a request is running or queued")
+
+                def _matches(r) -> bool:
+                    cfg_ctx = _configured_context(r.engine)
+                    if r.loaded():
+                        return getattr(r.engine, "max_context", 0) == max_context and cfg_ctx in (None, max_context)
+                    return cfg_ctx == max_context
+
+                if all(_matches(r) for r in replicas):
+                    return "ok"
+            finally:
+                for r in reversed(held_fifo):
+                    r.fifo.release()
+            # Phase 2: mutating swap — strict self.cv -> park_lock (release) -> r.fifo -> ctl lock order.
+            with self.cv:
+                if self.stopping or self.slept or self._sleep_control or self.paused:
+                    return Outcome("busy", "server is stopping")
+                self.swap = {"svc": svc, "from": svc.model, "victims": [svc], "phase": "context", "since": time.time()}
+                self.cv.notify_all()
+            if self.cache is not None:
+                with self.park_lock:
+                    self.prune()
+                    for r in replicas:
+                        if r in self.cache:
+                            self._evict(r, "context change")
+            held_fifo = []
+            held_ctl: dict[int, object] = {}
+            try:
+                for r in replicas:
+                    if not r.fifo.acquire(blocking=False):
+                        return Outcome("busy", "a request is running or queued")
+                    held_fifo.append(r)
+                if any(r.loading or getattr(r, "booting", False) for r in replicas):
+                    return Outcome("busy", "model is loading")
+                loaded_any = any(r.loaded() for r in replicas)
+                if loaded_any:
+                    for r in replicas:
+                        ctl = getattr(r.engine, "ctl", None) if getattr(r.engine, "batch", 0) else None
+                        if ctl is not None:
+                            if not ctl.acquire(blocking=False):
+                                return Outcome("busy", "a request is running or queued")
+                            held_ctl[id(r)] = ctl
+                for r in replicas:
+                    with r.status_lock:
+                        if r.live_reqs or r.status.get("busy") or r.status.get("queued"):
+                            return Outcome("busy", "a request is running or queued")
+                if not loaded_any:
+                    for r in replicas:
+                        _clear_runtime_info(r.engine)
+                        _reset_slot_stats(r)
+                        _apply_context_spawn(r.engine, max_context, update_unloaded_attrs=True)
+                    with self.cv:
+                        if isinstance(getattr(self, "errors", None), dict):
+                            self.errors.pop(id(svc), None)
+                    return "ok"
+                prev = [(r, _snapshot_context(r.engine)) for r in replicas]
+                sleeping = [r for r in replicas if r.loaded() and getattr(r.engine, "asleep", False) is True]
+                unloaded = [r for r in replicas if not r.loaded()]
+                awake = [r for r in replicas if r.loaded() and getattr(r.engine, "asleep", False) is not True]
+                respawned: list = []
+                unload_failed: set[int] = set()
+                drop_active = self.multi or svc in self.pools or getattr(self.shared, "dynamic_loader", None) is not None
+                try:
+                    for r in sleeping:
+                        r.engine.discard()
+                        _clear_runtime_info(r.engine)
+                        _reset_slot_stats(r)
+                        _apply_context_spawn(r.engine, max_context, update_unloaded_attrs=True)
+                    for r in unloaded:
+                        _clear_runtime_info(r.engine)
+                        _reset_slot_stats(r)
+                        _apply_context_spawn(r.engine, max_context, update_unloaded_attrs=True)
+                    for r in awake:
+                        _clear_runtime_info(r.engine)
+                        try:
+                            r.engine.unload()
+                        except Exception:
+                            unload_failed.add(id(r))
+                            raise
+                        ctl = held_ctl.pop(id(r), None)
+                        if ctl is not None:
+                            ctl.release()
+                        _clear_runtime_info(r.engine)
+                        _reset_slot_stats(r)
+                        if hasattr(r.engine, "load_status"):
+                            r.engine.load_status = {}
+                        r.load_kind, r.loading = "weights", True
+                        _apply_context_spawn(r.engine, max_context, update_unloaded_attrs=False)
+                    for r in awake:
+                        prev_tries = r.start_tries
+                        r.start_tries = 1
+                        try:
+                            r.ensure_loaded()
+                        finally:
+                            r.start_tries = prev_tries
+                            r.loading = False
+                        respawned.append(r)
+                except Exception:
+                    unload_attempted = set(unload_failed)
+                    for r in dict.fromkeys((*respawned, *(x for x in awake if x.loaded()))):
+                        if id(r) in unload_attempted:
+                            continue
+                        unload_attempted.add(id(r))
+                        try:
+                            r.engine.unload()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    for r in awake:
+                        if getattr(r.engine, "proc", None) is not None:
+                            if id(r) not in unload_attempted:
+                                unload_attempted.add(id(r))
+                                try:
+                                    r.engine.unload()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        elif hasattr(r.engine, "unloaded") and not r.loaded():
+                            r.engine.unloaded = True
+                    for r, snap in prev:
+                        still_live = bool(r.loaded())
+                        if not still_live:
+                            _clear_runtime_info(r.engine)
+                        _restore_context(r.engine, snap, spawn_only=still_live)
+                        r.loading = False
+                    if drop_active and all(not r.loaded() for r in replicas):
+                        with self.cv:
+                            self.active.pop(svc, None)
+                    raise
+                with self.cv:
+                    if isinstance(getattr(self, "errors", None), dict):
+                        self.errors.pop(id(svc), None)
+                    if not respawned and drop_active:
                         self.active.pop(svc, None)
                 return "ok"
             finally:

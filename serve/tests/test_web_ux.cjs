@@ -436,16 +436,33 @@ const quick = require("../web/quick-config.js");
   assert.ok(!refHtml.includes('role="menuitem" data-cm-act="rload" data-id="Refused"') && refHtml.includes('data-cm-pick="Refused" disabled') && refHtml.includes('data-cm-act="rload" data-id="Refused" aria-disabled="true"'), "BUG-2: startup-refused stays non-retryable in composer menu");
   assert.ok(cfgSyncs > 0, "Edge 2: BTBar.render invokes BTConfig.sync");
 
-  // BUG-8 (topbar.js purityPop): unverified-upstream + precision_supported highlights cleanOn while keeping neutral badge
+  // BUG-8 + v0.11.1 (topbar.js purityBadge/purityPop): unverified-upstream renders Exact Defaults + neutral slider when supported
   tCtx.BTBar.update({
     live: { state: "idle", slots: {} },
     engine: { model: "G4", lossy: "none", purity: "unverified-upstream", precision_supported: true },
     models: [{ id: "G4", status: { value: "loaded" } }],
     purity_summary: { purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] },
   });
+  assert.ok(bar.innerHTML.includes("purity-badge neutral pur-slider"), "v0.11.1: supported unverified-upstream renders neutral slider");
+  assert.ok(bar.innerHTML.includes('role="switch" aria-checked="true" aria-label="Exact Defaults · Unverified Arch"'), "v0.11.1: truthful switch aria-label");
+  assert.ok(bar.innerHTML.includes(">Exact Defaults<") && !bar.innerHTML.includes(">Unverified Arch<"), "v0.11.1: neutral slider shows Exact Defaults");
   barClick({ target: { closest: () => ({ dataset: { dd: "purity" }, getAttribute: () => null }) } });
-  assert.ok(bar.innerHTML.includes("purity-badge neutral") && bar.innerHTML.includes('data-id="lossless" aria-pressed="true"'), "BUG-8: topbar purityPop highlights exact-default on supported unverified-upstream");
+  assert.ok(bar.innerHTML.includes('data-id="lossless" aria-pressed="true"'), "BUG-8: topbar purityPop highlights exact-default on supported unverified-upstream");
   barClick({ target: { closest: () => ({ dataset: { dd: "purity" }, getAttribute: () => null }) } }); // close
+  tCtx.BTBar.update({
+    live: { state: "idle", slots: {} },
+    engine: { model: "G4", lossy: "--lossy-fp4-prefill", purity: "lossy", precision_supported: true },
+    models: [{ id: "G4", status: { value: "loaded" } }],
+    purity_summary: { purity: "lossy", lossless_certified: false, active_lossy_flags: ["--lossy-fp4-prefill"] },
+  });
+  assert.ok(bar.innerHTML.includes("purity-badge bad pur-slider fast") && bar.innerHTML.includes('aria-checked="false" aria-label="Lossless · Exact"'), "v0.11.1: fast slider announces Lossless · Exact OFF");
+  tCtx.BTBar.update({
+    live: { state: "idle", slots: {} },
+    engine: { model: "DS", lossy: "none", purity: "unverified-upstream", precision_supported: false },
+    models: [{ id: "DS", status: { value: "loaded" } }],
+    purity_summary: { purity: "unverified-upstream", lossless_certified: false, active_lossy_flags: [] },
+  });
+  assert.ok(bar.innerHTML.includes("purity-badge neutral pur-pill") && bar.innerHTML.includes('data-dd="purity"') && bar.innerHTML.includes(">Exact Defaults<") && !bar.innerHTML.includes(">Unverified Arch<"), "v0.11.1: unsupported unverified-upstream keeps neutral pill with Exact Defaults");
 
   // BUG-8 (quick-config.js) + Edge 2 focus preservation
   let qcFocused = null;
@@ -662,6 +679,192 @@ const quick = require("../web/quick-config.js");
     assert.ok(wCtx.BTBar.state().pending, "E5: pending stays set while B is still unloaded");
     wCtx.BTBar.update({ live: { state: "loading", slots: {} }, engine: { model: "B" }, models: [{ id: "A", status: { value: "unloaded" } }, { id: "B", status: { value: "loading" } }] });
     assert.equal(wCtx.BTBar.state().pending, null, "E5: pending clears once B enters loading");
+
+    // v0.11.1 Quick Controls live context swapping (no-file vs null vs editable config) + mutual serialization + E3
+    let liveClick = null, pendingResolve = null;
+    const livePosts = [], liveEl = { innerHTML: "", hidden: false, addEventListener(k, f) { if (k === "click") liveClick = f; } };
+    let liveM = {
+      live: { state: "idle", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 8192, lossy: "none", purity: "certified", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "loaded" }, context_length: 8192, context_supported: true, precision_supported: true, lossy: "none", purity: "certified", running: 0, queued: 0 }],
+      purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+    };
+    let liveCtxObj = { file: null, draft: "", applyQuick: async () => ({}) };
+    const liveEnv = {
+      document: {}, BTI18N: { t: k => en.strings[k] || k, onChange() {} }, BTChat: { auth: () => ({}) },
+      BTBar: { snapshot: () => liveM, model: () => "A" },
+      fetch: (url, opts) => {
+        livePosts.push({ url, body: JSON.parse(opts.body) });
+        if (pendingResolve === "hold") return new Promise(res => { pendingResolve = res; });
+        return Promise.resolve({ ok: true, json: async () => ({ status: "ok" }) });
+      },
+    };
+    vm.runInNewContext(web("quick-config.js") + "\nglobalThis.BTQuickConfig = BTQuickConfig;", liveEnv);
+    liveEnv.BTQuickConfig.bind(liveEl, () => liveCtxObj);
+    const clickCtx = n => liveClick({ target: { closest: () => ({ dataset: { qctx: String(n) }, disabled: false, getAttribute: () => null, hasAttribute: () => false }) } });
+    // 1. file === null keeps Context dimmed/disabled (zero first-frame flash, zero POSTs)
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false" disabled'), "file===null disables Context chips");
+    clickCtx(32768); await flush();
+    assert.equal(livePosts.length, 0);
+    // 2. Confirmed no-file enables live Context; KV/Slots/GPUs stay disabled; active knownCtx matches .on & aria-pressed
+    liveCtxObj = { file: { why: "no-file", text: "", revision: "" }, draft: "", applyQuick: async () => ({}) };
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    assert.ok(liveEl.innerHTML.includes('class="qc-chip on" data-qctx="8192" aria-pressed="true">8K<'), "active 8K has .on and aria-pressed=true");
+    assert.ok(liveEl.innerHTML.includes('class="qc-chip" data-qctx="32768" aria-pressed="false">32K<'), "32K enabled in no-file mode");
+    assert.ok(liveEl.innerHTML.includes('data-qkv="fp16" aria-pressed="true" disabled') && liveEl.innerHTML.includes('data-qslots="1" aria-pressed="true" disabled'), "KV and Slots stay disabled without config file");
+    // Clicking active 8192 fires 0 POSTs; clicking 32768 posts api/context
+    clickCtx(8192); await flush();
+    assert.equal(livePosts.length, 0, "clicking active knownCtx fires 0 POSTs");
+    clickCtx(32768); await flush();
+    assert.deepEqual(livePosts.at(-1), { url: "api/context", body: { model: "A", max_context: 32768 } });
+    // 3. Unloaded knownCtx === 0 leaves all presets unchecked and DOES allow clicking 8192
+    liveM = {
+      live: { state: "unloaded", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 0, lossy: "", purity: "unverified", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "unloaded" }, meta: { n_ctx: 0 }, context_supported: true, precision_supported: true, lossy: "", purity: "unverified", running: 0, queued: 0 }],
+      purity_summary: { purity: "unverified", lossless_certified: false, active_lossy_flags: [] },
+    };
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    assert.ok(liveEl.innerHTML.includes('class="qc-chip" data-qctx="8192" aria-pressed="false">8K<'), "knownCtx===0 leaves 8K unchecked");
+    clickCtx(8192); await flush();
+    assert.deepEqual(livePosts.at(-1), { url: "api/context", body: { model: "A", max_context: 8192 } });
+    // 4. Mutual serialization (busyCtx disables Precision) + close/reopen E3 parity (keeps busyCtx, suppresses stale Applied, re-enables on finish)
+    liveM = {
+      live: { state: "idle", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 8192, lossy: "none", purity: "certified", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "loaded" }, context_length: 8192, context_supported: true, precision_supported: true, lossy: "none", purity: "certified", running: 0, queued: 0 }],
+      purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+    };
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    pendingResolve = "hold";
+    clickCtx(65536);
+    assert.ok(liveEl.innerHTML.includes('data-qprec="fast" aria-pressed="false" disabled'), "busyCtx disables Precision chips");
+    liveEnv.BTQuickConfig.reset();
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj); // reopen mid-flight
+    assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false" disabled'), "busyCtx stays active across modal reopen");
+    const finishCtx = pendingResolve; pendingResolve = null;
+    finishCtx({ ok: true, json: async () => ({ status: "ok" }) });
+    await flush();
+    assert.ok(!liveEl.innerHTML.includes(en.strings["chat.cfgApplied"]), "E3: closing/reopening mid-context-swap suppresses stale Applied banner");
+    assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false">32K<'), "reopened modal re-enables Context chips on completion");
+    // Reverse mutual serialization: busyPrec disables Context chips
+    pendingResolve = "hold";
+    liveClick({ target: { closest: () => ({ dataset: { qprec: "fast" }, disabled: false, getAttribute: () => null, hasAttribute: () => false }) } });
+    assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false" disabled'), "busyPrec disables Context chips");
+    const finishPrec = pendingResolve; pendingResolve = null;
+    finishPrec({ ok: true, json: async () => ({ status: "ok" }) });
+    await flush();
+    assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false">32K<'), "Context chips re-enable after precision finishes");
+    // 5. Editable --config (file.why === "") still routes Context clicks through draft + applyQuick with 0 calls to api/context
+    const applyCalls = [], postsBeforeCfg = livePosts.length;
+    liveCtxObj = { file: { why: "", text: '{"engine":{"max-context":8192}}', revision: "r1" }, draft: '{"engine":{"max-context":8192}}', applyQuick: async (target, changes) => { applyCalls.push({ target, changes }); return {}; } };
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    clickCtx(32768);
+    liveClick({ target: { closest: () => ({ dataset: {}, disabled: false, getAttribute: () => null, hasAttribute: a => a === "data-qapply" }) } });
+    await flush();
+    assert.equal(livePosts.length, postsBeforeCfg, "editable config mode must NOT call api/context");
+    assert.deepEqual(JSON.parse(JSON.stringify(applyCalls)), [{ target: "engine", changes: { "max-context": 32768 } }]);
+
+    // 6. read-only / remote files stay non-live, disabled, 0 api/context POSTs; custom knownCtx sorting; error banner + E3 error suppression
+    for (const why of ["read-only", "remote"]) {
+      liveCtxObj = { file: { why, text: '{"engine":{"max-context":8192}}', revision: "r1" }, draft: '{"engine":{"max-context":8192}}', applyQuick: async () => ({}) };
+      liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+      assert.ok(liveEl.innerHTML.includes('data-qctx="32768" aria-pressed="false" disabled'), `${why} disables Context`);
+      clickCtx(32768); await flush();
+      assert.equal(livePosts.length, postsBeforeCfg, `${why} fires 0 api/context POSTs`);
+    }
+    // Multi-model readQuickValues isolation (sameEng) + custom knownCtx (512 & 16384)
+    const multiState = {
+      engine: { model: "A", max_context: 131072, context_supported: true },
+      models: [
+        { id: "A", status: { value: "loaded" }, context_length: 131072, context_supported: true },
+        { id: "B", status: { value: "loaded" }, context_length: 16384, context_supported: false },
+      ],
+    };
+    const qB = quick.readQuickValues(null, { target: "engine", entry: null }, multiState, "B");
+    assert.equal(qB.knownCtx, 16384); assert.equal(qB.contextSupported, false, "B must not inherit A's engine.context_supported");
+    const q3 = quick.readQuickValues(null, { target: "engine", entry: null }, multiState);
+    assert.equal(q3.knownCtx, 131072, "3-arg readQuickValues stays backwards compatible");
+    liveCtxObj = { file: { why: "no-file", text: "", revision: "" }, draft: "", applyQuick: async () => ({}) };
+    liveM = {
+      live: { state: "idle", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 16384, lossy: "none", purity: "certified", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "loaded" }, context_length: 16384, context_supported: true, precision_supported: true, lossy: "none", purity: "certified", running: 0, queued: 0 }],
+      purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+    };
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    assert.ok(liveEl.innerHTML.includes('class="qc-chip on" data-qctx="16384" aria-pressed="true">16K<'), "custom 16K sorted & highlighted");
+    assert.ok(liveEl.innerHTML.indexOf('data-qctx="8192"') < liveEl.innerHTML.indexOf('data-qctx="16384"') && liveEl.innerHTML.indexOf('data-qctx="16384"') < liveEl.innerHTML.indexOf('data-qctx="32768"'), "custom 16K sorted numerically");
+    // Error banner & E3 stale-error suppression
+    pendingResolve = "hold";
+    clickCtx(131072);
+    const fail1 = pendingResolve; pendingResolve = null;
+    fail1({ ok: false, status: 503, json: async () => ({ error: { message: "out of device memory" } }) });
+    await flush();
+    assert.ok(liveEl.innerHTML.includes('<p class="qc-note bad">out of device memory</p>'), "HTTP error renders bad ctxMsg banner");
+    pendingResolve = "hold";
+    clickCtx(65536);
+    liveEnv.BTQuickConfig.reset();
+    const fail2 = pendingResolve; pendingResolve = null;
+    fail2({ ok: false, status: 503, json: async () => ({ error: { message: "stale boom" } }) });
+    await flush();
+    liveEnv.BTQuickConfig.render(liveEl, liveCtxObj);
+    assert.ok(!liveEl.innerHTML.includes("stale boom"), "E3: closing modal mid-request suppresses stale error banner");
+
+    // 7. Real BTBar.model() integration (Auditor #2 High #1 & Medium #2): mid-reload never flashes No model loaded; W2 failed never injects custom active chip
+    let realClick = null, realRes = null;
+    const realBarEl = { innerHTML: "", addEventListener() {}, contains: () => false, querySelector: () => null };
+    const realQcEl = { innerHTML: "", hidden: false, addEventListener(k, f) { if (k === "click") realClick = f; } };
+    const realEnv = {
+      document: { addEventListener() {}, activeElement: null },
+      window: { addEventListener() {} }, location: { host: "127.0.0.1:8080" },
+      CSS: { escape: x => x }, BTLock: { key: () => "" }, console,
+      BTI18N: { t: k => en.strings[k] || k, names: { en: "English" }, lang: "en", onChange() {} },
+      BTChat: { auth: () => ({}), isOpen: () => false },
+      fetch: () => new Promise(res => { realRes = res; }),
+    };
+    vm.runInNewContext(web("topbar.js") + "\n" + web("quick-config.js") + "\nglobalThis.BTBar = BTBar; globalThis.BTQuickConfig = BTQuickConfig;", realEnv);
+    realEnv.BTBar.init(realBarEl, "chat");
+    const noFileCtx = { file: { why: "no-file", text: "", revision: "" }, draft: "" };
+    realEnv.BTQuickConfig.bind(realQcEl, () => noFileCtx);
+    realEnv.BTBar.update({
+      live: { state: "idle", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 8192, lossy: "none", purity: "certified", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "loaded" }, context_length: 8192, context_supported: true, precision_supported: true, lossy: "none", purity: "certified", running: 0, queued: 0 }],
+      purity_summary: { purity: "certified", lossless_certified: true, active_lossy_flags: [] },
+    });
+    realEnv.BTQuickConfig.render(realQcEl, noFileCtx);
+    realClick({ target: { closest: () => ({ dataset: { qctx: "32768" }, disabled: false, getAttribute: () => null, hasAttribute: () => false }) } });
+    // SSE mid-reload frame arrives while busyCtx is true -> BTBar.model() returns ""
+    realEnv.BTBar.update({
+      live: { state: "loading", slots: { total: 1, active: 0 } },
+      swap: { from: "A", to: "A", phase: "context" },
+      engine: { model: "A", max_context: 8192, lossy: "", purity: "loading", precision_supported: true, context_supported: true },
+      models: [{ id: "A", status: { value: "loading" }, context_length: 8192, context_supported: true, precision_supported: true, lossy: "", purity: "loading", running: 0, queued: 0 }],
+      purity_summary: { purity: "loading", lossless_certified: false, active_lossy_flags: [] },
+    });
+    realEnv.BTQuickConfig.render(realQcEl, noFileCtx);
+    assert.ok(!realQcEl.innerHTML.includes(en.strings["chat.noModel"]), "High #1: mid-reload SSE frame must NEVER flash No model loaded");
+    assert.ok(!realQcEl.innerHTML.includes(en.strings["models.requestRunningOrQueued"]), "High #1: busyCtx must not stack requestRunningOrQueued above Loading");
+    assert.ok(realQcEl.innerHTML.includes(en.strings["ui.loadingEllipsis"]), "High #1: Context row shows Loading...");
+    realRes({ ok: true, json: async () => ({ status: "ok" }) });
+    await flush();
+    // W2 failed swap (BTBar.model() === ""): must show No model loaded with NO custom 16K chip and NO aria-pressed="true"
+    realEnv.BTBar.update({
+      live: { state: "unloaded", slots: { total: 1, active: 0 } },
+      engine: { model: "A", max_context: 16384, lossy: "", purity: "unverified", precision_supported: true, context_supported: true },
+      models: [
+        { id: "A", status: { value: "unloaded" }, context_length: 16384, context_supported: true },
+        { id: "B", status: { value: "failed", error: "VRAM OOM", retryable: true } },
+      ],
+      purity_summary: { purity: "unverified", lossless_certified: false, active_lossy_flags: [] },
+    });
+    realEnv.BTQuickConfig.render(realQcEl, noFileCtx);
+    assert.equal(realEnv.BTBar.model(), "");
+    assert.ok(realQcEl.innerHTML.includes(en.strings["chat.noModel"]), "Medium #2: W2 failed state shows No model loaded");
+    assert.ok(!realQcEl.innerHTML.includes('data-qctx="16384"'), "Medium #2: must not inject stale custom 16K chip when no model is loaded");
+    assert.ok(!realQcEl.innerHTML.includes('data-qctx="8192" aria-pressed="true"'), "Medium #2: no Context chip marked aria-pressed=true when no model is loaded");
   })().catch(e => { console.error(e); process.exit(1); });
 }
 
