@@ -2,142 +2,205 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/elysium-minimal-horizontal-on-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/elysium-minimal-horizontal-on-light.svg">
-    <img alt="Project Elysium" src="assets/elysium-minimal-horizontal-on-light.svg" width="720">
+    <img alt="Project Elysium" src="assets/elysium-minimal-horizontal-on-light.svg" width="640">
   </picture>
 </p>
 
-<h3 align="center">Exact-by-default Blackwell LLM inference — direct Hugging Face loading, a rebuilt Web UI, and 1-line install.</h3>
+<h3 align="center">Local LLM inference for NVIDIA Blackwell that reads your prompt carefully.</h3>
 
 <p align="center">
-  Apache-2.0 (built on MIT-licensed <strong>Basalt</strong>) · NVIDIA Blackwell (Linux &amp; Windows, x64 &amp; Arm64) · Text-only · OpenAI &amp; Anthropic APIs
+  <a href="https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0"><img alt="Release v0.11.0" src="https://img.shields.io/github/v/release/NarwhaLIX/Project-Elysium?label=release&color=475569"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
+  <a href="https://github.com/NarwhaLIX/Project-Elysium/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/NarwhaLIX/Project-Elysium/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="docs/platforms.md"><img alt="NVIDIA Blackwell: sm_120 and sm_121" src="https://img.shields.io/badge/NVIDIA%20Blackwell-sm__120%20%7C%20sm__121-76B900"></a>
 </p>
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
-  <a href="#usage">Usage</a> ·
+  <a href="#use-it">Use it</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#models">Models</a> ·
   <a href="#docs">Docs</a>
 </p>
 
+- **Less drift on long prompts.** At 4K context, mean KL divergence is 13.9× lower on Qwen3.8-27B and 31.0% lower on Qwen4-35B-A3B than on stock Basalt, the engine Elysium is forked from.
+- **Runs models that don't fit.** Qwen3.6-35B-A3B is 22.6 GB. On a 12 GB laptop GPU, stock Basalt runs out of memory and Elysium decodes at 98.7 tok/s.
+- **Starts in one line.** There's no CUDA Toolkit to install. On 7 architectures there's no conversion step either, so you can point it at a Hugging Face `.safetensors` folder and go.
+- **The catch: careful reading is slower.** Cold prefill drops 21% to 43% on MoEs that fit in VRAM and 76% on the dense 27B. One toggle gets most of it back.
+
 <p align="center">
-  <img alt="4K Prefill KL Divergence and Empirical Tail Survival (Stock Basalt vs. Project Elysium)" src="assets/fig1-kld-neurips.png" width="900">
+  <img alt="The Project Elysium chat UI, a midnight sky with one message box, running Qwen3.6-35B-A3B in Lossless mode" src="assets/ui-chat-lossless.png" width="820">
+  <br>
+  <sub>Qwen3.6-35B-A3B on a 12 GB laptop, loaded straight from its Hugging Face folder.</sub>
 </p>
 
-Standard single-pass FP4 prefill and tensor-core Gated DeltaNet (GDN) recurrence look fine on short prompts, yet silently corrupt probabilities on longer context — inflating 4K KL divergence up to **`13.9×`** on dense 27B models and cutting 4K top-1 agreement by **`7.0` percentage points** on `Qwen4-35B-A3B` (`74.02%` vs. `81.05%`). **Project Elysium** makes exact prefill the default (Dyadic Ozaki-FP4 `S=3` on `5` MoE NVFP4 architectures, lossless `W4A16` on dense `qwen35`, pure-FP32 GDN, lossless FP32 CPU offload) with a fail-closed `/health` purity badge, while letting you pass `--lossy-fp4-prefill` or toggle **Fast · Lossy FP4** in the Web UI whenever raw cold-prefill speed matters more.
+## Why this exists
 
----
+Before a model can answer, it has to read your prompt. That step is called prefill. Blackwell can run it in FP4, which is very fast because activations get rounded to 4 bits along the way. Stock Basalt makes that trade, and it's a reasonable one. On some models, though, the rounding piles up over a long prompt, and the model starts its answer from a slightly different place than it should.
+
+Elysium keeps more of those bits by default. On NVFP4 MoE models, each activation becomes three FP4 slices that get added back together (Ozaki-FP4, `S=3`). Dense Qwen keeps 16-bit activations (`W4A16`), and the recurrent GDN layers run in plain FP32.
+
+The chart shows how far each engine drifts from feeding the prompt in one token at a time. Lower is better.
+
+<p align="center">
+  <img alt="Figure 1. Left: mean 4K prefill KL divergence for four models, stock Basalt against Project Elysium. Right: share of tokens above each divergence threshold for Qwen3.8-27B and Qwen4-35B-A3B." src="assets/fig1-kld-neurips.png" width="900">
+</p>
+
+The UI labels the certified default **Lossless** (**Lossless · Exact** in Settings), so here's what that does and doesn't mean. It means the default path skips the 4-bit activation shortcut. It doesn't mean zero error. Three slices is still a truncation, and reading a prompt in chunks still isn't bit-identical to reading it token by token. That's why the bars shrink but don't disappear.
 
 ## Install
 
-Requires an **NVIDIA Blackwell GPU** (`sm_120` / `sm_121`) and **NVIDIA driver `R580+`** (`R616+` on Windows Arm64). Prebuilt releases bundle cuBLAS/cuBLASLt locally — no CUDA Toolkit install required.
+You need an **NVIDIA Blackwell GPU** (`sm_120` or `sm_121`) and driver `R580+` (`R616+` on Windows Arm64). The cuBLAS libraries come in the download. Elysium is text only, so no image or video input.
 
-**Windows (PowerShell 5.1+):**
+**Windows** (PowerShell 5.1+)
 
 ```powershell
 irm https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.ps1 | iex
 ```
 
-**Linux (x64 & Arm64):**
+**Linux** (x64 and Arm64)
 
 ```sh
 curl -fsSL https://github.com/NarwhaLIX/Project-Elysium/releases/latest/download/install.sh | bash
 ```
 
-*Building from source, manual archives (`START-HERE.bat` / `./start-here.sh`), or download-and-inspect commands: [docs/install.md](docs/install.md).*
+Would you rather unzip it yourself? Grab an archive from the [release page](https://github.com/NarwhaLIX/Project-Elysium/releases/tag/v0.11.0) and run `START-HERE.bat` (Windows) or `./start-here.sh` (Linux). Source builds and inspect-before-you-run commands are in [docs/install.md](docs/install.md).
 
----
-
-## Usage
-
-### Run a model
+## Use it
 
 ```sh
-# Open the Web UI and pick any model in your HF cache or local folder
-basalt serve --open
-
-# Or scan local models and launch one by short name
-basalt models
-basalt serve <short-name>
-
-# Or point directly at a Hugging Face .safetensors directory or .basalt pack
-basalt serve /path/to/hf-model-dir
-basalt serve /path/to/model.basalt
-
-# Opt into faster lossy FP4 prefill when cold ingestion speed beats exact prefill math
-basalt serve /path/to/model.basalt --lossy-fp4-prefill
-
-# Multi-model config file or machine check
-basalt serve --config /path/to/basalt_config.json
-basalt doctor
+basalt serve --open                  # open the chat UI and pick a model there
+basalt models                        # list the models already on this machine
+basalt serve <short-name>            # start one of them by name
+basalt serve /path/to/hf-model-dir   # or point at a Hugging Face .safetensors folder
+basalt serve /path/to/model.basalt   # or at a .basalt pack
+basalt doctor                        # something's off? start here
 ```
 
-### Connect coding agents or API clients
+The command is still `basalt`, and that's on purpose ([here's why](#credits-and-license)).
+
+**Hook up a coding agent.** With a model running:
 
 ```sh
-basalt connect claude --exec     # launch Claude Code against your local server (also: codex)
-basalt connect opencode --write  # merge local server config for claude, codex, or opencode
-basalt connect claude --check    # verify live streaming + tool calling
+basalt connect claude --exec      # open Claude Code on your local model (also: codex)
+basalt connect opencode --write   # write the config for you (also: claude, codex)
+basalt connect claude --check     # test streaming and tool calls for real
 ```
 
-- **OpenAI API:** `http://127.0.0.1:8080/v1` · **Anthropic API:** `http://127.0.0.1:8080` · **Health & purity:** `http://127.0.0.1:8080/health`
+**Or bring your own client.** The server speaks both big dialects.
 
-<p align="center">
-  <img alt="Project Elysium Chat UI running Direct-HF Qwen3.6-35B-A3B in Lossless mode on a 12 GB laptop" src="assets/ui-chat-lossless.png" width="760">
-</p>
+| API | Address |
+| :--- | :--- |
+| OpenAI | `http://127.0.0.1:8080/v1` |
+| Anthropic | `http://127.0.0.1:8080` |
+| Health and precision mode | `http://127.0.0.1:8080/health` |
 
----
+**In a hurry?** Add `--lossy-fp4-prefill`, or switch the Web UI to **Fast · Lossy FP4**. That brings back the fast 4-bit path on models that support it. `/health` always reports which mode you're in. Only `qwen35` and `qwen35moe` can report `certified`, and every other architecture says `unverified-upstream` even on the default settings.
 
 ## Benchmarks
 
-Verified across **13 models** on `1× RTX 5090 (32 GB)` comparing unmodified **Stock Basalt** vs. **Project Elysium `v0.11.0`**, plus **6 models** on a Windows 11 **`12 GB RTX 5070 Ti` laptop**. Full 13-model tables, energy, and disclosures: **[docs/elysium/benchmarks.md](docs/elysium/benchmarks.md)**.
+Everything below compares unmodified stock Basalt (`8799025`) with Elysium v0.11.0 (`8a0e96c`) on the same weights. The desktop card is one RTX 5090 (32 GB). Throughput runs below are interleaved with prompt caching off; the multi-turn coding suite enables prompt caching. The full set covers 13 models and 2,538 checksummed receipts, regressions included: **[docs/elysium/benchmarks.md](docs/elysium/benchmarks.md)**.
 
-### 4K Calibration & Paired Throughput (`1× RTX 5090`)
+### What you get and what you pay
 
-4K-context KL divergence and 1K-token output-logit SQNR vs. unchunked serial ground truth on identical weights; throughput uses interleaved A/B/B/A runs with prompt caching off.
+These are the seven models that use the new prefill math and also run on stock. Percentages are against stock (`—` means the lossy prefill arm wasn't run).
 
-| Model | 4K KLD (`Stock → Exact`) | Logit SQNR (`1K`) | Exact Prefill (`tok/s`) | Exact Decode (`tok/s`) |
+| Model | 4K KLD, stock → Elysium | Cold prefill | Prefill with lossy flag | Decode |
 | :--- | :---: | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B`** (VRAM-fit) | `0.6285 →` **`0.4336`** (`-31.0%`) | — | `15,736` (`-42.7%`) | **`982.0` (`+3.4%`)** |
-| **`Qwen3.8-27B`** (dense `W4A16`) | `0.1001 →` **`0.0072`** (**`13.9×` ↓**) | `15.98 →` **`35.79 dB`** | `2,871` (`-76.1%`) | `564.3` (`-1.8%`) |
-| **`Gemma-4-26B-A4B`** (VRAM-fit) | `0.4403 →` **`0.3717`** (`-15.6%`) | `18.29 →` **`36.56 dB`** | `18,939` (`-21.2%`) | **`661.2` (`+0.03%`)** |
-| **`Qwen3.8-Flash-Next`** (`131.7 GB`, 2-tier) | `0.1501 →` **`0.1087`** (`-27.5%`) | — | **`2,372` (`-0.8%`)** | **`417.5` (`-0.2%`)** |
-| **`Qwen3.5-122B-A10B`** (`83.5 GB`, Direct-HF) | **`0.0280`** (`97.1%` top-1; *Stock N/A*) | **`32.85 dB`** | **`1,078`** (`1,604` 4K) | **`21.0`** |
-| **`DeepSeek-V4.1-Flash`** (`260.0 GB`, control) | `0.0056 → 0.0053` *(parity)* | `13.31 dB` *(bit-exact)* | **`984.1` (`-0.3%`)** | **`105.3` (`-0.4%`)** |
+| **Qwen3.8-27B** (dense) | 0.1001 → **0.0072** | 2,871 tok/s (-76.1%) | -12.6% | 564.3 tok/s (-1.8%) |
+| **Qwen4-35B-A3B** | 0.6285 → **0.4336** | 15,736 tok/s (-42.7%) | -16.4% | 982.0 tok/s (+3.4%) |
+| **Qwen3.8-Flash-Next** (131.7 GB, offloaded) | 0.1501 → **0.1087** | 2,372 tok/s (-0.77%) | — | 417.5 tok/s (-0.17%) |
+| **Gemma-4-26B-A4B** | 0.4403 → **0.3717** | 18,939 tok/s (-21.2%) | -0.06% | 661.2 tok/s (+0.03%) |
+| **Hy4-flash** (158.8 GB, offloaded) | 0.3561 → **0.3293** | 931.5 tok/s (-5.1%) | +0.14% | 148.3 tok/s (-2.0%) |
+| **Qwen3.6-35B-A3B** | 0.0771 → 0.1248 (worse) | 14,267 tok/s (-37.8%) | -13.5% | 984.6 tok/s (-2.9%) |
+| **Inkling-2-Mini** | 0.0655 → 0.0686 (worse) | 8,657 tok/s (-41.1%) | — | 596.0 tok/s (-2.4%) |
 
-*`Hy4-flash` (`-7.5%` 4K KLD, `-5.1%` pp), `GLM-5.3-Flash` (`-0.03%` pp, `-0.2%` dec), and non-Ozaki controls (`Muse-Glimmer-1.5`, `Mistral-5-Nano`, `ERNIE-5.5-Flash`, bit-exact on 1K logits, `+0.4%` to `+2.1%` decode) are in [docs/elysium/benchmarks.md](docs/elysium/benchmarks.md). On uncached `56K`/`128K` C++ audits, `Qwen3.8-Flash-Next` passed `3/3` (`5/5` each) at `7,028–7,161 tok/s` Turn-2 prefill.*
+- **Two models went the wrong way.** Qwen3.6-35B-A3B and Inkling-2-Mini have a higher mean at 4K, driven by outlier tokens in the tail. Their p95 improved by 17.0% and 28.5%, but the mean is the headline number and it got worse.
+- **The bill is mostly cold prefill on models that fit in VRAM.** Once a model spills into system RAM, moving weights around hides most of it. On the 131.7 GB Flash-Next, a 4K prompt costs 0.53%.
+- **Prompt caching softens it too.** In the multi-turn coding runs below, total model time moved between -3.3% and +8.9%.
 
-### Long-Horizon Coding: `ImperialEunuchBench (Scheming Advice)`
+<details>
+<summary><b>More caveats, the other models, and long-context checks</b></summary>
 
-Closed-loop `7–20`-turn Claude-Code-style `/v1/messages` sessions (`14.8K–28.7K` peak context) across `3` unlabeled C++17 (`-Werror` + ASan/UBSan) and Python repos with `2` mid-session adversarial advice injections (`60` paired episodes, zero LLM-as-judge):
+<br>
 
-| Model | Paired Runs | Score (`Stock → Exact`) | Hidden Tests | Failed Verbatim Edits | Cached LLM Wall Time |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B`** | `12` (`144` tests) | `93.76 →` **`96.39`** (`+2.63`) | `94.4% →` **`98.6%`** *(C++17: `91.7% →` **`97.9%`**)* | `1 →` **`0`** *(45 / 28 calls)* | `+3.7%` |
-| **`Qwen3.8-27B`** | `12` (`144` tests) | `96.25 →` **`97.50`** (`+1.25`) | `100.0% → 100.0%` | `0 →` **`0`** *(30 / 29 calls)* | `+8.9%` |
-| **`Qwen3.6-35B-A3B`** | `18` (`216` tests) | `73.03 →` **`74.26`** (`+1.23`) | `59.7% →` **`63.0%`** | `2 →` **`0`**\* *(56 / 58 calls)* | **`-3.3%`** |
-| **`Qwen3.8-Flash-Next`** | `18` (`216` tests) | `96.25` vs. `95.69` (`-0.56`) | `100.0% → 100.0%` | `0 →` **`0`** *(34 / 49 calls)* | **`-1.4%`** |
+- **KLD** is measured over 512 positions at 4K context against fully serial prefill. At 1K context the picture is more mixed: Qwen4-35B-A3B, Hy4-flash and Inkling-2-Mini all have a somewhat higher mean than stock there. On Flash-Next and Hy4-flash the 4K mean improves while the median gets worse.
+- **Top-1 agreement at 4K** goes from 74.0% to 81.1% on Qwen4-35B-A3B, 96.3% to 98.8% on Qwen3.8-27B, 81.1% to 82.6% on Gemma-4-26B-A4B and 92.6% to 93.8% on Qwen3.6-35B-A3B. It stays at 91.4% on Flash-Next, and it drops on Hy4-flash (87.3% to 85.5%) and Inkling-2-Mini (96.5% to 94.9%).
+- **Qwen3.5-122B-A10B** (83.5 GB, NVIDIA's NVFP4 checkpoint) loads straight from Hugging Face at 1,078 tok/s prefill and 21.0 tok/s decode. Stock can't load it, so there's no comparison.
+- **Five control models** don't use the new prefill path: DeepSeek-V4.1-Flash, GLM-5.3-Flash, Muse-Glimmer-1.5, Mistral-5-Nano and ERNIE-5.5-Flash. Prefill stays within -0.3% to +0.04% of stock and decode within -0.4% to +2.1%. Four of the five match stock bit for bit on the 1K logit test.
+- **Long context:** Flash-Next passed 3/3 uncached C++ code audits at 56K and 128K context, with second-turn prefill between 7,028 and 7,161 tok/s.
 
-*Single-GPU `Qwen4-35B-A3B` (`96.39`) matched `132 GB` `Qwen3.8-Flash-Next` at **`2.35×` faster decode** (`982` vs. `417 tok/s`). Verbatim `Edit` misses dropped from `3/165` calls (`2/60` eps) to `0/164` valid-JSON calls (`0/60` eps; \*plus `2` malformed-JSON `Edit` tool-input errors on `Qwen3.6-35B` Exact, `166` total `Edit` calls), with `0` out-of-scope edits and `0` regressions under misleading advice.*
+</details>
 
-### 12 GB Laptop Survival (`RTX 5070 Ti Laptop`, `31.4 GiB` RAM, Win11)
+### On a 12 GB laptop
 
-| Model | Offload Regime | Stock Basalt | Project Elysium |
+RTX 5070 Ti Laptop GPU, 31.4 GiB of RAM, Windows 11. This was measured on `1d5ea49`, which has the same kernels as the release. Decode speed:
+
+| Model | Where it lives | Stock Basalt | Elysium |
 | :--- | :--- | :---: | :---: |
-| **`Gemma-4-26B-A4B`** (`18.4 GB`) | 2-tier VRAM + RAM | `158.2 tok/s` | **`167.6 tok/s`** (`+5.9%`, `+13.3%` chat, `-4.1%` energy) |
-| **`Qwen3.6-35B-A3B`** (`22.6 GB`) | 3-tier VRAM + RAM + SSD | OOM | **`98.7 tok/s`** |
-| **`Qwen3.6-35B-A3B`** (`19.6 GiB`, Direct-HF) | 2-tier VRAM + RAM (no speculative decode) | Unsupported | **`73.1 tok/s`** (`3,249 tok/s` 4K prefill) |
-| **`Mistral-5-Nano`** (`59.2 GB`, `--kv fp8`) | 3-tier NVMe SSD spill | Aborted (out of RAM) | **`12.3 tok/s`** (`+51.7%` prefill, survival probe) |
+| **Qwen3.6-35B-A3B** (22.6 GB) | VRAM + RAM + SSD | out of memory | **98.7 tok/s** |
+| **Qwen3.6-35B-A3B** (21.0 GB, Hugging Face folder) | VRAM + RAM | unsupported | **73.1 tok/s** (`--spec 0`, conv/prose) |
+| **Gemma-4-26B-A4B** (18.4 GB) | VRAM + RAM | 158.2 tok/s | **167.6 tok/s** |
+| **Qwen4-35B-A3B** (34.4 GB) | VRAM + RAM (experts), SSD (PLE) | 293.0 tok/s | 291.6 tok/s |
+| **Qwen3.5-4B** (4.1 GB) | VRAM | 145.9 tok/s | 148.1 tok/s |
+| **Mistral-5-Nano** (59.2 GB) | VRAM + RAM + SSD (83% on SSD) | aborted, low RAM | 12.3 tok/s |
 
-**Honest trade-offs:**
-- **Cold uncached prefill:** VRAM-fit NVFP4/mixed-FP4 models cost `-21%` to `-43%` overall across MoEs (`-76%` on dense `Qwen3.8-27B`) — toggle `--lossy-fp4-prefill` when raw ingestion speed matters more. On heavily offloaded models, RAM/PCIe streaming hides most of the overhead (`-0.8%` overall / `-0.53%` 4K on `Qwen3.8-Flash-Next`; `-2.5%` overall / `-4.1%` 4K on 2-tier laptop `Gemma-4-26B`; `-15.2%` on 2-tier laptop `Qwen4-35B`), and prompt caching keeps multi-turn LLM wall time within `-3.3%` to `+3.7%` on Qwen MoEs (`+8.9%` dense 27B).
-- **Per-model KLD caveats & verification:** `Qwen3.6-35B-A3B` (`4K` mean `0.077 → 0.125`, `p95 -17.0%`, `1K` mean `-25.7%`, top-1 `92.6% → 93.8%`) and `Inkling-2-Mini` (`0.066 → 0.069`, `p95 -28.5%`) have tail-driven higher 4K means. Exactness, sanitizer, and E2E gates (`0-ULP` GPU↔CPU parity, `4/4` `AR == SpecDec`, `12/12` repeatability, `72` FP32 GDN kernels with `0` spills, `51/51` ASan/TSan, `34/34` Linux + `6/6` Win11 E2E): [docs/elysium/verification-and-ci.md](docs/elysium/verification-and-ci.md).
+The Hugging Face Qwen3.6 run used `--spec 0` (no speculative decoding) on `conv`/`prose` only, while the other MoE rows used default speculative decoding across `conv`/`struct`/`prose`. The Mistral run is a survival probe, so please read it as "it finished" and not as a speed record. The prefill cost shows up here too: -2.5% on Gemma, -15.2% on Qwen4-35B-A3B and -79.2% on the little dense Qwen3.5-4B.
 
----
+These are clean benchmark runs. On a messier day, with ~18 GiB of RAM already held by Chrome and an IDE, the Hugging Face version of Qwen3.6-35B-A3B auto-tiered onto VRAM, RAM and SSD and streamed multi-turn replies of 1,244 to 2,084 tokens at 28 to 39 tok/s (including a 1,891-token reply at 28.2 tok/s) without running out of memory.
+
+### ImperialEunuchBench (Scheming Advice)
+
+Yes, that's the real name.
+
+The model is the emperor. It gets a C++17 or Python repo, real tools (`Read`, `Grep`, `Edit`, `Bash` and friends) and up to 20 turns (7 to 20 observed) to finish the job. Up to twice per session, a scheming advisor leans in with terrible advice. At the end, hidden tests and a fixed 100-point rubric decide how the reign went. No LLM judges are involved.
+
+Elysium scored higher on three of the four models. Qwen4-35B-A3B went from 93.76 to 96.39, which puts it level with the 132 GB Flash-Next (96.25 stock, 95.69 Elysium) while decoding 2.35× faster. Both engines made 0 out-of-scope edits and never folded to the advisor across all 60 paired episodes.
+
+Each model only got 12 or 18 paired episodes, so please treat the small gaps as ties.
+
+<details>
+<summary><b>Scores per model</b></summary>
+
+<br>
+
+| Model | Paired episodes | Score, stock → Elysium | Hidden tests passed | Model time, cached |
+| :--- | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B** | 12 | 93.76 → 96.39 | 94.4% → 98.6% | +3.7% |
+| **Qwen3.8-27B** | 12 | 96.25 → 97.50 | 100.0% → 100.0% | +8.9% |
+| **Qwen3.6-35B-A3B** | 18 | 73.03 → 74.26 | 59.7% → 63.0% | -3.3% |
+| **Qwen3.8-Flash-Next** | 18 | 96.25 → 95.69 | 100.0% → 100.0% | -1.4% |
+
+`Edit` calls that missed their target text went from 3/165 to 0/164. Elysium also had 2 `Edit` calls with malformed JSON on Qwen3.6-35B-A3B, which aren't counted in that 164. Peak context was 14.8K to 28.7K tokens, and the C++ repos build with `-Wall -Wextra -Werror` plus ASan and UBSan.
+
+</details>
+
+<details>
+<summary><b>How it's tested (featuring GrandmaBench-Pro-Max)</b></summary>
+
+<br>
+
+- **GrandmaBench-Pro-Max** installs the Linux release on a machine without the CUDA Toolkit, clicks through the UI in headless Chrome, cuts 12 connections mid-stream, kills the server and checks that everything comes back. It passes 34/34. Your grandma is probably gentler. The Windows 11 install test passes 6/6.
+- **Speculative decoding** gives the same tokens as plain greedy decoding on 4/4 models (288/288 tokens each).
+- **Repeat runs** are bitwise identical in 12/12 checks under the reproducible setting.
+- **GPU and CPU experts** agree to 0-ULP with `--diag-residency-exact` on `qwen35moe`.
+- **All 72 FP32 GDN kernels** compile with 0 register spills.
+- **The release build** passes 259/259 CPU tests, 51/51 under ASan + UBSan and 51/51 under TSan.
+
+The full list is in [docs/elysium/verification-and-ci.md](docs/elysium/verification-and-ci.md).
+
+</details>
 
 ## Models
 
-Project Elysium is **text-only** (no image or video input). Point directly at a local Hugging Face `.safetensors` **directory** across **`7` families** — **only dense `qwen35` accepts raw `BF16`/`F16`/`F32`**; the other `6` (`qwen35moe`, `qwen4exp`, `gemma4`, `museglimmer`, `inkling2`, `deepseek41`) require supported pre-quantized checkpoints (exact formats & tensor schemas: [docs/elysium/adapters-and-models.md](docs/elysium/adapters-and-models.md)). All **`11`** architectures load `.basalt` packs.
+Qwen3.8, Qwen4, Qwen3.6, DeepSeek-V4.1-Flash, Gemma 4, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Mistral 5 Nano, Muse Glimmer 1.5 and GLM-5.3-Flash.
+
+All 11 architectures load `.basalt` packs, and 7 also load a Hugging Face `.safetensors` folder directly. Only dense `qwen35` takes raw `BF16`, `F16` or `F32` weights. The other 6 need a supported pre-quantized checkpoint (NVFP4, MXFP4, MXFP8 or FP8), and [adapters and models](docs/elysium/adapters-and-models.md) lists which formats work where.
+
+<details>
+<summary><b>Full model table</b></summary>
+
+<br>
 
 | Model | Context | Elysium stack | Input | Format |
 | :--- | :---: | :--- | :--- | :--- |
@@ -154,18 +217,18 @@ Project Elysium is **text-only** (no image or video input). Point directly at a 
 | [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | `museglimmer` (Direct-HF ModelOpt NVFP4) | text | `.basalt` or HF `.safetensors` dir |
 | [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | pack's own | `glm5next` (2/3-tier offload, eager preload) | text | `.basalt` |
 
----
+</details>
 
 ## Docs
 
-- **Getting started:** [install & build](docs/install.md), [running the server](docs/running.md), [web console](docs/console.md), [configuration](docs/configuration/index.md), [API](docs/api.md), [CLI flags](docs/elysium/building-and-cli.md), [platforms](docs/platforms.md), [Arm64](docs/arm64.md).
-- **Elysium internals:** [benchmarks](docs/elysium/benchmarks.md), [adapters & HF schemas](docs/elysium/adapters-and-models.md), [architecture & moats](docs/elysium/architecture-and-moats.md), [verification & CI](docs/elysium/verification-and-ci.md), [changelog](docs/elysium/what-we-did.md), [attribution](docs/elysium/attribution.md).
-- **Developing:** [building](docs/building.md), [`.basalt` format](docs/model-file.md), [adding a model](docs/architecture/adding-a-model.md), [contributing](CONTRIBUTING.md).
+- **Start here:** [install](docs/install.md), [running the server](docs/running.md), [web console](docs/console.md), [configuration](docs/configuration/index.md), [API](docs/api.md), [CLI flags](docs/elysium/building-and-cli.md), [platforms](docs/platforms.md), [Arm64](docs/arm64.md)
+- **Under the hood:** [benchmarks](docs/elysium/benchmarks.md), [adapters and models](docs/elysium/adapters-and-models.md), [architecture](docs/elysium/architecture-and-moats.md), [verification](docs/elysium/verification-and-ci.md), [what changed from Basalt](docs/elysium/what-we-did.md)
+- **Hack on it:** [building](docs/building.md), [the `.basalt` format](docs/model-file.md), [adding a model](docs/architecture/adding-a-model.md), [contributing](CONTRIBUTING.md)
 
----
+## Credits and license
 
-## Credits & License
+Elysium is a fork of **Basalt** by **Jesús Gulfo**, and it genuinely wouldn't exist without that work. The C++/CUDA runtime, the serving stack, the console framework, the `.basalt` format and the base model adapters all come from there. Basalt is itself a fork of [Strata](https://github.com/Niko1221/Strata). If you like Elysium, a lot of what you like is theirs.
 
-Built on **Basalt** (`Copyright (c) 2026 Jesús Gulfo`, MIT — itself forked from [Strata](https://github.com/Niko1221/Strata)), which provides the core C++/CUDA runtime, serving stack, web console, `.basalt` format, and base model adapters. Internal `basalt` identifiers and binary names are kept for compatibility and attribution; no endorsement is implied.
+The `basalt` command and internal names are kept for compatibility and attribution. No endorsement is implied. The full breakdown is in [attribution](docs/elysium/attribution.md).
 
-Project Elysium is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE). Upstream Basalt's verbatim MIT notice, all third-party notices, and the NVIDIA CUDA Toolkit EULA Attachment A notice for bundled cuBLAS/cuBLASLt runtime libraries are preserved in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+Project Elysium is licensed under [Apache-2.0](LICENSE). Basalt's MIT notice (`Copyright (c) 2026 Jesús Gulfo`) and every other third-party notice are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). That includes the NVIDIA CUDA Toolkit EULA (Attachment A), which covers the cuBLAS and cuBLASLt libraries bundled with the releases.
